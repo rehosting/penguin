@@ -957,7 +957,18 @@ def run_config(
         conf["core"]["kernel"],
         "-append",
         append,
-        # "-device", "virtio-rng-pci",
+        # No virtio-rng here, deliberately. It was added in effcb8a1 and
+        # commented out in 950a85c0 ("temporarily drop virtio-rng-pci for
+        # mips32"), whose message recorded no symptom; a rebuild with the device
+        # restored boots clean on all three mips arches on both kernels, so
+        # whatever that was is gone. It stays out because it does not solve
+        # #918: the device is host-backed (so output varies per run, against
+        # the determinism rehosting wants), it only reaches the pool on the
+        # kernels whose config has CONFIG_HW_RANDOM_VIRTIO at all, and on 4.10
+        # the hwrng core credits nothing unless rng_core.default_quality is
+        # set, since virtio-rng declares no quality of its own there. The
+        # blocking-getrandom hang is handled in the guest kernel instead, via
+        # the "random.mode" setting -- see pyplugins/hyper/igloo_settings.py.
         *drive_args,
     ]
     if q_config["arch"] == "loongarch64":

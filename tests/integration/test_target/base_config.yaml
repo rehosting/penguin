@@ -79,9 +79,9 @@ patches:
   - ./patches/tests/pseudofile_ext_ops.yaml
   - ./patches/tests/signal_interception.yaml
   - ./patches/tests/crashes.yaml
-  - ./patches/tests/netbinds-announce.yaml
   - ./patches/tests/vfs_read.yaml
   - ./patches/tests/proctree.yaml
+  - ./patches/tests/entropy.yaml
   # - ./patches/tests/uboot_env_cmp.yaml
 
 
@@ -104,6 +104,7 @@ plugins:
   indiv_debug: {}
   syscalls_logger: {}
   nvram2: {}
+  igloo_settings: {}
 
 static_files:
   /run_tests.sh:
