@@ -1,8 +1,22 @@
 # End-to-end coverage of the announce debounce -> on_bind -> VPN bridge path
-# with a real (nonzero) announce window. NOT included in base_config.yaml's
-# patch list: the merged suite pins announce_debounce_s to 0 (see
-# netbinds_lifecycle.yaml / netbinds.yaml), so this runs standalone via
+# with a real (nonzero) announce window.
+#
+# NOT in base_config.yaml's patch list, and it cannot be: announce_debounce_s is
+# one scalar for the whole run, this fixture needs 5, and both netbinds.yaml and
+# netbinds_lifecycle.yaml pin 0 -- lifecycle in particular would break, since a
+# nonzero window swallows its rapid bind/close cycles as pre-announce transients.
+# So it runs standalone, where `test.py -t` strips the other patches/tests
+# entries and this value actually applies:
 #   python3 test.py -a <arch> -k <kernel> -t netbinds_announce.yaml
+#
+# Wired into build.yaml's run_tests job on the armel/6.13 combo. That job is new
+# with the #918 fixture work: this file had never actually run before it. ca2feba5
+# said it was "wired into CI on one combo" but no such job was ever added, and
+# cae33ac8 instead added it to base_config.yaml spelled "netbinds-announce.yaml"
+# -- a name that does not exist, which load_config only ERROR-logs and skips. It
+# was silently dead from the day it landed -- see rehosting/penguin#940.
+# tests/unit/test_test_target_patches.py now fails if any fixture ends up with
+# nothing running it.
 #
 # A persistent httpd on 8500 must survive the window, get announced, and be
 # bridged by the VPN. A "ticker" that binds/closes 8501 once a second must be

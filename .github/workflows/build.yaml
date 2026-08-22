@@ -329,6 +329,25 @@ jobs:
         # job (see the matrix), so this is a generous upper bound.
         run: timeout 20m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }}
 
+      # Fixtures that cannot live in the merged suite, run standalone on one
+      # combo. `test.py -t` strips every other patches/tests entry, so each of
+      # these gets an isolated config -- which is the point: they set a plugin
+      # arg the merged suite pins to a different value.
+      #
+      # See rehosting/penguin#940 for the full history.
+      #
+      # netbinds_announce needs announce_debounce_s: 5 while netbinds.yaml and
+      # netbinds_lifecycle.yaml both pin 0 (a nonzero window would swallow
+      # lifecycle's rapid bind/close cycles as pre-announce transients). One
+      # scalar, one run, so they are mutually exclusive by construction. Its
+      # origin commit (ca2feba5) said it was "wired into CI on one combo"; that
+      # job was never actually added, and a later commit (cae33ac8) instead put
+      # it in base_config.yaml misspelled with a hyphen -- which load_config
+      # only ERROR-logs, so it silently never ran at all. This is that job.
+      - name: Isolated fixture -- netbinds_announce (armel/6.13 only)
+        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'armel' && matrix.kernel == '6.13' }}
+        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t netbinds_announce.yaml
+
       - name: Test Report
         uses: dorny/test-reporter@v2.1.1
         if: ${{ needs.changes.outputs.run_tests == 'true'  && ((success() || failure()) && github.event.pull_request.head.repo.full_name == github.repository)}}

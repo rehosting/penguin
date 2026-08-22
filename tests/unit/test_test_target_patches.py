@@ -174,3 +174,88 @@ def test_getrandom_probe_is_built_static():
     assert "getrandom_probe" not in nix, \
         "the nix builder's default case is static; an explicit case would mean " \
         "someone changed the linkage"
+
+
+# --- fixtures nothing runs -------------------------------------------------- #
+
+# Fixtures that are deliberately, or historically, not run anywhere. Each entry
+# is debt: the file exists, nothing executes it, and CI is green regardless.
+# Listed explicitly so the debt is visible and so a NEWLY orphaned fixture
+# fails this test instead of joining them silently.
+#
+# All of these predate the check. Two are commented out in base_config.yaml
+# (syscall, uboot_env_cmp); the rest are simply unreferenced. Tracked as
+# rehosting/penguin#940, which is also where the netbinds_announce history is.
+KNOWN_UNRUN = {
+    "nvram_persist.yaml",
+    "proc_mtd_missing.yaml",
+    "syscall.yaml",
+    "sysctl_verify.yaml",
+    "uboot_env_cmp.yaml",
+}
+
+CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "build.yaml"
+
+
+def _fixtures_run_somewhere():
+    """Fixture names reachable either from base_config's patch list or from a
+    `test.py -t <name>` invocation in CI."""
+    cfg = _load(BASE_CONFIG)
+    listed = {p.split("/")[-1] for p in (cfg.get("patches") or [])
+              if "patches/tests" in p}
+    return listed | set(re.findall(r"-t\s+(\S+\.yaml)", CI_WORKFLOW.read_text()))
+
+
+def test_every_fixture_is_run_by_something():
+    """A fixture nothing executes is invisible: it neither passes nor fails.
+
+    That is how netbinds_announce.yaml spent its whole life -- its origin commit
+    said it was "wired into CI on one combo", the job was never added, and a
+    later commit put it in base_config.yaml misspelled, which load_config only
+    ERROR-logs.
+    """
+    run = _fixtures_run_somewhere()
+    orphans = sorted(
+        p.name for p in TEST_PATCHES
+        # <test>.state.yaml is an nvram state preset consumed by test.py
+        # alongside its fixture, not a patch in its own right.
+        if not p.name.endswith(".state.yaml")
+        and p.name not in run
+        and p.name not in KNOWN_UNRUN
+    )
+    assert not orphans, (
+        "these fixtures are not in base_config.yaml's patch list and are not "
+        f"run standalone in CI, so nothing executes them: {orphans}. Either "
+        "wire them up or add them to KNOWN_UNRUN with a reason.")
+
+
+def test_known_unrun_list_has_no_stale_entries():
+    """Keeps the debt list honest: once a fixture is wired up, it must come off
+    the list, or the list stops meaning anything."""
+    run = _fixtures_run_somewhere()
+    stale = sorted(KNOWN_UNRUN & run)
+    assert not stale, f"now run, remove from KNOWN_UNRUN: {stale}"
+
+
+def test_known_unrun_entries_all_exist():
+    names = {p.name for p in TEST_PATCHES}
+    missing = sorted(KNOWN_UNRUN - names)
+    assert not missing, f"KNOWN_UNRUN names a file that is gone: {missing}"
+
+
+def test_netbinds_announce_runs_standalone_in_ci():
+    """It cannot go in the merged suite: it needs announce_debounce_s 5 while
+    netbinds.yaml and netbinds_lifecycle.yaml both pin 0, and there is one
+    scalar per run. `test.py -t` strips the other patches/tests entries, so the
+    standalone job gets a config where its value actually applies."""
+    ci = CI_WORKFLOW.read_text()
+    assert "-t netbinds_announce.yaml" in ci
+    # And it must NOT be back in the merged list, or it would break lifecycle.
+    listed = {p.split("/")[-1] for p in (_load(BASE_CONFIG).get("patches") or [])}
+    assert "netbinds_announce.yaml" not in listed
+    announce = _load(TARGET / "patches" / "tests" / "netbinds_announce.yaml")
+    assert announce["plugins"]["netbinds"]["announce_debounce_s"] != 0
+    for merged in ("netbinds.yaml", "netbinds_lifecycle.yaml"):
+        other = _load(TARGET / "patches" / "tests" / merged)
+        assert other["plugins"]["netbinds"]["announce_debounce_s"] == 0, \
+            f"{merged} no longer pins 0; re-check whether the conflict still holds"
