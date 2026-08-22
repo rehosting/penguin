@@ -1,0 +1,121 @@
+# penguin#918: a guest calling blocking getrandom(2) or reading /dev/random
+# before the CRNG is seeded blocks forever, because an emulated machine
+# generates almost no interrupt entropy and nothing credits the pool.
+#
+# The fix is a kernel patch (drivers/igloobase/igloo_random.c plus call sites in
+# drivers/char/random.c, carried in the linux_builder series) gated on the
+# "random.mode" setting, which the guest kernel fetches from the igloo_settings
+# plugin over a hypercall during early boot.
+#
+# `deterministic` is used here rather than `unblock` because it is strictly
+# stronger: it exercises the unblocking call sites *and* the output-substitution
+# ones, so one config covers every patched site.
+#
+# The probe runs twice. The early run, sourced from /igloo/source.d before the
+# firmware's own init, is the one that actually reproduces the bug -- at t<1s
+# the CRNG is not seeded on either kernel, so an unpatched guest wedges there.
+# The late run in /tests/ is a regression net for a kernel that unblocks early
+# but breaks the substituted path afterwards.
+
+plugins:
+  igloo_settings:
+    settings:
+      random:
+        mode: deterministic
+
+  verifier:
+    conditions:
+      # The bug reproduces before the firmware's init runs: an unpatched
+      # kernel never returns from the early blocking getrandom().
+      entropy+early_probe:
+        type: file_contains
+        file: console.log
+        string: "[EPROBE] getrandom_probe PASS (0 failures)"
+      # Same probe once userspace is up, catching a kernel that unblocks the
+      # cold wait but mishandles the substituted read path.
+      entropy+late_probe:
+        type: file_contains
+        file: shared/tests/entropy.sh/stdout
+        string: "getrandom_probe PASS (0 failures)"
+      entropy+script:
+        type: file_contains
+        file: console.log
+        string: "/tests/entropy.sh PASS"
+      # Proves the whole settings round trip really happened: the guest kernel
+      # issued the hypercall, this Penguin recognised the key, and the value it
+      # served is the one the project configured. If the hypercall number or
+      # the argument convention were wrong, the kernel would silently fall back
+      # to its compiled-in default and every check above would still pass on
+      # 6.13 (where the CRNG seeds on its own).
+      entropy+setting_served:
+        type: yaml_contains
+        file: igloo_settings.yaml
+        subkeys:
+          configured:
+            random.mode: 2
+          queried:
+            random.mode: ok
+
+static_files:
+  # Sourced right after 10_setup_mounts.sh brings up /proc and devtmpfs, long
+  # before the firmware's own init. This is the earliest point in userspace, and
+  # the point at which an unpatched kernel wedges.
+  #
+  # Sourced, not executed: it must never call `exit`, or it takes init with it.
+  /igloo/source.d/15_entropy_probe.sh:
+    type: inline_file
+    contents: |
+      BB=/igloo/utils/busybox
+      P=/proc/sys/kernel/random
+      echo "[EPROBE] t=$($BB cut -d' ' -f1 /proc/uptime) entropy_avail=$($BB cat $P/entropy_avail 2>&1) poolsize=$($BB cat $P/poolsize 2>&1)"
+      # The tar round trip does not reliably preserve the exec bit.
+      $BB chmod +x /getrandom_probe 2>/dev/null
+      if [ -f /getrandom_probe ]; then
+        /getrandom_probe 2>&1 | $BB sed 's/^/[EPROBE] /'
+      else
+        echo "[EPROBE] getrandom_probe missing"
+      fi
+      echo "[EPROBE] t=$($BB cut -d' ' -f1 /proc/uptime) entropy_avail_after=$($BB cat $P/entropy_avail 2>&1)"
+    mode: 493
+
+  /tests/entropy.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      P=/proc/sys/kernel/random
+      rc=0
+      ts() { $BB cut -d' ' -f1 /proc/uptime; }
+
+      echo "t=$(ts) == getrandom_probe =="
+      $BB chmod +x /getrandom_probe 2>/dev/null
+      if [ -f /getrandom_probe ]; then
+        /getrandom_probe || rc=1
+      else
+        echo "getrandom_probe missing"
+        rc=1
+      fi
+
+      # entropy_avail has to look non-trivial. On 4.10 that is the patched
+      # proc_do_entropy reporting a full pool while unblocked; on 6.13 the pool
+      # really is credited by now. A zero here means a guest that polls this
+      # file before using /dev/random would still decide to wait.
+      avail=$($BB cat $P/entropy_avail 2>/dev/null)
+      echo "t=$(ts) entropy_avail=$avail"
+      case "$avail" in
+        ''|*[!0-9]*) echo "FAIL entropy_avail unreadable"; rc=1 ;;
+        0)           echo "FAIL entropy_avail is 0"; rc=1 ;;
+        *)           echo "PASS entropy_avail" ;;
+      esac
+
+      # /dev/urandom has never blocked, so this is a plain sanity check that the
+      # substituted path did not break the one interface that always worked.
+      if $BB timeout 10 $BB dd if=/dev/urandom bs=32 count=1 of=/dev/null 2>/dev/null; then
+        echo "PASS urandom_read"
+      else
+        echo "FAIL urandom_read"; rc=1
+      fi
+
+      echo "t=$(ts) == done rc=$rc =="
+      exit $rc
+    mode: 73

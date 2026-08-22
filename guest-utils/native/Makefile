@@ -96,6 +96,12 @@ out/%/proc_mtd_dynamic: proc_mtd_dynamic.c
 	@mkdir -p $(dir $@)
 	$(CC_$*) $(CFLAGS_DYNAMIC_$*) -Wl,--dynamic-linker=/igloo/dylibs/ld-musl-$*.so.1 $< -o $@ -ldl
 
+# Static: lib_inject must not be in the picture when the thing under test is a
+# syscall's blocking behaviour (penguin#918).
+out/%/getrandom_probe: getrandom_probe.c
+	@mkdir -p $(dir $@)
+	$(CC_$*) $(CFLAGS_$*) $< -o $@
+
 out/%/test_executable: test_executable.c
 	@mkdir -p $(dir $@)
 	$(CC_$*) $(filter-out -s,$(CFLAGS_$*)) $< -o $@
