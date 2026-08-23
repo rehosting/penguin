@@ -1,0 +1,100 @@
+# penguin#918, the `unblock` half of random.mode.
+#
+# entropy.yaml runs the same probe with `deterministic`, which is strictly
+# stronger for stall coverage -- igloo_random_deterministic() implies
+# igloo_random_unblocked(), so it reaches every unblocking call site. But it
+# reaches them by the *substituting* branch, and on 4.10 `unblock` selects a
+# different one:
+#
+#     if (igloo_random_deterministic())
+#             return igloo_random_read_user(buf, nbytes);   <- entropy.yaml
+#     if (igloo_random_unblocked())
+#             return extract_crng_user(buf, nbytes);        <- this fixture
+#
+# With only entropy.yaml, that second return is never executed by any test:
+# real firmware asking for real (just non-blocking) randomness is the default
+# mode a user would pick, and it would be the untested one.
+#
+# It cannot join the merged suite, because random.mode is one scalar per boot
+# and the merged config pins `deterministic`. Run standalone in CI on
+# armel/4.10 -- 4.10 because that is the tree where the branch is distinct.
+# See rehosting/penguin#940 for the isolated-fixture pattern.
+
+plugins:
+  igloo_settings:
+    settings:
+      random:
+        mode: unblock
+
+  verifier:
+    conditions:
+      # Same no-stall contract as entropy.yaml, before the firmware's init.
+      entropy_unblock+early_probe:
+        type: file_contains
+        file: console.log
+        string: "[EPROBE] getrandom_probe PASS (0 failures)"
+      entropy_unblock+late_probe:
+        type: file_contains
+        file: shared/tests/entropy_unblock.sh/stdout
+        string: "getrandom_probe PASS (0 failures)"
+      entropy_unblock+script:
+        type: file_contains
+        file: console.log
+        string: "/tests/entropy_unblock.sh PASS"
+      # The branch under test is selected by the *value*, so pin it: a run that
+      # silently fell back to the compiled-in default would take neither branch
+      # and every check above would still pass on 6.13.
+      entropy_unblock+setting_served:
+        type: yaml_contains
+        file: igloo_settings.yaml
+        subkeys:
+          configured:
+            random.mode: 1
+          queried:
+            random.mode: ok
+
+static_files:
+  /igloo/source.d/15_entropy_probe.sh:
+    type: inline_file
+    contents: |
+      BB=/igloo/utils/busybox
+      P=/proc/sys/kernel/random
+      echo "[EPROBE] mode=unblock t=$($BB cut -d' ' -f1 /proc/uptime) entropy_avail=$($BB cat $P/entropy_avail 2>&1)"
+      # The tar round trip does not reliably preserve the exec bit.
+      $BB chmod +x /getrandom_probe 2>/dev/null
+      if [ -f /getrandom_probe ]; then
+        /getrandom_probe 2>&1 | $BB sed 's/^/[EPROBE] /'
+      else
+        echo "[EPROBE] getrandom_probe missing"
+      fi
+    mode: 493
+
+  /tests/entropy_unblock.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      P=/proc/sys/kernel/random
+      rc=0
+      echo "t=$($BB cut -d' ' -f1 /proc/uptime) == getrandom_probe (mode=unblock) =="
+      $BB chmod +x /getrandom_probe 2>/dev/null
+      if [ -f /getrandom_probe ]; then
+        /getrandom_probe || rc=1
+      else
+        echo "getrandom_probe missing"; rc=1
+      fi
+
+      # proc_do_entropy reports a full pool whenever unblocked, which is the
+      # `unblock` predicate rather than the `deterministic` one -- so a nonzero
+      # value here is evidence this mode reached that call site too.
+      avail=$($BB cat $P/entropy_avail 2>/dev/null)
+      echo "entropy_avail=$avail"
+      case "$avail" in
+        ''|*[!0-9]*) echo "FAIL entropy_avail unreadable"; rc=1 ;;
+        0)           echo "FAIL entropy_avail is 0"; rc=1 ;;
+        *)           echo "PASS entropy_avail" ;;
+      esac
+
+      echo "t=$($BB cut -d' ' -f1 /proc/uptime) == done rc=$rc =="
+      exit $rc
+    mode: 73

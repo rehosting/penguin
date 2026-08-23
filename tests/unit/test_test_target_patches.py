@@ -176,6 +176,41 @@ def test_getrandom_probe_is_built_static():
         "someone changed the linkage"
 
 
+def test_probe_covers_the_readiness_paths():
+    """random_poll() is a patched call site with no other test.
+
+    It computes its own mask -- on 4.10 from the input pool directly, not from
+    anything proc_do_entropy() reports -- so unblocking the read paths leaves
+    poll() waiting forever, and the only wakeup is entropy being credited. The
+    read-side probes cannot see that. poll(), select() and epoll_wait() reach
+    the same ->poll through three different kernel implementations and real
+    daemons use all three, so require all three by name.
+    """
+    src = (REPO_ROOT / "guest-utils" / "native" / "getrandom_probe.c").read_text()
+    for call in ("poll(", "select(", "epoll_wait("):
+        assert call in src, f"probe does not exercise {call}"
+    for name in ("dev_random_poll", "dev_random_select", "dev_random_epoll"):
+        assert name in src, f"probe reports no {name} check"
+
+
+def test_probe_bulk_read_exceeds_one_fill_block():
+    """Both trees fill userspace from a 64-byte on-stack block, so a 32-byte
+    read runs the loop exactly once -- a short-read or -EFAULT bug in the
+    multi-block path is invisible until the request exceeds one block."""
+    src = (REPO_ROOT / "guest-utils" / "native" / "getrandom_probe.c").read_text()
+    m = re.search(r"^#define BULK_BYTES\s+(\d+)", src, re.M)
+    assert m, "no BULK_BYTES"
+    assert int(m.group(1)) > 64, "bulk read does not exceed one fill block"
+
+
+def test_probe_checks_grnd_random_separately():
+    """On 4.10 the syscall routes GRND_RANDOM straight into _random_read(),
+    skipping crng_wait_ready() -- so a fix that unblocks getrandom(0) can leave
+    getrandom(GRND_RANDOM) wedged. Different function, own check."""
+    src = (REPO_ROOT / "guest-utils" / "native" / "getrandom_probe.c").read_text()
+    assert "GRND_RANDOM" in src and "getrandom_random" in src
+
+
 # --- fixtures nothing runs -------------------------------------------------- #
 
 # Fixtures that are deliberately, or historically, not run anywhere. Each entry
@@ -259,3 +294,33 @@ def test_netbinds_announce_runs_standalone_in_ci():
         other = _load(TARGET / "patches" / "tests" / merged)
         assert other["plugins"]["netbinds"]["announce_debounce_s"] == 0, \
             f"{merged} no longer pins 0; re-check whether the conflict still holds"
+
+
+def test_entropy_unblock_runs_standalone_in_ci():
+    """`unblock` is a distinct branch from `deterministic` on 4.10
+    (extract_crng_user vs igloo_random_read_user) and random.mode is one scalar
+    per boot, so it cannot ride along in the merged suite -- which pins
+    `deterministic`. Without a standalone job the branch a user is most likely
+    to select would be the untested one."""
+    ci = CI_WORKFLOW.read_text()
+    assert "-t entropy_unblock.yaml" in ci
+    listed = {p.split("/")[-1] for p in (_load(BASE_CONFIG).get("patches") or [])}
+    assert "entropy_unblock.yaml" not in listed, \
+        "in the merged suite it would fight entropy.yaml over random.mode"
+
+    tests = TARGET / "patches" / "tests"
+    unblock = _load(tests / "entropy_unblock.yaml")
+    merged = _load(tests / "entropy.yaml")
+
+    def mode(cfg):
+        return cfg["plugins"]["igloo_settings"]["settings"]["random"]["mode"]
+
+    assert mode(unblock) == "unblock"
+    assert mode(merged) == "deterministic"
+    assert mode(unblock) != mode(merged), \
+        "the whole point is that the two fixtures select different branches"
+
+    # And it must assert the value actually served, or a run that silently fell
+    # back to the compiled-in default would still pass every other check.
+    served = unblock["plugins"]["verifier"]["conditions"]["entropy_unblock+setting_served"]
+    assert served["subkeys"]["configured"]["random.mode"] == 1

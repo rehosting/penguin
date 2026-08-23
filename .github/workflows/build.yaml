@@ -348,6 +348,16 @@ jobs:
         if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'armel' && matrix.kernel == '6.13' }}
         run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t netbinds_announce.yaml
 
+      # random.mode is one scalar per boot and the merged suite pins
+      # `deterministic`, so the `unblock` branch of the penguin#918 patches --
+      # the mode a user picks when they want real randomness that merely does
+      # not block -- has no coverage there. On 4.10 it is a genuinely different
+      # return (extract_crng_user vs igloo_random_read_user), which is why this
+      # runs on 4.10 rather than 6.13.
+      - name: Isolated fixture -- entropy_unblock (armel/4.10 only)
+        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'armel' && matrix.kernel == '4.10' }}
+        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t entropy_unblock.yaml
+
       - name: Test Report
         uses: dorny/test-reporter@v2.1.1
         if: ${{ needs.changes.outputs.run_tests == 'true'  && ((success() || failure()) && github.event.pull_request.head.repo.full_name == github.repository)}}
