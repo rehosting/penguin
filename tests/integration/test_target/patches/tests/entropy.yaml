@@ -8,8 +8,15 @@
 # plugin over a hypercall during early boot.
 #
 # `deterministic` is used here rather than `unblock` because it is strictly
-# stronger: it exercises the unblocking call sites *and* the output-substitution
-# ones, so one config covers every patched site.
+# stronger for stall coverage: igloo_random_deterministic() implies
+# igloo_random_unblocked(), so it reaches every unblocking call site as well as
+# the output-substitution ones.
+#
+# It does not, however, cover every patched *branch*. On 4.10 `unblock` selects
+# a different return in _random_read() (extract_crng_user rather than
+# igloo_random_read_user), and random.mode is one scalar per boot, so that
+# branch needs its own run: patches/tests/entropy_unblock.yaml, wired into CI
+# standalone on armel/4.10.
 #
 # The probe runs twice. The early run, sourced from /igloo/source.d before the
 # firmware's own init, is the one that actually reproduces the bug -- at t<1s
