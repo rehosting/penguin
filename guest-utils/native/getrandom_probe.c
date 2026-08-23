@@ -43,8 +43,9 @@
  *   -> dev_random_poll, dev_random_select, dev_random_epoll
  *
  * And two interfaces that never block but never become satisfied either, so
- * anything looping on them spins instead of sleeping: entropy_avail (checked by
- * the shell half of the fixture) and RNDGETENTCNT (the INFO line below).
+ * anything looping on them spins instead of sleeping. Both are now gated on
+ * random.mode: entropy_avail (checked by the shell half of the fixture) and
+ * RNDGETENTCNT (-> rndgetentcnt_nonzero).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -580,11 +581,16 @@ static void probe_kernel_randomness(void)
 }
 
 /*
- * RNDGETENTCNT is *not* patched, on either tree: it reads the input pool's
- * entropy count directly, so under emulation it stays at or near zero even
- * with random.mode set. Recorded rather than asserted, because a daemon that
- * loops on this ioctl waiting for a threshold is a stall this fix does not
- * address -- and leaving that undocumented is how it gets rediscovered.
+ * RNDGETENTCNT, the ioctl counterpart of entropy_avail. Both report the same
+ * pool, and a daemon looping on either one waiting for a threshold spins for
+ * the lifetime of the machine on a pool nothing ever credits -- so both are
+ * gated on random.mode and both must answer.
+ *
+ * The count is always printed, because the number is the evidence. A failing
+ * ioctl is reported as INFO rather than FAIL: that is a property of how
+ * /dev/random is modelled in a given project, not of the kernel patch. A
+ * *successful* ioctl reporting zero is a real failure, since every read path
+ * in this probe just came back unblocked from the same pool.
  */
 static void probe_entropy_count(void)
 {
@@ -596,12 +602,16 @@ static void probe_entropy_count(void)
 		note("rndgetentcnt_skipped", "open failed");
 		return;
 	}
-	if (ioctl(fd, RNDGETENTCNT, &cnt) != 0)
+	if (ioctl(fd, RNDGETENTCNT, &cnt) != 0) {
 		snprintf(detail, sizeof(detail), "ioctl errno=%d", errno);
-	else
-		snprintf(detail, sizeof(detail), "%d bits (unpatched path)", cnt);
+		close(fd);
+		note("rndgetentcnt_skipped", detail);
+		return;
+	}
 	close(fd);
+	snprintf(detail, sizeof(detail), "%d bits", cnt);
 	note("rndgetentcnt", detail);
+	check("rndgetentcnt_nonzero", cnt > 0, cnt > 0 ? "" : detail);
 }
 
 int main(void)

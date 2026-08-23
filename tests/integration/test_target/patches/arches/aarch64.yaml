@@ -47,6 +47,17 @@ static_files:
 
 
 plugins:
+  # This file declares the two tests below, so it has to declare what they
+  # need: the plugins that answer their 32-bit magic (0xcafebab3) with 13.
+  # Both were being inherited by luck from patches/tests/hypercall.yaml and
+  # patches/tests/portalcall.yaml, which only load in the merged suite. Any
+  # `test.py -t <other fixture>` run on aarch64 strips those, nothing answers
+  # the magic, and both tests fail with the call returning one of its own
+  # arguments -- which reads as a 32-bit-compat regression and is not one.
+  # (portal_test is not the portalcall dependency: it serves an ioctl-based
+  # portal, send_syscall ioctl 0x89f3, not send_portalcall.)
+  hypercall_test: {}
+  portalcall_test: {}
   verifier:
     conditions:
       arm32hypercall+console:
