@@ -189,6 +189,7 @@ penguin_run() {
     local extra_docker_args=""
     local standalone=false
     local tap=false # --tap: attach the guest to a tap in the container (network.tap)
+    local rr=false  # --rr: allow the KVM recorder's PMU counters (core.rr_record)
     local engine_override="" # --docker/--podman/--engine; empty means auto-detect
 
     # Process each command-line argument
@@ -226,6 +227,8 @@ penguin_run() {
                 echo "  --tap: Create tap0 (10.10.10.1/24) in the container for a guest NIC (config: network.tap), and forward"
                 echo "         connections to the container's address to the guest at 10.10.10.10. Adds NET_ADMIN, /dev/net/tun"
                 echo "         and /dev/vhost-net; the container starts as root for the setup, then drops to your uid/gid."
+                echo "  --rr: Allow the KVM recorder (config: core.rr_record) to count the guest's instructions with the"
+                echo "        host PMU (adds CAP_PERFMON). The host must run the exit forwarder, rr-helper.py, as root."
                 echo "  --extra_docker_args: Extra arguments to pass to the container engine. For example --extra_docker_args \"-p 8000:80\" to expose container port 80 on host port 8000."
                 echo "  --docker: Force use of the docker engine."
                 echo "  --podman: Force use of the podman engine."
@@ -300,6 +303,10 @@ penguin_run() {
                 ;;
             --tap)
                 tap=true
+                shift
+                ;;
+            --rr)
+                rr=true
                 shift
                 ;;
             --docker)
@@ -1347,6 +1354,11 @@ penguin_run() {
         docker_cmd+=("-u" "$(id -u):$(id -g)")
     fi
     docker_cmd+=("--cap-add=NET_BIND_SERVICE")
+    # core.rr_record counts the guest's instructions with perf_event_open(),
+    # which the default seccomp profile only allows with CAP_PERFMON.
+    if $rr; then
+        docker_cmd+=("--cap-add=PERFMON")
+    fi
 
     docker_cmd+=("$image")
 

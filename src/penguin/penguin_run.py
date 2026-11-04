@@ -1116,10 +1116,12 @@ def run_config(
 
     args = args + console_out + root_shell
 
-    if conf["core"].get("cpu", None):
-        args += ["-cpu", conf["core"]["cpu"]]
-    elif q_config.get("cpu", None):
-        args += ["-cpu", q_config["cpu"]]
+    cpu = conf["core"].get("cpu", None) or q_config.get("cpu", None)
+    if cpu and conf["core"].get("rr_record", False) and "pmu=" not in cpu:
+        # The recorder counts the guest's instructions with the host PMU.
+        cpu += ",pmu=off"
+    if cpu:
+        args += ["-cpu", cpu]
 
     # ############ Reduce determinism ##############
 
@@ -1136,11 +1138,40 @@ def run_config(
     # Add vsock args
     args += vsock_args
 
+    rr_record = conf["core"].get("rr_record", False)
+    if rr_record:
+        if execution_mode != "kvm":
+            raise ValueError("core.rr_record needs core.execution_mode: kvm")
+        if vpn_enabled:
+            raise ValueError(
+                "core.rr_record cannot record the vpn's vhost-user-vsock device, "
+                "which writes guest RAM from another process: disable the vpn plugin"
+            )
+        if conf["core"].get("smp", 1) > 1:
+            raise ValueError("core.rr_record records one vCPU only: set core.smp: 1")
+
     if execution_mode == "kvm":
-        args += ["-accel", "kvm"]
+        if rr_record:
+            rr_log = os.path.join(out_dir, "rr.log")
+            # The interrupt controller in QEMU, so that interrupts reach the
+            # vCPU only between KVM_RUNs, at counts the log can name.
+            args += ["-accel", f"kvm,kernel-irqchip=off,rr-record={rr_log}"]
+            logger.info(f"Recording the vCPU to {rr_log} (needs rr-helper.py running on the host)")
+        else:
+            args += ["-accel", "kvm"]
 
     # Add args from config
     args += shlex.split(conf["core"].get("extra_qemu_args", ""))
+
+    if rr_record:
+        # After extra_qemu_args, so these win: the user-space GIC is a GICv2,
+        # and every virtio notification must exit to QEMU (with ioeventfd, KVM
+        # completes the MMIO write itself and the recorder never sees it).
+        args += [
+            "-machine", "gic-version=2",
+            "-global", "virtio-mmio.ioeventfd=off",
+            "-global", "virtio-pci.ioeventfd=off",
+        ]
 
     # If we have network args
     if network := conf.get("network", None):
@@ -1151,6 +1182,10 @@ def run_config(
             # filter-dump captures in QEMU's userspace net layer, which vhost
             # bypasses; with pcap on, keep the datapath in QEMU.
             vhost = tap.get("vhost", True) and not tap.get("pcap")
+            if vhost and conf["core"].get("rr_record", False):
+                # vhost-net writes guest RAM from the kernel, unrecorded.
+                logger.info("core.rr_record: tap NIC without vhost-net")
+                vhost = False
             if vhost:
                 netdev += ",vhost=on"
             arg_str = f"-netdev {netdev} -device virtio-net-pci,netdev=tap,mac={tap['mac']}"
