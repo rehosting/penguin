@@ -147,8 +147,17 @@ class Core(Plugin):
         if conf["core"].get("root_shell", False):
             if conf["core"].get("root_shell_backend", "vsock") == "telnet":
                 conf["env"]["ROOT_SHELL"] = "1"
-                # Print port info
-                if container_ip := os.environ.get("CONTAINER_IP", None):
+                # Print port info. Under --tap, connections to the container's
+                # address are forwarded to the guest, so the telnet port is only
+                # reachable from inside the container.
+                tap_forward = os.environ.get("PENGUIN_TAP_FORWARD")
+                container_ip = os.environ.get("CONTAINER_IP", None)
+                if container_ip and tap_forward:
+                    self.logger.info(
+                        f"{container_ip} is forwarded to the guest ({tap_forward}), "
+                        f"so the root shell is only on localhost:{telnet_port} in the container"
+                    )
+                if container_ip and not tap_forward:
                     self.logger.info(
                         f"Root shell will be available at: {container_ip}:{telnet_port}"
                     )
@@ -170,6 +179,8 @@ class Core(Plugin):
                         self.logger.info(
                             f"Connect with: docker exec -it {container_name} telnet localhost {telnet_port}"
                         )
+                    if tap_forward:
+                        self.logger.info("or: results/<n>/connect.sh")
                 else:
                     self.logger.info(
                         f"Root shell enabled. Connect with docker exec -it [your_container_name] telnet localhost {telnet_port}"

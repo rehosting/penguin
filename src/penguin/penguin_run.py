@@ -364,13 +364,18 @@ exec "$ENGINE" exec -i "$CONTAINER" python3 "$GUEST_CMD" "$@"
     host = container_ip or "<container-ip>"
     hint = ["# Front doors onto the SAME session (guest speaks only vsock):"]
     tport = "" if telnet_port == 23 else f" {telnet_port}"
-    hint.append(f"#   telnet {host}{tport}")
-    if ssh_port is not None:
-        sport = "" if ssh_port == 22 else f" -p {ssh_port}"
-        hint.append(f"#   ssh root@{host}{sport}")
-    if not container_ip:
-        hint.append("#   (container IP is in runtime.yaml; or from the host: "
-                    f"'<engine> exec -it {cname} telnet localhost {telnet_port}')")
+    if os.environ.get("PENGUIN_TAP_FORWARD"):
+        # --tap forwards connections to the container's address to the guest,
+        # so the front doors answer only from inside the container
+        hint.append(f"#   <engine> exec -it {cname} telnet localhost {telnet_port}")
+    else:
+        hint.append(f"#   telnet {host}{tport}")
+        if ssh_port is not None:
+            sport = "" if ssh_port == 22 else f" -p {ssh_port}"
+            hint.append(f"#   ssh root@{host}{sport}")
+        if not container_ip:
+            hint.append("#   (container IP is in runtime.yaml; or from the host: "
+                        f"'<engine> exec -it {cname} telnet localhost {telnet_port}')")
     frontdoor_hint = "\n".join(hint) + "\n"
     return (tmpl
             .replace("@@CONTAINER@@", cname)

@@ -74,6 +74,9 @@ def main() -> None:
     setup_tap(args.ifname, args.uid, args.gid, args.host_addr)
     if os.path.exists(f"/sys/class/net/{args.uplink}"):
         forward_to_guest(args.uplink, args.guest_ip)
+        # Tells penguin that <container ip>:<port> now reaches the guest, not
+        # the container (e.g. the serial root shell's telnet port)
+        os.environ["PENGUIN_TAP_FORWARD"] = args.guest_ip
         print(f"[tap] {args.ifname} {args.host_addr} up; connections to this "
               f"container's {args.uplink} address are forwarded to {args.guest_ip}",
               flush=True)
