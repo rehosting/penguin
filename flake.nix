@@ -392,6 +392,9 @@
               # handler uses its penguin_guest_hypercall_wanted(). The mailbox
               # patch goes last: it answers the mailbox doorbell (0xC3001338)
               # without a vCPU register sync (pyplugins/apis/hypercall.py).
+              # The aarch32 patch forwards and handles the SMC32 form of the
+              # hypercall that a 32-bit guest kernel (-cpu host,aarch64=off)
+              # issues.
               # TODO: upstream to rehosting/qemu and drop.
               # It also turns on vhost-net (in-kernel virtio-net datapath, used
               # by network.tap), which build.sh disables along with the
@@ -402,6 +405,7 @@
                     ./nix/patches/qemu-penguin-kvm-registered-hypercalls.patch
                     ./nix/patches/qemu-arm-kvm-smccc-hypercall.patch
                     ./nix/patches/qemu-penguin-kvm-mailbox.patch
+                    ./nix/patches/qemu-arm-kvm-smccc-hypercall-aarch32.patch
                   ];
                   postPatch = (old.postPatch or "") + ''
                     substituteInPlace build.sh \

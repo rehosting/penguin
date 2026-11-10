@@ -167,6 +167,25 @@ class TestKVMQemu(unittest.TestCase):
         self.assertEqual(qemu.arch.get_arg(None, 1), 0)
 
     @patch.object(cffi.FFI, "dlopen")
+    def test_aarch32_guest_on_aarch64_library(self, mock_dlopen):
+        # A 32-bit ARM guest under KVM on an arm64 host: the library and its
+        # headers are found by the library's arch, the guest's word size and
+        # registers come from the guest's.
+        mock_dlopen.return_value = self._fake_lib()
+        lib = Path(self.tmpdir.name) / "libqemu-kvm-aarch64.so"
+        lib.write_text("fake")
+        (Path(self.tmpdir.name) / "qemu_cffi_kvm_aarch64.h").write_text(MINIMAL_CDEF)
+        with patch("pyplugins.compat.qemu_compat.QEMU_INSTALL_LIB_DIR", Path(self.tmpdir.name)):
+            qemu = KVMQemu.from_installation("kvm", "arm", lib_arch="aarch64")
+
+        self.assertEqual(qemu.lib_path, lib)
+        self.assertEqual(qemu.header_path.name, "qemu_cffi_kvm_aarch64.h")
+        self.assertEqual(qemu.arch_name, "arm")
+        self.assertEqual(qemu.bits, 32)
+        self.assertEqual(qemu.arch.nr_reg, "r7")
+        self.assertEqual(qemu.to_unsigned_guest(-1), 0xFFFFFFFF)
+
+    @patch.object(cffi.FFI, "dlopen")
     def test_hypercall_registration(self, mock_dlopen):
         mock_dlopen.return_value = self._fake_lib()
         qemu = KVMQemu(str(self.lib_path), "x86_64", header_path=str(self.header_path))

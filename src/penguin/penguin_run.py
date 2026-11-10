@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import json
+import platform
 import shutil
 import shlex
 import subprocess
@@ -1116,8 +1117,20 @@ def run_config(
 
     args = args + console_out + root_shell
 
-    if conf["core"].get("cpu", None):
-        args += ["-cpu", conf["core"]["cpu"]]
+    # A 32-bit ARM kernel under KVM on an arm64 host runs on the aarch64 KVM
+    # build (the only one built there) with the host CPU's AArch32 view.
+    aarch32_kvm = (
+        conf["core"].get("execution_mode", "qemu") == "kvm"
+        and q_config["arch"] == "arm"
+        and platform.machine().lower() in ("aarch64", "arm64")
+    )
+
+    if cpu := conf["core"].get("cpu", None):
+        if aarch32_kvm and "aarch64=" not in cpu:
+            cpu += ",aarch64=off"
+        args += ["-cpu", cpu]
+    elif aarch32_kvm:
+        args += ["-cpu", "host,aarch64=off"]
     elif q_config.get("cpu", None):
         args += ["-cpu", q_config["cpu"]]
 
@@ -1196,10 +1209,13 @@ def run_config(
     with print_to_log(stdout_path, stderr_path):
         qemu_mode = "kvm" if execution_mode == "kvm" else "system"
         qemu_lib_arch = q_config["arch"] if qemu_mode == "kvm" else archend
-        logger.info("Using %s execution mode for %s", execution_mode, qemu_lib_arch)
-        panda = KVMQemu.from_installation(qemu_mode, qemu_lib_arch)
+        kvm_lib_arch = "aarch64" if aarch32_kvm else None
+        logger.info("Using %s execution mode for %s%s", execution_mode, qemu_lib_arch,
+                    " (AArch32 on the aarch64 KVM build)" if aarch32_kvm else "")
+        panda = KVMQemu.from_installation(qemu_mode, qemu_lib_arch, lib_arch=kvm_lib_arch)
         args = ["-L", "/usr/local/share/qemu/"] + args
-        panda.panda_args = [f"qemu-system-{q_config['arch']}", "-m", conf["core"]["mem"]] + args
+        panda.panda_args = [f"qemu-system-{kvm_lib_arch or q_config['arch']}",
+                            "-m", conf["core"]["mem"]] + args
 
     # Plugins names are given out of order (by nature of yaml and sorting),
     # but plugins may have dependencies. We sort by dependencies

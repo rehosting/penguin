@@ -1,0 +1,129 @@
+From 7c6acb98636fb8fb6c1507a4f18675e7992a65a4 Mon Sep 17 00:00:00 2001
+From: Jacques Becker <jacques.becker20@gmail.com>
+Date: Tue, 10 Nov 2026 16:16:22 -0500
+Subject: [PATCH] target/arm/kvm: forward penguin hypercalls from an AArch32
+ guest kernel
+
+A 32-bit guest kernel (-cpu host,aarch64=off) re-issues the IGLOO
+hypercall instruction, which UNDEFs on hardware, as SMCCC function
+0x83001337: the SMC32 counterpart of the arm64 kernel's 0xC3001337, with
+r0 = function ID, r6 = argument 0, r1..r4 = arguments 1..4 and r7 = the
+hypercall number. Forward it to userspace too, and handle it as the
+AArch64 call is handled: answer an unregistered number from four
+single-register ioctls, otherwise sync the vCPU and dispatch it with
+env->regs[]. The result goes back in r0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ target/arm/kvm.c | 80 +++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 66 insertions(+), 14 deletions(-)
+
+diff --git a/target/arm/kvm.c b/target/arm/kvm.c
+index 0271411..22c566b 100644
+--- a/target/arm/kvm.c
++++ b/target/arm/kvm.c
+@@ -61,6 +61,19 @@
+  */
+ #define PENGUIN_SMCCC_HYPERCALL 0xC3001337u
+ 
++/*
++ * The same call from an AArch32 guest kernel (a 32-bit kernel run with
++ * -cpu host,aarch64=off), where the hypercall instruction is
++ * "mcr p7, 0, r0, c0, c0, 0" (r7 = number, r0..r3 = arguments, result in
++ * r0). It is re-issued as the SMC32 counterpart of the call above:
++ *
++ *   r0 = PENGUIN_SMCCC_HYPERCALL32, r6 = original r0 (argument 0),
++ *   r1..r4 = arguments 1..4, r7 = penguin hypercall number.
++ *
++ * The result is returned in r0, and the guest copies r1..r5 and r7 back.
++ */
++#define PENGUIN_SMCCC_HYPERCALL32 0x83001337u
++
+ /*
+  * The hypercall mailbox doorbell (igloo_driver portal/mailbox.h). The call's
+  * number, arguments, buffers and result live in a guest-physical page that
+@@ -636,22 +649,33 @@ int kvm_arch_get_default_type(MachineState *ms)
+  */
+ static void kvm_arm_install_penguin_smccc_filter(KVMState *s)
+ {
+-    struct kvm_smccc_filter filter = {
+-        .base = PENGUIN_SMCCC_HYPERCALL,
+-        .nr_functions = 2,      /* PENGUIN_SMCCC_HYPERCALL, PENGUIN_SMCCC_MAILBOX */
+-        .action = KVM_SMCCC_FILTER_FWD_TO_USER,
+-    };
+-    struct kvm_device_attr attr = {
+-        .group = KVM_ARM_VM_SMCCC_CTRL,
+-        .attr = KVM_ARM_VM_SMCCC_FILTER,
+-        .addr = (uintptr_t)&filter,
++    static const struct kvm_smccc_filter filters[] = {
++        {
++            .base = PENGUIN_SMCCC_HYPERCALL,
++            .nr_functions = 2,  /* PENGUIN_SMCCC_HYPERCALL, PENGUIN_SMCCC_MAILBOX */
++            .action = KVM_SMCCC_FILTER_FWD_TO_USER,
++        },
++        {
++            .base = PENGUIN_SMCCC_HYPERCALL32,
++            .nr_functions = 1,
++            .action = KVM_SMCCC_FILTER_FWD_TO_USER,
++        },
+     };
+-    int err = kvm_vm_ioctl(s, KVM_SET_DEVICE_ATTR, &attr);
+ 
+-    if (err < 0) {
+-        warn_report("kvm: failed to install penguin SMCCC filter (needs "
+-                    "Linux 6.4+): %s; penguin hypercalls will not reach QEMU",
+-                    strerror(-err));
++    for (int i = 0; i < ARRAY_SIZE(filters); i++) {
++        struct kvm_device_attr attr = {
++            .group = KVM_ARM_VM_SMCCC_CTRL,
++            .attr = KVM_ARM_VM_SMCCC_FILTER,
++            .addr = (uintptr_t)&filters[i],
++        };
++        int err = kvm_vm_ioctl(s, KVM_SET_DEVICE_ATTR, &attr);
++
++        if (err < 0) {
++            warn_report("kvm: failed to install penguin SMCCC filter (needs "
++                        "Linux 6.4+): %s; penguin hypercalls will not reach "
++                        "QEMU", strerror(-err));
++            return;
++        }
+     }
+ }
+ 
+@@ -1661,8 +1685,36 @@ static void kvm_arm_handle_smccc_hypercall(CPUState *cs, struct kvm_run *run)
+         }
+     }
+ 
++    /* The same for an AArch32 caller, whose r0..r7 are x0..x7. */
++    if (run->hypercall.nr == PENGUIN_SMCCC_HYPERCALL32 && !cs->vcpu_dirty) {
++        uint64_t pstate, nr, a0;
++
++        if (!kvm_get_one_reg(cs, PENGUIN_CORE_REG(regs.pstate), &pstate) &&
++            (pstate & PSTATE_nRW) &&
++            !kvm_get_one_reg(cs, PENGUIN_CORE_REG(regs.regs[7]), &nr) &&
++            !penguin_guest_hypercall_wanted((uint32_t)nr) &&
++            !kvm_get_one_reg(cs, PENGUIN_CORE_REG(regs.regs[6]), &a0)) {
++            a0 = (uint32_t)a0;
++            if (!kvm_set_one_reg(cs, PENGUIN_CORE_REG(regs.regs[0]), &a0)) {
++                return;
++            }
++        }
++    }
++
+     kvm_cpu_synchronize_state(cs);
+ 
++    if (run->hypercall.nr == PENGUIN_SMCCC_HYPERCALL32 && !is_a64(env)) {
++        if (penguin_handle_guest_hypercall(cs, env->regs[7],
++                                           env->regs[6], env->regs[1],
++                                           env->regs[2], env->regs[3],
++                                           env->regs[4], 0, &ret)) {
++            env->regs[0] = ret;
++        } else {
++            env->regs[0] = env->regs[6];
++        }
++        return;
++    }
++
+     if (run->hypercall.nr != PENGUIN_SMCCC_HYPERCALL || !is_a64(env)) {
+         /* Not ours: answer as KVM does for calls it doesn't implement. */
+         if (is_a64(env)) {

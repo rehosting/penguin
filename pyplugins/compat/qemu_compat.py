@@ -514,6 +514,11 @@ class QemuCompat:
     The historical class name is retained because Penguin plugins expect a
     PANDA-like object. Use mode="kvm" for libqemu-kvm-ARCH.so and
     mode="system" for libqemu-system-ARCH.so.
+
+    `arch` is the guest's architecture: it sets the word size, registers and
+    calling conventions. `lib_arch` names the QEMU library (and its CFFI and
+    CPUArchState headers) when that differs, as for a 32-bit ARM guest run on
+    the aarch64 KVM library with -cpu host,aarch64=off.
     """
 
     def __init__(
@@ -522,6 +527,7 @@ class QemuCompat:
         arch: str,
         mode: str = "kvm",
         header_path: Optional[str] = None,
+        lib_arch: Optional[str] = None,
     ):
         self.mode = _mode_prefix(mode)
         self.arch_name = self._normalize_arch_name(arch)
@@ -531,9 +537,9 @@ class QemuCompat:
         if self.arch_name in {"mipseb", "mips64eb", "mips", "mips64", "powerpc", "powerpc64", "ppc", "ppc64"}:
             self.endianness = "big"
 
-        self._requested_arch = arch
+        self._lib_arch = lib_arch or arch
         self.lib_path, self.header_path = resolve_qemu_paths(
-            self.mode, arch, lib_path=lib_path, header_path=header_path
+            self.mode, self._lib_arch, lib_path=lib_path, header_path=header_path
         )
         self.ffi = cffi.FFI()
         cdef_source = self.header_path.read_text() if self.header_path else MINIMAL_CDEF
@@ -731,8 +737,8 @@ class QemuCompat:
         return True
 
     @classmethod
-    def from_installation(cls, mode: str, arch: str):
-        return cls(None, arch, mode=mode)
+    def from_installation(cls, mode: str, arch: str, lib_arch: Optional[str] = None):
+        return cls(None, arch, mode=mode, lib_arch=lib_arch)
 
     @staticmethod
     def _normalize_arch_name(arch: str) -> str:
@@ -1071,8 +1077,8 @@ class QemuCompat:
         )
 
     def _arch_alias_names(self) -> List[str]:
-        return [self._requested_arch,
-                *_ARCH_FILE_ALIASES.get(self._requested_arch, ())]
+        return [self._lib_arch,
+                *_ARCH_FILE_ALIASES.get(self._lib_arch, ())]
 
     def _load_env_module(self):
         manifest_name = f"qemu_cffi_{self.mode}_manifest.json"
@@ -1120,8 +1126,8 @@ class QemuCompat:
         if self.header_path is not None:
             candidates.append(
                 self.header_path.with_name(self.header_path.stem + "_env.h"))
-        arch_names = [self._requested_arch,
-                      *_ARCH_FILE_ALIASES.get(self._requested_arch, ())]
+        arch_names = [self._lib_arch,
+                      *_ARCH_FILE_ALIASES.get(self._lib_arch, ())]
         for name in arch_names:
             fname = f"qemu_cffi_{self.mode}_{name}_env.h"
             candidates.append(QEMU_INSTALL_HEADER_DIR / fname)
@@ -1172,7 +1178,7 @@ class QemuCompat:
             raise RuntimeError(
                 "CPUArchState declarations unavailable: no compiled env "
                 f"module or generated qemu_cffi_{self.mode}_"
-                f"{self._requested_arch}_env.h was found alongside the "
+                f"{self._lib_arch}_env.h was found alongside the "
                 "QEMU library"
             )
         if cpu is None:
