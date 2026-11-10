@@ -211,9 +211,15 @@ class Hypercall(Plugin):
             self._mb_filter_init(shared_pa)
         mode = MB_MODE_HC
         if getattr(self.panda, "mode", None) == "kvm":
-            # The hvc doorbell needs QEMU's no-sync KVM exit path.
+            # The hvc doorbell needs QEMU's no-sync KVM exit path. A 32-bit
+            # ARM guest (AArch32 on an arm64 host) rings it with the SMC32
+            # function ID, which a QEMU without the AArch32 patch doesn't
+            # forward: every call would silently return its argument 0.
+            supported = ("penguin_kvm_mailbox32_supported"
+                         if self.panda.arch_name == "arm"
+                         else "penguin_kvm_mailbox_supported")
             lib_symbol = getattr(self.panda, "_lib_symbol", None)
-            if lib_symbol is not None and lib_symbol("penguin_kvm_mailbox_supported") is not None:
+            if lib_symbol is not None and lib_symbol(supported) is not None:
                 mode = MB_MODE_HVC
         self.logger.info("mailbox: guest cpu %d at %#x, mode %d", guest_cpu, mb_pa, mode)
         return mode

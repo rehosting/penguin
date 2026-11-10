@@ -628,6 +628,10 @@ class QemuCompat:
                 "bool penguin_kvm_mailbox_supported(void);",
             ),
             (
+                "penguin_kvm_mailbox32_supported",
+                "bool penguin_kvm_mailbox32_supported(void);",
+            ),
+            (
                 "cpu_physical_memory_unmap",
                 "void cpu_physical_memory_unmap(void *buffer, uint64_t len, "
                 "bool is_write, uint64_t access_len);",

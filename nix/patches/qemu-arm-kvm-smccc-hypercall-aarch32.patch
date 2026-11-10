@@ -1,4 +1,4 @@
-From 7c6acb98636fb8fb6c1507a4f18675e7992a65a4 Mon Sep 17 00:00:00 2001
+From fd56c1561b511af4e69d52db6fb790aa168b83ef Mon Sep 17 00:00:00 2001
 From: Jacques Becker <jacques.becker20@gmail.com>
 Date: Tue, 10 Nov 2026 16:16:22 -0500
 Subject: [PATCH] target/arm/kvm: forward penguin hypercalls from an AArch32
@@ -13,13 +13,18 @@ AArch64 call is handled: answer an unregistered number from four
 single-register ioctls, otherwise sync the vCPU and dispatch it with
 env->regs[]. The result goes back in r0.
 
+Its hypercall-mailbox doorbell is likewise the SMC32 counterpart of
+0xC3001338, 0x83001338: forward it too and answer it without a register
+sync. penguin_kvm_mailbox32_supported() tells the host it may offer that
+doorbell to a 32-bit guest.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- target/arm/kvm.c | 80 +++++++++++++++++++++++++++++++++++++++---------
- 1 file changed, 66 insertions(+), 14 deletions(-)
+ target/arm/kvm.c | 96 ++++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 81 insertions(+), 15 deletions(-)
 
 diff --git a/target/arm/kvm.c b/target/arm/kvm.c
-index 0271411..22c566b 100644
+index 0271411..1d197c5 100644
 --- a/target/arm/kvm.c
 +++ b/target/arm/kvm.c
 @@ -61,6 +61,19 @@
@@ -42,7 +47,27 @@ index 0271411..22c566b 100644
  /*
   * The hypercall mailbox doorbell (igloo_driver portal/mailbox.h). The call's
   * number, arguments, buffers and result live in a guest-physical page that
-@@ -636,22 +649,33 @@ int kvm_arch_get_default_type(MachineState *ms)
+@@ -76,6 +89,19 @@ bool penguin_kvm_mailbox_supported(void)
+ {
+     return true;
+ }
++
++/*
++ * The doorbell from an AArch32 guest kernel: the SMC32 counterpart of
++ * PENGUIN_SMCCC_MAILBOX, answered the same way. The export tells the host it
++ * may offer the hvc doorbell to a 32-bit guest.
++ */
++#define PENGUIN_SMCCC_MAILBOX32 0x83001338u
++
++bool __attribute__((visibility("default"))) penguin_kvm_mailbox32_supported(void);
++bool penguin_kvm_mailbox32_supported(void)
++{
++    return true;
++}
+ #define SMCCC_RET_NOT_SUPPORTED ((uint64_t)-1)
+ 
+ const KVMCapabilityInfo kvm_arch_required_capabilities[] = {
+@@ -636,22 +662,33 @@ int kvm_arch_get_default_type(MachineState *ms)
   */
  static void kvm_arm_install_penguin_smccc_filter(KVMState *s)
  {
@@ -50,11 +75,6 @@ index 0271411..22c566b 100644
 -        .base = PENGUIN_SMCCC_HYPERCALL,
 -        .nr_functions = 2,      /* PENGUIN_SMCCC_HYPERCALL, PENGUIN_SMCCC_MAILBOX */
 -        .action = KVM_SMCCC_FILTER_FWD_TO_USER,
--    };
--    struct kvm_device_attr attr = {
--        .group = KVM_ARM_VM_SMCCC_CTRL,
--        .attr = KVM_ARM_VM_SMCCC_FILTER,
--        .addr = (uintptr_t)&filter,
 +    static const struct kvm_smccc_filter filters[] = {
 +        {
 +            .base = PENGUIN_SMCCC_HYPERCALL,
@@ -63,10 +83,15 @@ index 0271411..22c566b 100644
 +        },
 +        {
 +            .base = PENGUIN_SMCCC_HYPERCALL32,
-+            .nr_functions = 1,
++            .nr_functions = 2,  /* + PENGUIN_SMCCC_MAILBOX32 */
 +            .action = KVM_SMCCC_FILTER_FWD_TO_USER,
 +        },
      };
+-    struct kvm_device_attr attr = {
+-        .group = KVM_ARM_VM_SMCCC_CTRL,
+-        .attr = KVM_ARM_VM_SMCCC_FILTER,
+-        .addr = (uintptr_t)&filter,
+-    };
 -    int err = kvm_vm_ioctl(s, KVM_SET_DEVICE_ATTR, &attr);
  
 -    if (err < 0) {
@@ -90,7 +115,17 @@ index 0271411..22c566b 100644
      }
  }
  
-@@ -1661,8 +1685,36 @@ static void kvm_arm_handle_smccc_hypercall(CPUState *cs, struct kvm_run *run)
+@@ -1630,7 +1667,8 @@ static void kvm_arm_handle_smccc_hypercall(CPUState *cs, struct kvm_run *run)
+     CPUARMState *env = &ARM_CPU(cs)->env;
+     uint64_t ret = 0;
+ 
+-    if (run->hypercall.nr == PENGUIN_SMCCC_MAILBOX) {
++    if (run->hypercall.nr == PENGUIN_SMCCC_MAILBOX ||
++        run->hypercall.nr == PENGUIN_SMCCC_MAILBOX32) {
+         /*
+          * Neither pull nor push the vCPU: the answer goes in the mailbox, and
+          * the PC is already past the HVC. A handler that does need live state
+@@ -1661,8 +1699,36 @@ static void kvm_arm_handle_smccc_hypercall(CPUState *cs, struct kvm_run *run)
          }
      }
  
