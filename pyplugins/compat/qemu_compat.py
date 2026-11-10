@@ -632,8 +632,21 @@ class QemuCompat:
                 "void cpu_physical_memory_unmap(void *buffer, uint64_t len, "
                 "bool is_write, uint64_t access_len);",
             ),
+            # QEMU 11.1 renamed cpu_physical_memory_{map,unmap}.
+            (
+                "physical_memory_map",
+                "void *physical_memory_map(uint64_t addr, uint64_t *plen, "
+                "bool is_write);",
+            ),
+            (
+                "physical_memory_unmap",
+                "void physical_memory_unmap(void *buffer, uint64_t len, "
+                "bool is_write, uint64_t access_len);",
+            ),
         ):
-            if symbol not in cdef_source:
+            # Whole names only: physical_memory_map is inside
+            # cpu_physical_memory_map.
+            if not re.search(rf"\b{symbol}\s*\(", cdef_source):
                 cdef_source += f"\n{declaration}\n"
         if "char *strdup" not in cdef_source:
             cdef_source += "\nchar *strdup(const char *s);\n"
@@ -1041,20 +1054,40 @@ class QemuCompat:
             self.mb_guard["SYNCS"] += 1
             self.sync_cpu_state(getattr(state, "mb_cpu", None) or self.get_cpu())
 
+    def _physical_map_fns(self):
+        """(map, unmap) under whichever names this QEMU exports."""
+        fns = getattr(self, "_phys_map_fns", None)
+        if fns is None:
+            fns = next(
+                ((m, u) for m, u in (
+                    (self._lib_symbol("physical_memory_map"),
+                     self._lib_symbol("physical_memory_unmap")),
+                    (self._lib_symbol("cpu_physical_memory_map"),
+                     self._lib_symbol("cpu_physical_memory_unmap")),
+                ) if m is not None and u is not None),
+                None)
+            if fns is None:
+                raise RuntimeError("QEMU library exports no physical_memory_map")
+            self._phys_map_fns = fns
+        return fns
+
     def physical_map(self, addr, size, is_write=True):
         """Map guest-physical RAM; returns (host pointer, mapped length)."""
         plen = self.ffi.new("uint64_t *", int(size))
-        ptr = self.lib.cpu_physical_memory_map(int(addr), plen, bool(is_write))
+        ptr = self._physical_map_fns()[0](int(addr), plen, bool(is_write))
         return ptr, int(plen[0])
+
+    def _physical_unmap(self, ptr, plen, is_write, access_len):
+        self._physical_map_fns()[1](ptr, plen, is_write, access_len)
 
     def physical_memory_read(self, addr, size):
         ptr, plen = self.physical_map(addr, size, False)
         if ptr == self.ffi.NULL or plen < size:
             if ptr != self.ffi.NULL:
-                self.lib.cpu_physical_memory_unmap(ptr, plen, False, 0)
+                self._physical_unmap(ptr, plen, False, 0)
             raise ValueError(f"Physical read failed at {addr:#x}+{size:#x}")
         data = bytes(self.ffi.buffer(ptr, size))
-        self.lib.cpu_physical_memory_unmap(ptr, plen, False, size)
+        self._physical_unmap(ptr, plen, False, size)
         return data
 
     def physical_memory_write(self, addr, data):
@@ -1062,10 +1095,10 @@ class QemuCompat:
         ptr, plen = self.physical_map(addr, size, True)
         if ptr == self.ffi.NULL or plen < size:
             if ptr != self.ffi.NULL:
-                self.lib.cpu_physical_memory_unmap(ptr, plen, True, 0)
+                self._physical_unmap(ptr, plen, True, 0)
             raise ValueError(f"Physical write failed at {addr:#x}+{size:#x}")
         self.ffi.memmove(ptr, data, size)
-        self.lib.cpu_physical_memory_unmap(ptr, plen, True, size)
+        self._physical_unmap(ptr, plen, True, size)
         return size
 
     def _cpu_memory_rw_debug(self, cpu, addr, ptr, length, is_write):
