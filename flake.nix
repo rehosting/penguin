@@ -407,8 +407,12 @@
                     ./nix/patches/qemu-penguin-kvm-mailbox.patch
                     ./nix/patches/qemu-arm-kvm-smccc-hypercall-aarch32.patch
                   ];
+                  # The fork's build.sh spells out its configure flags;
+                  # qemu_builder's reads them from configs/default.json.
                   postPatch = (old.postPatch or "") + ''
-                    substituteInPlace build.sh \
+                    flags=build.sh
+                    grep -q -e --disable-vhost-net build.sh || flags=configs/default.json
+                    substituteInPlace "$flags" \
                       --replace-fail --disable-vhost-net --enable-vhost-net \
                       --replace-fail --disable-vhost-kernel --enable-vhost-kernel
                   '';

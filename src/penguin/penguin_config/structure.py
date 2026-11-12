@@ -560,6 +560,24 @@ class Core(PartialModelMixin, BaseModel):
             examples=["qemu", "kvm"],
         ),
     ]
+    rr_record: Annotated[
+        bool,
+        Field(
+            False,
+            title="Record the KVM run for replay under TCG",
+            description=(
+                "With execution_mode kvm: record the vCPU (QEMU's -accel kvm,rr-record) "
+                "to rr.log in the output directory, for a deterministic replay under "
+                "TCG (-accel tcg,rr-replay). The recording takes the interrupt "
+                "controller into QEMU (kernel-irqchip=off, GICv2), turns off the PMU "
+                "in the guest, ioeventfd on the virtio transports and vhost-net, and "
+                "cannot be combined with the vpn (vhost-user-vsock). It needs the "
+                "penguin wrapper's --rr flag and the host's KVM exit forwarder "
+                "(rr-helper.py, as root) running. One vCPU only."
+            ),
+            examples=[False, True],
+        ),
+    ]
     extra_qemu_args: Annotated[
         Optional[StrSepSpace],
         Field(
