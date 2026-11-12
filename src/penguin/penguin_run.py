@@ -708,6 +708,19 @@ def run_config(
         logger.info("Warning, expected dict of plugins, got list")
         conf_plugins = {plugin: {} for plugin in conf_plugins}
 
+    kernel_dir, kernel_name = os.path.split(conf["core"]["kernel"])
+    if conf["core"].get("rr_record", False) and kernel_name == "zImage.armel":
+        # The recorder rewrites the kernel's timer reads in RAM before the
+        # guest first runs, which a zImage hasn't decompressed yet. The same
+        # kernel uncompressed, in a uImage that loads it at virt's RAM base +
+        # TEXT_OFFSET (QEMU puts a raw 32-bit Image at +0x10000, which the
+        # kernel's 16 MiB PHYS_OFFSET check refuses):
+        uimage = os.path.join(kernel_dir, "uImage.armel")
+        if not os.path.isfile(uimage):
+            raise ValueError(f"core.rr_record needs the uncompressed kernel {uimage}")
+        logger.info(f"core.rr_record: booting {uimage}")
+        conf["core"]["kernel"] = uimage
+
     if not os.path.isfile(conf["core"]["kernel"]):
         raise ValueError(f"Kernel file invalid: {conf['core']['kernel']}")
 
