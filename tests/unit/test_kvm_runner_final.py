@@ -100,7 +100,7 @@ class TestKVMRunnerSelection(unittest.TestCase):
         self._run()
 
         # The KVM QEMU installation is requested in kvm mode for the guest arch.
-        self.mock_kvmqemu.from_installation.assert_called_once_with("kvm", "x86_64")
+        self.mock_kvmqemu.from_installation.assert_called_once_with("kvm", "x86_64", lib_arch=None)
         # ...and `-accel kvm` is assembled into the launch argv.
         self.assertIn("-accel", qemu.panda_args)
         self.assertEqual(qemu.panda_args[qemu.panda_args.index("-accel") + 1], "kvm")
