@@ -1,6 +1,6 @@
 # KVM Record/Replay: Problems and Fixes
 
-As of 2026-11-05.
+As of 2026-11-12.
 
 The ac88u firmware now records under penguin on KVM (Cortex-A57 host) and replays exactly on TCG. A 120 s recording of 27.6G instructions and 499k exits replayed with registers, system registers and RAM equal at the end. Below are the problems found along the way, in the order they came up, and what fixed each one. Numbers in parentheses are patches in the qemu_builder `rr_kvm` series.
 
@@ -80,8 +80,28 @@ Recording is turned on with `core.rr_record: true` and the wrapper's `--rr` flag
 - **Recording needs a different setup**: QEMU's own GICv2, ioeventfd and vhost-net off, no VPN, one CPU. `core.rr_record` applies the settings and refuses the VPN and more than one CPU.
 - **`docker load` overwrites `rehosting/penguin:latest`.** The RR image is tagged `rehosting/penguin:rr`, and `:latest` was pointed back at the previous image after each load.
 
+## 8. 32-bit (armel) guest kernels (2026-11-12)
+
+ac88u with the 32-bit 4.10 kernel (`-cpu host,aarch64=off`, penguin branch `rr_kvm32`) also records and replays exactly: a 150 s recording of 11.0G instructions and 537k exits, with page-sized RAM digests every 250M instructions, matched throughout and at the end.
+
+- **The kernel must be in RAM uncompressed before it runs**, or the timer reads can't be rewritten. With `core.rr_record`, penguin boots `uImage.armel` (linux_builder `kvm_arm32`) in place of `zImage.armel`: the same kernel, in a U-Boot header that loads it at the RAM base + 0x8000. QEMU puts a raw Image at +0x10000, which the kernel's PHYS_OFFSET check rejects.
+- **AArch32 timer reads.** Each MRC of a TVAL or CTL and MRRC of CNTPCT, CNTVCT or a CVAL becomes an MRC of ID_AFR0 (which also traps); for an MRRC the recorder sets both registers. 9 sites in this kernel, plus 2 in the vDSO, left alone.
+- **Registers the A57 doesn't keep as TCG did**, all from v7 values a v8 core reserves, and none trapped once the caches are on:
+
+| Difference | Patch |
+| --- | --- |
+| FPEXC bits [10:8] read as 0b111 (RES1 from v8); TCG kept only EN | 0028 |
+| SCTLR bit 6 is RES0 from v8 (THEE); Linux's v7 SCTLR value sets it. The kernel reads SCTLR on every entry from user mode (CONFIG_ALIGNMENT_TRAP) | 0028 |
+| The short-descriptor IFSR has no Domain field; TCG put the domain in bits [7:4] | 0030 |
+| An LDM whose later load faults: TCG had already written the earlier registers, the A57 leaves them (the architecture allows either) | 0031 |
+| TTBR0/1 bits [63:32], unused with short descriptors: the A57 zeroes them on a 32-bit write | not compared |
+
+- **A failed store-exclusive at almost every return to user.** The kernel clears the exclusive monitor with a dummy `strex` (for Cortex-A15 erratum 830321), which fails, so the recorder exits after each. The replay's checkpoint per failure walked the whole 2 GB dirty bitmap page by page, 93% of its time; it now jumps to the next dirty page (0029). About 300k failures in 150 s replay in about 2 minutes.
+- **A watch lost through a shared pointer.** Mappings of the same RAM share its host pointer. The hypercall plugin holds the mailbox's shared page mapped, and the portal flag write maps the same page for a moment; its unmap removed the held mapping's watch, so the guest's hypercall filter, published later through it, was never logged. The guest then made hypercalls in the recording that the replay skipped. An unmap now drops the newest watch on its pointer. This affected 64-bit guests too.
+
 ## Still open
 
 - Why the A57 fails so many store-exclusives after page faults.
 - Where the rare double exits per KVM_RUN come from (they are handled correctly).
-- Not supported yet: 9p, multiple CPUs, guest reset and resuming after a stop. AArch32 counter reads from the kernel and timer reads in modules loaded later aren't covered either.
+- Not supported yet: 9p, multiple CPUs, guest reset and resuming after a stop. Timer reads in modules loaded later, and Thumb-2 32-bit kernels, aren't covered either.
+- Writes through a held mapping from a thread other than the vCPU's, while the guest runs, are logged only at the next KVM_RUN; none were seen on ac88u.
