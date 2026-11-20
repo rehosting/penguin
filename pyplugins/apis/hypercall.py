@@ -76,6 +76,12 @@ class Hypercall(Plugin):
 
         # Mailbox state: vCPU (CPUState address) -> mapped mailbox page.
         self.mailboxes = {}
+        # vCPU index -> the mailbox's guest-physical address: what a snapshot
+        # carries (save_state). A run booted from one gets it in load_state,
+        # before QEMU has any RAM, and maps it at the first hypercall.
+        self.mb_pas = {}
+        self._mb_pending = None
+        self._mb_restore_lock = threading.Lock()
         self.mb_shared_pa = None
         self._mb_shared = None      # the mapped shared page, once a mailbox registers
         self._mb_filter_n = 0
@@ -174,6 +180,8 @@ class Hypercall(Plugin):
         return None
 
     def dispatch(self, cpu, nr: int, ret_ptr) -> int:
+        if self._mb_pending is not None:
+            self._mb_restore()
         handlers = self._lookup(nr)
         if not handlers:
             return 1
@@ -187,25 +195,51 @@ class Hypercall(Plugin):
     def _vcpu(self, cpu) -> int:
         return int(self.panda.ffi.cast("uintptr_t", cpu))
 
+    def _vcpu_index(self, cpu):
+        """QEMU's index of this vCPU, the same in every run of the machine."""
+        get_cpu = getattr(getattr(self.panda, "lib", None), "qemu_get_cpu", None)
+        if get_cpu is None:
+            return None
+        addr = self._vcpu(cpu)
+        for index in range(1024):
+            other = get_cpu(index)
+            if other == self.panda.ffi.NULL:
+                return None
+            if self._vcpu(other) == addr:
+                return index
+        return None
+
+    def _mb_map(self, mb_pa: int):
+        """Map a mailbox page, or None (logged) if it isn't a mailbox."""
+        try:
+            ptr, plen = self.panda.physical_map(mb_pa, MB_PAGE)
+        except Exception as exc:
+            self.logger.warning("mailbox: cannot map %#x: %s", mb_pa, exc)
+            return None
+        if ptr == self.panda.ffi.NULL or plen < MB_PAGE:
+            self.logger.warning("mailbox: %#x is not mappable RAM", mb_pa)
+            return None
+        buf = self.panda.ffi.buffer(ptr, MB_PAGE)
+        if bytes(buf[0:8]) != MB_MAGIC:
+            self.logger.warning("mailbox: bad magic at %#x", mb_pa)
+            return None
+        return buf
+
     def _mb_register(self, cpu):
         """IGLOO_HYPER_REGISTER_MAILBOX(mailbox_pa, shared_pa, cpu, size), on that CPU."""
         mb_pa, shared_pa, guest_cpu, size = self.panda._current_args[:4]
         if not self._mb_enabled:
             return MB_MODE_OFF
         self._mb_init_layout()
-        try:
-            ptr, plen = self.panda.physical_map(mb_pa, MB_PAGE)
-        except Exception as exc:
-            self.logger.warning("mailbox: cannot map %#x: %s", mb_pa, exc)
+        if size != MB_PAYLOAD_OFFSET:
+            self.logger.warning("mailbox: bad layout at %#x (size %d)", mb_pa, size)
             return MB_MODE_OFF
-        if ptr == self.panda.ffi.NULL or plen < MB_PAGE:
-            self.logger.warning("mailbox: %#x is not mappable RAM", mb_pa)
-            return MB_MODE_OFF
-        buf = self.panda.ffi.buffer(ptr, MB_PAGE)
-        if bytes(buf[0:8]) != MB_MAGIC or size != MB_PAYLOAD_OFFSET:
-            self.logger.warning("mailbox: bad magic or layout at %#x (size %d)", mb_pa, size)
+        buf = self._mb_map(mb_pa)
+        if buf is None:
             return MB_MODE_OFF
         self.mailboxes[self._vcpu(cpu)] = buf
+        index = self._vcpu_index(cpu)
+        self.mb_pas[guest_cpu if index is None else index] = mb_pa
         self.mb_shared_pa = shared_pa
         if self._mb_shared is None:
             self._mb_filter_init(shared_pa)
@@ -232,6 +266,42 @@ class Hypercall(Plugin):
         self._mb_ret = struct.Struct(f"{endian}Q")
         self._mb_outdir = self.get_arg("outdir")
 
+    def save_state(self):
+        """The mailboxes, for a snapshot: the guest won't register them again."""
+        mailboxes = {**(self._mb_pending or {}), **self.mb_pas}
+        if not mailboxes:
+            return None
+        return {"mailboxes": {str(i): pa for i, pa in mailboxes.items()},
+                "shared_pa": self.mb_shared_pa}
+
+    def load_state(self, data) -> None:
+        mailboxes = (data or {}).get("mailboxes")
+        if not mailboxes:
+            return
+        self._mb_pending = {int(i): pa for i, pa in mailboxes.items()}
+        self.mb_shared_pa = data.get("shared_pa")
+
+    def _mb_restore(self) -> None:
+        """Map the mailboxes of a snapshot this run booted from (load_state)."""
+        with self._mb_restore_lock:
+            pending = self._mb_pending
+            if pending is None:
+                return
+            self._mb_init_layout()
+            for index, mb_pa in pending.items():
+                cpu = self.panda.lib.qemu_get_cpu(index)
+                if cpu == self.panda.ffi.NULL:
+                    self.logger.warning("mailbox: no vCPU %d to restore", index)
+                    continue
+                buf = self._mb_map(mb_pa)
+                if buf is not None:
+                    self.mailboxes[self._vcpu(cpu)] = buf
+                    self.mb_pas[index] = mb_pa
+                    self.logger.info("mailbox: vCPU %d at %#x, restored", index, mb_pa)
+            if self.mb_shared_pa is not None and self._mb_shared is None:
+                self._mb_filter_init(self.mb_shared_pa)
+            self._mb_pending = None
+
     def _mb_filter_init(self, shared_pa: int) -> None:
         """Publish the handled numbers, so the guest makes no exit for the rest."""
         try:
@@ -244,6 +314,11 @@ class Hypercall(Plugin):
         self._mb_shared = self.panda.ffi.buffer(ptr, MB_PAGE)
         if not self._mb_filter_enabled:
             return
+        # A restored guest's set already holds the numbers published before
+        # the snapshot.
+        self._mb_filter_n = sum(
+            1 for i in range(MB_FILTER_SLOTS)
+            if self._mb_ret.unpack_from(self._mb_shared, MB_FILTER_OFFSET + 8 * i)[0])
         for nr, handlers in list(self.handlers.items()):
             if handlers:
                 self._mb_filter_add(nr)
