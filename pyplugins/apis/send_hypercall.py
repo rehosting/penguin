@@ -134,17 +134,21 @@ class SendHypercall(Plugin):
         -------
         None
         """
-        arch_bytes = self.panda.bits // 8
-
-        # Read list of pointers
-        buf_size = buf_num_ptrs * arch_bytes
-        buf = plugins.mem.read_bytes_panda(cpu, buf_addr, buf_size)
-
-        # Unpack list of pointers
-        word_char = "I" if arch_bytes == 4 else "Q"
         endianness = ">" if getattr(self.panda, "endianness", "little") == "big" else "<"
-        ptrs = struct.unpack_from(
-            f"{endianness}{buf_num_ptrs}{word_char}", buf)
+
+        def read_ptrs(arch_bytes):
+            buf = plugins.mem.read_bytes_panda(cpu, buf_addr, buf_num_ptrs * arch_bytes)
+            word_char = "I" if arch_bytes == 4 else "Q"
+            return struct.unpack_from(f"{endianness}{buf_num_ptrs}{word_char}", buf)
+
+        # The caller's pointers, which are 32-bit when a 32-bit program runs
+        # on a 64-bit kernel (e.g. armel firmware on the arm64 kernel under
+        # KVM). No 64-bit user pointer has its top 16 bits set, but two 32-bit
+        # ones read as one do: they point at the caller's argv and output
+        # buffer, high on its stack.
+        ptrs = read_ptrs(self.panda.bits // 8)
+        if self.panda.bits == 64 and any(p >> 48 for p in ptrs):
+            ptrs = read_ptrs(4)
         str_ptrs, out_addr = ptrs[:-1], ptrs[-1]
 
         # Read command and arg strings
