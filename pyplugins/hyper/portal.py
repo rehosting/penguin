@@ -183,6 +183,9 @@ class Portal(Plugin):
         self.regions_size = 4096 - self.region_header_size
         self.mask = 0xFFFFFFFFFFFFFFFF if self.panda.bits == 64 else 0xFFFFFFFF
         self.portal_interrupt = None
+        # Set by load_state until the restored guest first calls us: before
+        # then QEMU has no RAM to write the interrupt flag to.
+        self._restoring = False
         # Generic interrupts mechanism
         self._interrupt_handlers = {}  # plugin_name -> handler_function
         self._pending_interrupts = set()  # Set of plugin names with pending work
@@ -317,7 +320,7 @@ class Portal(Plugin):
 
         **Returns:** None
         """
-        if self.portal_interrupt:
+        if self.portal_interrupt and not self._restoring:
             buf = struct.pack(f"{self.endian_format}Q", value)
             try:
                 shared_pa = plugins.hypercall.mb_shared_pa
@@ -549,6 +552,8 @@ class Portal(Plugin):
 
         @functools.wraps(f)
         def wrapper(*args, **kwargs):
+            if self._restoring:
+                self._restoring = False
             if self._pending_interrupts:
                 self.logger.debug("Pending interrupts detected, setting interrupt")
                 self._portal_set_interrupt()
@@ -607,6 +612,18 @@ class Portal(Plugin):
                     f"Invalid return to portal: {type(cmd)} {cmd}")
             return fn_return
         return wrapper
+
+    def save_state(self):
+        """What the guest's driver told us once, at init (see hyper/restore.py)."""
+        if self.portal_interrupt is None:
+            return None
+        return {"portal_interrupt": self.portal_interrupt,
+                "regions_size": self.regions_size}
+
+    def load_state(self, data) -> None:
+        self.portal_interrupt = data.get("portal_interrupt")
+        self.regions_size = data.get("regions_size", self.regions_size)
+        self._restoring = True
 
     def _register_cpu_memregion(self, cpu: Any) -> None:
         """

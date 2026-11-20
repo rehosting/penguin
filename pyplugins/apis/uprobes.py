@@ -8,6 +8,7 @@ from typing import Dict, Any, Callable, Optional, Iterator, Union, List
 from hyper.consts import igloo_hypercall_constants as iconsts
 from hyper.consts import portal_type
 from hyper.portal import PortalCmd
+from hyper.restore import GuestHandles, registration_key
 from wrappers.ptregs_wrap import get_pt_regs_wrapper
 import functools
 from collections import defaultdict
@@ -37,6 +38,9 @@ class Uprobes(Plugin):
         self._hooks: Dict[int, tuple] = {}
         self._hook_info = {}
         self._pending_uprobes = []
+        # The guest's probes by registration key, across a snapshot restore
+        self._guest_probes = GuestHandles()
+        self._restored_probes = None
 
         # Mappings for unregistering
         self._handle_to_probe_ids: Dict[Callable,
@@ -278,35 +282,76 @@ class Uprobes(Plugin):
 
             # Handle register
             uprobe_config, handle = item
-            original_func = getattr(handle, '_original_func', handle)
-
             probe_id = yield from self._register_uprobe(uprobe_config)
 
             if probe_id:
-                is_method = uprobe_config.get("is_method", False)
-                read_only = uprobe_config.get("read_only", False)
-
-                # [PATCH] Analyze signature
-                injection = self._analyze_signature(original_func)
-
-                self._hooks[probe_id] = (
-                    handle, is_method, read_only, original_func, injection)
-                self._hook_info[probe_id] = uprobe_config
-
-                # Populate mappings
-                self._handle_to_probe_ids[handle].append(probe_id)
-                self._func_to_probe_ids[original_func].append(probe_id)
-
-                func_name = getattr(original_func, "__name__", None)
-                if func_name:
-                    self._name_to_probe_ids[func_name].append(probe_id)
-
+                self._bind_probe(uprobe_config, handle, probe_id)
+                self._guest_probes.add(probe_id, self._probe_key(uprobe_config, handle))
                 self.logger.debug(
                     f"Registered uprobe ID {probe_id} for {uprobe_config['path']}:{uprobe_config.get('offset', 0):#x}")
             else:
                 self.logger.error("Failed to register uprobe")
 
         return False
+
+    def _bind_probe(self, uprobe_config, handle, probe_id: int) -> None:
+        """Route the guest probe's events to the handle."""
+        original_func = getattr(handle, '_original_func', handle)
+        is_method = uprobe_config.get("is_method", False)
+        read_only = uprobe_config.get("read_only", False)
+
+        # [PATCH] Analyze signature
+        injection = self._analyze_signature(original_func)
+
+        self._hooks[probe_id] = (
+            handle, is_method, read_only, original_func, injection)
+        self._hook_info[probe_id] = uprobe_config
+
+        # Populate mappings
+        self._handle_to_probe_ids[handle].append(probe_id)
+        self._func_to_probe_ids[original_func].append(probe_id)
+
+        func_name = getattr(original_func, "__name__", None)
+        if func_name:
+            self._name_to_probe_ids[func_name].append(probe_id)
+
+    @staticmethod
+    def _probe_key(uprobe_config, handle) -> str:
+        return registration_key(uprobe_config, getattr(handle, '_original_func', handle))
+
+    def save_state(self):
+        """The probes the guest holds (see hyper/restore.py)."""
+        unregistering = [item[1] for item in self._pending_uprobes
+                         if isinstance(item, tuple) and item[0] == 'unregister']
+        return self._guest_probes.state(unregistering)
+
+    def load_state(self, data) -> None:
+        self._restored_probes = data
+
+    def on_restore(self, tag: str) -> None:
+        """Take over the snapshot's probes that this run registers again."""
+        if self._restored_probes is None:
+            return
+        unregister = self._guest_probes.load(self._restored_probes)
+        self._restored_probes = None
+        pending, claimed = [], 0
+        for item in self._pending_uprobes:
+            if isinstance(item, tuple) and item[0] == 'unregister':
+                pending.append(item)
+                continue
+            uprobe_config, handle = item
+            probe_id = self._guest_probes.claim(self._probe_key(uprobe_config, handle))
+            if probe_id is None:
+                pending.append(item)
+            else:
+                self._bind_probe(uprobe_config, handle, probe_id)
+                claimed += 1
+        unregister += self._guest_probes.unclaimed()
+        self._pending_uprobes = pending + [('unregister', pid) for pid in unregister]
+        self.logger.info("restore: %d uprobes taken over, %d unregistered",
+                         claimed, len(unregister))
+        if self._pending_uprobes:
+            self.portal.queue_interrupt("uprobes")
 
     def _register_uprobe(self, config: Dict[str, Any]) -> Iterator[Optional[int]]:
         on_enter = config.get("on_enter", True)
@@ -367,6 +412,7 @@ class Uprobes(Plugin):
             del self._hooks[probe_id]
             if probe_id in self._hook_info:
                 del self._hook_info[probe_id]
+            self._guest_probes.discard(probe_id)
 
     def uprobe(
         self,

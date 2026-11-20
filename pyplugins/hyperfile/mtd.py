@@ -7,6 +7,7 @@ from pydantic import Field
 from penguin import Plugin, plugins, PluginArgs
 from hyper.portal import PortalCmd
 from hyper.consts import HYPER_OP as hop
+from hyper.restore import run_now
 from hyperfile.models.base import MtdDevice
 
 
@@ -48,6 +49,10 @@ class MTD(Plugin):
         self._initialized = False
         self._c_callbacks = []
         self._cb_ptrs = {}  # { 'read': int_addr, ... }
+        # Device name -> mtd id, of those the guest holds, and of those a
+        # snapshot this run booted from holds (see hyper/restore.py)
+        self._created = {}
+        self._restored = None
 
         plugins.portal.register_interrupt_handler(
             "mtd", self._mtd_interrupt_handler)
@@ -265,9 +270,9 @@ class MTD(Plugin):
             ]
         }
 
-        cb_read = yield from kffi.callback(self._mtd_read, func_type=read_write_sig)
-        cb_write = yield from kffi.callback(self._mtd_write, func_type=read_write_sig)
-        cb_erase = yield from kffi.callback(self._mtd_erase, func_type=erase_sig)
+        cb_read = yield from kffi.callback(self._mtd_read, func_type=read_write_sig, key="mtd:read")
+        cb_write = yield from kffi.callback(self._mtd_write, func_type=read_write_sig, key="mtd:write")
+        cb_erase = yield from kffi.callback(self._mtd_erase, func_type=erase_sig, key="mtd:erase")
 
         self._c_callbacks = [cb_read, cb_write, cb_erase]
         self._cb_ptrs = {'read': cb_read, 'write': cb_write, 'erase': cb_erase}
@@ -315,6 +320,7 @@ class MTD(Plugin):
                 f"Created MTD device '{dev.NAME}' as mtd{result_id}")
             self._mtd_objects[result_id] = dev
             dev.MTD_ID = result_id
+            self._created[dev.NAME] = result_id
 
     def _cmd_create_from_dict(self, dev):
         kffi = plugins.kffi
@@ -332,8 +338,6 @@ class MTD(Plugin):
         req.is_nand = 1 if dev['geometry']['type'] == 'nand' else 0
 
         # --- 2. Mode Selection ---
-        f_handle = None
-
         if dev['model'] == 'zeros':
             req.mode = 0  # RAM Mode
             req.cb_read_ptr = 0
@@ -345,27 +349,9 @@ class MTD(Plugin):
             req.cb_read_ptr = self._cb_ptrs['read']
             req.cb_write_ptr = self._cb_ptrs['write']
             req.cb_erase_ptr = self._cb_ptrs['erase']
-
-            if dev['model'] == 'const_buf':
-                # Use io.BytesIO to simulate a file handle entirely in RAM
-                initial_buf = dev.get('val', b'')
-                # Pad to total_size to mimic real flash behavior
-                if isinstance(initial_buf, str):
-                    initial_buf = initial_buf.encode('utf-8')
-
-                if len(initial_buf) < req.total_size:
-                    initial_buf += b'\xff' * \
-                        (req.total_size - len(initial_buf))
-                f_handle = io.BytesIO(initial_buf)
-            else:
-                try:
-                    # Open with rb+ for Read/Write, rb for Read-Only
-                    mode_str = "rb" if dev.get('mode') == 'ro' else "rb+"
-                    f_handle = open(dev['backing_path'], mode_str)
-                except Exception as e:
-                    self.logger.error(
-                        f"Failed to open backing file {dev['backing_path']}: {e}")
-                    return  # Skip this device
+        ok, f_handle = self._open_dict_device(dev)
+        if not ok:
+            return  # Skip this device
 
         # --- 3. Send Command ---
         req_bytes = bytes(req)
@@ -382,6 +368,75 @@ class MTD(Plugin):
             # Map the returned ID to the file handle for the callbacks to use
             if f_handle:
                 self._handles[result_id] = f_handle
+            self._created[dev['name']] = result_id
+
+    def _open_dict_device(self, dev):
+        """(ok, the file handle the callbacks use, if any) for a YAML device."""
+        if dev['model'] == 'zeros':
+            return True, None
+        if dev['model'] == 'const_buf':
+            # Use io.BytesIO to simulate a file handle entirely in RAM
+            initial_buf = dev.get('val', b'')
+            # Pad to total_size to mimic real flash behavior
+            if isinstance(initial_buf, str):
+                initial_buf = initial_buf.encode('utf-8')
+
+            if len(initial_buf) < dev['total_size']:
+                initial_buf += b'\xff' * \
+                    (dev['total_size'] - len(initial_buf))
+            return True, io.BytesIO(initial_buf)
+        try:
+            # Open with rb+ for Read/Write, rb for Read-Only
+            mode_str = "rb" if dev.get('mode') == 'ro' else "rb+"
+            return True, open(dev['backing_path'], mode_str)
+        except Exception as e:
+            self.logger.error(
+                f"Failed to open backing file {dev['backing_path']}: {e}")
+            return False, None
+
+    def save_state(self):
+        """The devices the guest holds, by name."""
+        if not self._initialized:
+            return None
+        return {"devices": self._created}
+
+    def load_state(self, data) -> None:
+        self._restored = data.get("devices", {})
+
+    def on_restore(self, tag: str) -> None:
+        """Serve the snapshot's devices instead of recreating them.
+
+        A const_buf device restarts from its configured contents: what the
+        guest wrote to it before the snapshot was only in the old process.
+        """
+        if self._restored is None:
+            return
+        try:
+            run_now(self._setup_callbacks())
+        except RuntimeError:
+            self.logger.error("restore: the snapshot's MTD callbacks are gone; recreating the devices")
+            self._restored = None
+            return
+        self._initialized = True
+        for dev in self.internal_devices:
+            mtd_id = self._restored.get(dev['name'])
+            if mtd_id is None:
+                continue
+            ok, f_handle = self._open_dict_device(dev)
+            if ok and f_handle:
+                self._handles[mtd_id] = f_handle
+            self._created[dev['name']] = mtd_id
+        pending = []
+        for dev in self._registered_mtds:
+            mtd_id = self._restored.get(dev.NAME)
+            if mtd_id is None:
+                pending.append(dev)
+                continue
+            self._mtd_objects[mtd_id] = dev
+            dev.MTD_ID = mtd_id
+            self._created[dev.NAME] = mtd_id
+        self._registered_mtds = pending
+        self.logger.info("restore: %d MTD devices taken over", len(self._created))
 
     # --- Utility Methods ---
 

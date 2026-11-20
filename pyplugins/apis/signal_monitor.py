@@ -32,6 +32,7 @@ from penguin import plugins, Plugin
 from hyper.consts import igloo_hypercall_constants as iconsts
 from hyper.consts import HYPER_OP as hop
 from hyper.portal import PortalCmd
+from hyper.restore import GuestHandles, registration_key
 from wrappers.ptregs_wrap import get_pt_regs_wrapper
 from typing import Optional
 
@@ -72,6 +73,9 @@ class SignalMonitor(Plugin):
     def __init__(self):
         super().__init__()
         self._pending_commands = []
+        # The guest's hooks by registration key, across a snapshot restore
+        self._guest_hooks = GuestHandles()
+        self._restored_hooks = None
         plugins.portal.register_interrupt_handler(
             "signal_monitor", self._signal_interrupt_handler)
         # Register the hypercall handler for signal delivery events
@@ -97,16 +101,43 @@ class SignalMonitor(Plugin):
                 _, init_data = command
                 handle = yield from self._register_hook(init_data)
                 if handle:
+                    self._guest_hooks.add(handle, registration_key(init_data))
                     self.logger.debug(f"Registered signal hook {handle:#x}")
                 else:
                     self.logger.debug("Signal hook registration completed")
             elif op == "unregister":
                 _, handle = command
+                self._guest_hooks.discard(handle)
                 yield from self._unregister_hook(handle)
             else:
                 self.logger.error(f"Unknown signal monitor command: {op}")
 
         return False
+
+    def save_state(self):
+        """The hooks the guest holds (see hyper/restore.py)."""
+        unregistering = [c[1] for c in self._pending_commands if c[0] == "unregister"]
+        return self._guest_hooks.state(unregistering)
+
+    def load_state(self, data) -> None:
+        self._restored_hooks = data
+
+    def on_restore(self, tag: str) -> None:
+        """Take over the snapshot's hooks that this run registers again."""
+        if self._restored_hooks is None:
+            return
+        unregister = self._guest_hooks.load(self._restored_hooks)
+        self._restored_hooks = None
+        pending = []
+        for command in self._pending_commands:
+            if command[0] == "register" and \
+                    self._guest_hooks.claim(registration_key(command[1])) is not None:
+                continue
+            pending.append(command)
+        unregister += self._guest_hooks.unclaimed()
+        self._pending_commands = pending + [("unregister", h) for h in unregister]
+        if self._pending_commands:
+            plugins.portal.queue_interrupt("signal_monitor")
 
     def _on_signal_deliver(self, cpu):
         """

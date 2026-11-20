@@ -40,6 +40,7 @@ Example usage
 import inspect
 import hashlib
 import os
+from collections import Counter
 from os.path import isfile, join, realpath
 from pathlib import Path
 from typing import Any, Generator, Iterator, Optional, Tuple, Union, Dict
@@ -48,6 +49,7 @@ from dwarffi.instances import BoundTypeInstance, Ptr, EnumInstance
 from dwarffi.dffi import DFFI
 import struct
 
+from hyper.restore import GuestHandles
 from wrappers.generic import Wrapper
 from wrappers.ptregs_wrap import get_pt_regs_wrapper
 
@@ -90,6 +92,10 @@ class KFFI(Plugin):
         self.ffi = DFFI([self.igloo_ko_isf, self.isf])
         self._tramp_callbacks = {}
         self._tramp_addresses = {}
+        # The guest's trampolines by callback key, across a snapshot restore
+        self._guest_tramps = GuestHandles()
+        self._tramp_guest_addrs = {}    # tramp_id -> address, of every key we know
+        self._tramp_key_counts = Counter()
         self.tramp_init = False
         self._is_32bit = self.panda.bits == 32
         self._is_big_endian = getattr(self.panda, "endianness", "little") == "big"
@@ -731,11 +737,18 @@ class KFFI(Plugin):
             "status": tramp_struct.status,
         }
 
-    def callback(self, func, func_type: Optional[Union[Dict, Any]] = None) -> Generator[Any, Any, Any]:
+    def callback(self, func, func_type: Optional[Union[Dict, Any]] = None,
+                 key: Optional[str] = None) -> Generator[Any, Any, Any]:
         """
         Register a trampoline callback and return an integer guest virtual address.
 
         Immediately generates the trampoline, sets up the interrupt handler, and returns an integer address.
+
+        ``key`` names what the callback is for, the same in every run (e.g. a
+        pseudofile's path and operation); a run booted from a snapshot reuses
+        the guest's trampoline with that key instead of generating one (see
+        hyper/restore.py). Without one, the callback's qualified name and how
+        many callbacks of that name came before it stand in.
         """
         # 1. Automatic Signature Extraction from dwarffi Ptr objects
         if func_type is not None:
@@ -760,9 +773,19 @@ class KFFI(Plugin):
 
         if func in self._tramp_addresses:
             return self._tramp_addresses[func]
-        tramp_info = yield from self.generate_trampoline()
-        tramp_id = tramp_info.get("tramp_id")
-        tramp_addr = tramp_info.get("tramp_addr")
+        if key is None:
+            name = getattr(func, "__qualname__", None) or repr(func)
+            key = f"{name}#{self._tramp_key_counts[name]}"
+            self._tramp_key_counts[name] += 1
+        tramp_id = self._guest_tramps.claim(key)
+        if tramp_id is not None:
+            tramp_addr = self._tramp_guest_addrs[tramp_id]
+        else:
+            tramp_info = yield from self.generate_trampoline()
+            tramp_id = tramp_info.get("tramp_id")
+            tramp_addr = tramp_info.get("tramp_addr")
+            self._guest_tramps.add(tramp_id, key)
+            self._tramp_guest_addrs[tramp_id] = tramp_addr
         num_args = len(inspect.signature(func).parameters)
 
         # Save the func_type into our callbacks lookup table
@@ -771,6 +794,22 @@ class KFFI(Plugin):
         self._tramp_addresses[tramp_id] = tramp_addr
         self._tramp_addresses[func] = tramp_addr
         return tramp_addr
+
+    def save_state(self):
+        """The guest's trampolines, by callback key (see hyper/restore.py)."""
+        if not self._guest_tramps.live:
+            return None
+        return {"tramps": [[key, tramp_id, self._tramp_guest_addrs[tramp_id]]
+                           for tramp_id, key in self._guest_tramps.live.items()]}
+
+    def load_state(self, data) -> None:
+        tramps = data.get("tramps") or []
+        self._guest_tramps.load({"live": [[key, tramp_id] for key, tramp_id, _ in tramps]})
+        self._tramp_guest_addrs.update({tramp_id: addr for _, tramp_id, addr in tramps})
+        if tramps:
+            # The guest calls them from the start, before any callback() here
+            # would have set this up.
+            self.__init_tramp_functionality()
 
     def get_callback_id(self, f: Union[int, Any]) -> Optional[int]:
         """

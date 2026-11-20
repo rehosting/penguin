@@ -45,6 +45,9 @@ class Netdevs(Plugin):
         self._netdev_classes: Dict[str, Type[Netdev]] = {}
         self._netdev_instances: Dict[str, Netdev] = {}
         self._netdev_structs = {}  # name -> net_device pointer
+        # name -> net_device pointer, of those a snapshot this run booted from
+        # holds (see hyper/restore.py)
+        self._restored_netdevs = {}
         self._exist_ok = {}  # name -> bool
 
         self._netdev_ops = self._build_netdev_ops_lookup()
@@ -225,6 +228,13 @@ class Netdevs(Plugin):
             # Convert boolean to integer for the portal command
             flag_size = 1 if allow_delete else 0
 
+            if name in self._restored_netdevs:
+                # The guest has it: set it up again, which rebinds its ops.
+                result = self._restored_netdevs.pop(name)
+                self._netdev_structs[name] = result
+                yield from self._net_setup(name, result)
+                continue
+
             buf = name.encode("latin-1", errors="ignore").ljust(16, b"\0")  # Pad to 16 bytes for kernel compatibility
 
             # Pass flag_size in the 'size' parameter (which maps to mem_region->header.size in C)
@@ -244,6 +254,13 @@ class Netdevs(Plugin):
                     return
             self._netdev_structs[name] = result
             yield from self._net_setup(name, result)
+
+    def save_state(self):
+        """The net devices the guest holds."""
+        return {"netdevs": self._netdev_structs} if self._netdev_structs else None
+
+    def load_state(self, data) -> None:
+        self._restored_netdevs = dict(data.get("netdevs", {}))
 
     def _netdevs_interrupt_handler(self) -> Iterator[bool]:
         """
