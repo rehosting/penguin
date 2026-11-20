@@ -602,7 +602,24 @@ kvm
 |__Type__|boolean|
 |__Default__|`false`|
 
-With execution_mode kvm: record the vCPU (QEMU's -accel kvm,rr-record) to rr.log in the output directory, for a deterministic replay under TCG (-accel tcg,rr-replay). The recording takes the interrupt controller into QEMU (kernel-irqchip=off, GICv2), turns off the PMU in the guest, ioeventfd on the virtio transports and vhost-net, and cannot be combined with the vpn (vhost-user-vsock). It needs the penguin wrapper's --rr flag and the host's KVM exit forwarder (rr-helper.py, as root) running. One vCPU only.
+With execution_mode kvm: record the vCPU (QEMU's -accel kvm,rr-record) to rr.log in the output directory, for a deterministic replay under TCG (-accel tcg,rr-replay). The recording takes the interrupt controller into QEMU (kernel-irqchip=off, GICv2), turns off the PMU in the guest, ioeventfd on the virtio transports and vhost-net, and cannot be combined with the vpn (vhost-user-vsock). It needs the penguin wrapper's --rr flag and the host's KVM exit forwarder (rr-helper.py, as root) running. One vCPU only. With snapshot.boot_from it records only what runs after the restore, from a snapshot saved with rr_prepare (or rr_record).
+
+```yaml
+false
+```
+
+```yaml
+true
+```
+
+### `core.rr_prepare` Run on the machine rr_record records, without recording
+
+|||
+|-|-|
+|__Type__|boolean|
+|__Default__|`false`|
+
+With execution_mode kvm: run the guest on the machine rr_record would (the same interrupt controller, PMU, virtio and NIC settings, and EL0 kept from reading the timer counters, as a recording does from its start; QEMU's -accel kvm,rr-prepare), but record nothing, so that a snapshot of this run (core.snapshot) can be restored into a recording: a long run, then a recording of what runs after the restore only. The same limits as rr_record, but no --rr flag or exit forwarder.
 
 ```yaml
 false

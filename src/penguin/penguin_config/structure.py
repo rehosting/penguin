@@ -573,7 +573,27 @@ class Core(PartialModelMixin, BaseModel):
                 "in the guest, ioeventfd on the virtio transports and vhost-net, and "
                 "cannot be combined with the vpn (vhost-user-vsock). It needs the "
                 "penguin wrapper's --rr flag and the host's KVM exit forwarder "
-                "(rr-helper.py, as root) running. One vCPU only."
+                "(rr-helper.py, as root) running. One vCPU only. With "
+                "snapshot.boot_from it records only what runs after the restore, "
+                "from a snapshot saved with rr_prepare (or rr_record)."
+            ),
+            examples=[False, True],
+        ),
+    ]
+    rr_prepare: Annotated[
+        bool,
+        Field(
+            False,
+            title="Run on the machine rr_record records, without recording",
+            description=(
+                "With execution_mode kvm: run the guest on the machine rr_record "
+                "would (the same interrupt controller, PMU, virtio and NIC settings, "
+                "and EL0 kept from reading the timer counters, as a recording does "
+                "from its start; QEMU's -accel kvm,rr-prepare), but record nothing, "
+                "so that a snapshot of this run (core.snapshot) can be restored into "
+                "a recording: a long run, then a recording of what runs after the "
+                "restore only. The same limits as rr_record, but no --rr flag or "
+                "exit forwarder."
             ),
             examples=[False, True],
         ),

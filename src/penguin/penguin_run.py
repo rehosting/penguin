@@ -579,6 +579,11 @@ def redirect_stdout_stderr(stdout_path, stderr_path):
             print("stdout or stderr is None - cannot restore")
 
 
+def rr_machine(conf) -> bool:
+    """Whether the guest runs on the machine a recording records."""
+    return bool(conf["core"].get("rr_record") or conf["core"].get("rr_prepare"))
+
+
 def run_config(
     proj_dir,
     conf_yaml,
@@ -660,6 +665,16 @@ def run_config(
             saved_conf.setdefault("core", {}).setdefault("snapshot", {})
             saved_conf["core"]["snapshot"]["boot_from"] = boot_from
             saved_conf["core"]["snapshot"]["tag"] = snap_tag
+            # And a recording of what runs after the restore, which needs the
+            # machine the snapshot was saved on to be the one it records.
+            if conf["core"].get("rr_record"):
+                if not rr_machine(saved_conf):
+                    raise ValueError(
+                        f"core.rr_record from snapshot '{snap_tag}': it was saved "
+                        "without core.rr_prepare (or rr_record), on a machine a "
+                        "recording can't load it into; save one with "
+                        "core.rr_prepare: true")
+                saved_conf["core"]["rr_record"] = True
             conf = saved_conf
             logger.info("Loaded the config this snapshot was saved with (%s); "
                         "pass --ignore-saved-config to override", saved_cfg_path)
@@ -709,7 +724,9 @@ def run_config(
         conf_plugins = {plugin: {} for plugin in conf_plugins}
 
     kernel_dir, kernel_name = os.path.split(conf["core"]["kernel"])
-    if conf["core"].get("rr_record", False) and kernel_name == "zImage.armel":
+    # From a snapshot, RAM holds the kernel already decompressed.
+    if conf["core"].get("rr_record", False) and kernel_name == "zImage.armel" and \
+            not (conf["core"].get("snapshot") or {}).get("boot_from"):
         # The recorder rewrites the kernel's timer reads in RAM before the
         # guest first runs, which a zImage hasn't decompressed yet. The same
         # kernel uncompressed, in a uImage that loads it at virt's RAM base +
@@ -1148,7 +1165,7 @@ def run_config(
         cpu += ",aarch64=off"
     elif not cpu:
         cpu = "host,aarch64=off" if aarch32_kvm else q_config.get("cpu", None)
-    if cpu and conf["core"].get("rr_record", False) and "pmu=" not in cpu:
+    if cpu and rr_machine(conf) and "pmu=" not in cpu:
         # The recorder counts the guest's instructions with the host PMU.
         cpu += ",pmu=off"
     if cpu:
@@ -1170,16 +1187,18 @@ def run_config(
     args += vsock_args
 
     rr_record = conf["core"].get("rr_record", False)
-    if rr_record:
+    if rr_machine(conf):
+        mode = "rr_record" if rr_record else "rr_prepare"
         if execution_mode != "kvm":
-            raise ValueError("core.rr_record needs core.execution_mode: kvm")
+            raise ValueError(f"core.{mode} needs core.execution_mode: kvm")
         if vpn_enabled:
             raise ValueError(
-                "core.rr_record cannot record the vpn's vhost-user-vsock device, "
-                "which writes guest RAM from another process: disable the vpn plugin"
+                f"core.{mode}: a recording cannot include the vpn's vhost-user-vsock "
+                "device, which writes guest RAM from another process: disable the "
+                "vpn plugin"
             )
         if conf["core"].get("smp", 1) > 1:
-            raise ValueError("core.rr_record records one vCPU only: set core.smp: 1")
+            raise ValueError(f"core.{mode}: a recording has one vCPU only: set core.smp: 1")
 
     if execution_mode == "kvm":
         if rr_record:
@@ -1188,13 +1207,18 @@ def run_config(
             # vCPU only between KVM_RUNs, at counts the log can name.
             args += ["-accel", f"kvm,kernel-irqchip=off,rr-record={rr_log}"]
             logger.info(f"Recording the vCPU to {rr_log} (needs rr-helper.py running on the host)")
+        elif rr_machine(conf):
+            # The machine a recording runs on, so that one can start from a
+            # snapshot of this run
+            args += ["-accel", "kvm,kernel-irqchip=off,rr-prepare=on"]
+            logger.info("core.rr_prepare: on the machine core.rr_record records, not recording")
         else:
             args += ["-accel", "kvm"]
 
     # Add args from config
     args += shlex.split(conf["core"].get("extra_qemu_args", ""))
 
-    if rr_record:
+    if rr_machine(conf):
         # After extra_qemu_args, so these win: the user-space GIC is a GICv2,
         # and every virtio notification must exit to QEMU (with ioeventfd, KVM
         # completes the MMIO write itself and the recorder never sees it).
@@ -1213,9 +1237,9 @@ def run_config(
             # filter-dump captures in QEMU's userspace net layer, which vhost
             # bypasses; with pcap on, keep the datapath in QEMU.
             vhost = tap.get("vhost", True) and not tap.get("pcap")
-            if vhost and conf["core"].get("rr_record", False):
+            if vhost and rr_machine(conf):
                 # vhost-net writes guest RAM from the kernel, unrecorded.
-                logger.info("core.rr_record: tap NIC without vhost-net")
+                logger.info("core.rr_record/rr_prepare: tap NIC without vhost-net")
                 vhost = False
             if vhost:
                 netdev += ",vhost=on"
