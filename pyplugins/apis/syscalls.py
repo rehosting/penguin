@@ -10,6 +10,7 @@ from hyper.consts import value_filter_type as vft
 from hyper.consts import igloo_hypercall_constants as iconsts
 from hyper.consts import igloo_base_hypercalls as bconsts
 from hyper.portal import PortalCmd
+from hyper.restore import GuestHandles, registration_key
 from wrappers.ptregs_wrap import get_pt_regs_wrapper
 import functools
 from collections import defaultdict
@@ -466,6 +467,9 @@ class Syscalls(Plugin):
         # Maps hook pointers to (on_all, callback_func, is_method, read_only) tuples
         self._hooks: Dict[int, tuple] = {}
         self._hook_info = {}
+        # The guest's hooks by registration key, across a snapshot restore
+        self._guest_hooks = GuestHandles()
+        self._restored_hooks = None
 
         # Track function -> hook_ptr and name -> hook_ptr for easier lookup
         # Track mappings for unregistering
@@ -607,29 +611,83 @@ class Syscalls(Plugin):
                 yield PortalCmd(hop.HYPER_OP_UNREGISTER_SYSCALL_HOOK, addr=hook_ptr)
             else:
                 hook_config, handle = item
-                # handle is the wrapper created in the decorator
-                original_func = getattr(handle, '_original_func', handle)
-
                 # Register the syscall hook
                 hook_ptr = yield from self._register_syscall_hook(hook_config)
-                on_all = hook_config.get("on_all", False)
-                is_method = hook_config.get("is_method", False)
-                read_only = hook_config.get("read_only", False)
+                self._bind_hook(hook_config, handle, hook_ptr)
+                self._guest_hooks.add(hook_ptr, self._hook_key(hook_config, handle))
 
-                # Store 5-tuple (on_all, handle, is_method, read_only, original_func)
-                self._hooks[hook_ptr] = (
-                    on_all, handle, is_method, read_only, original_func)
+    def _bind_hook(self, hook_config, handle, hook_ptr: int) -> None:
+        """Route the guest hook's events to the handle."""
+        # handle is the wrapper created in the decorator
+        original_func = getattr(handle, '_original_func', handle)
+        on_all = hook_config.get("on_all", False)
+        is_method = hook_config.get("is_method", False)
+        read_only = hook_config.get("read_only", False)
 
-                # 1. Map specific handle (fun1, fun2) to hook_ptr
-                self._handle_to_hook_ptr[handle] = hook_ptr
+        # Store 5-tuple (on_all, handle, is_method, read_only, original_func)
+        self._hooks[hook_ptr] = (
+            on_all, handle, is_method, read_only, original_func)
+        self._hook_info[hook_ptr] = hook_config
 
-                # 2. Map original function to list of hook_ptrs
-                self._func_to_hook_ptrs[original_func].append(hook_ptr)
+        # 1. Map specific handle (fun1, fun2) to hook_ptr
+        self._handle_to_hook_ptr[handle] = hook_ptr
 
-                # 3. Map name to list of hook_ptrs
-                func_name = getattr(original_func, "__name__", None)
-                if func_name:
-                    self._name_to_hook_ptrs[func_name].append(hook_ptr)
+        # 2. Map original function to list of hook_ptrs
+        self._func_to_hook_ptrs[original_func].append(hook_ptr)
+
+        # 3. Map name to list of hook_ptrs
+        func_name = getattr(original_func, "__name__", None)
+        if func_name:
+            self._name_to_hook_ptrs[func_name].append(hook_ptr)
+
+    @staticmethod
+    def _hook_key(hook_config, handle) -> str:
+        return registration_key(hook_config, getattr(handle, '_original_func', handle))
+
+    def save_state(self):
+        """The syscall prototypes and hooks the guest holds (see hyper/restore.py).
+
+        The driver describes each syscall once, at init (IGLOO_HYP_SETUP_SYSCALL).
+        """
+        unregistering = [item[1] for item in self._pending_hooks
+                         if isinstance(item, tuple) and item[0] == 'unregister']
+        return {
+            "protos": {name: [proto.args, proto.unknown_args]
+                       for name, proto in self._syscall_info_table.items()},
+            "hooks": self._guest_hooks.state(unregistering),
+        }
+
+    def load_state(self, data) -> None:
+        for name, (args, unknown_args) in data.get("protos", {}).items():
+            self._syscall_info_table[name] = SyscallPrototype(
+                name=f"sys_{name}", args=args, unknown_args=unknown_args)
+        self._raw_name_proto_cache.clear()
+        self._restored_hooks = data.get("hooks")
+
+    def on_restore(self, tag: str) -> None:
+        """Take over the snapshot's hooks that this run registers again."""
+        if self._restored_hooks is None:
+            return
+        unregister = self._guest_hooks.load(self._restored_hooks)
+        self._restored_hooks = None
+        pending, claimed = [], 0
+        for item in self._pending_hooks:
+            if isinstance(item, tuple) and item[0] == 'unregister':
+                pending.append(item)
+                continue
+            hook_config, handle = item
+            hook_ptr = self._guest_hooks.claim(self._hook_key(hook_config, handle))
+            if hook_ptr is None:
+                pending.append(item)
+            else:
+                self._bind_hook(hook_config, handle, hook_ptr)
+                claimed += 1
+        unregister += self._guest_hooks.unclaimed()
+        self._pending_hooks = pending + [('unregister', ptr) for ptr in unregister]
+        self.logger.info("restore: %d syscall hooks taken over, %d unregistered",
+                         claimed, len(unregister))
+        if self._pending_hooks:
+            plugins.portal.queue_interrupt("syscalls")
 
     def _get_proto(self, cpu: int, sce: Any, on_all: bool) -> SyscallPrototype:
         """
@@ -1191,6 +1249,8 @@ class Syscalls(Plugin):
 
         # 4. Remove from main hooks map
         del self._hooks[hook_ptr]
+        self._hook_info.pop(hook_ptr, None)
+        self._guest_hooks.discard(hook_ptr)
 
         # Queue the kernel unregistration
         self._queue_unregister(hook_ptr)

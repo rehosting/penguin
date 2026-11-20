@@ -1,6 +1,7 @@
 from penguin import Plugin, plugins
 from hyper.portal import PortalCmd
 from hyper.consts import HYPER_OP as hop
+from hyper.restore import run_now
 from typing import List, Dict, Generator, Optional, Tuple
 from hyperfile.models.base import ProcFile
 
@@ -15,6 +16,10 @@ class Proc(Plugin):
         self._pending_procs: List[ProcFile] = []
         self._procs: Dict[str, ProcFile] = {}
         self._proc_dirs: Dict[str, int] = {}  # path -> dir id
+        # Files the guest holds, and those a snapshot this run booted from
+        # holds (see hyper/restore.py)
+        self._created = set()
+        self._restored = set()
         plugins.portal.register_interrupt_handler(
             "procfs", self._proc_interrupt_handler)
         self._is_32bit = self.panda.bits == 32
@@ -48,7 +53,7 @@ class Proc(Plugin):
                 overridden["compat_ioctl"] = overridden["ioctl"]
         return overridden
 
-    def _make_fops_struct(self, proc_file: ProcFile):
+    def _make_fops_struct(self, proc_file: ProcFile, fname: str):
         """
         Build a file_operations struct with function pointers for only the overridden methods.
         """
@@ -73,7 +78,8 @@ class Proc(Plugin):
                     op_signature = member_type
 
             # Pass the unwrapped function signature into kffi callback registration
-            init_data[name] = yield from kffi.callback(fn, func_type=op_signature)
+            init_data[name] = yield from kffi.callback(
+                fn, func_type=op_signature, key=f"procfs:{fname}:{name}")
 
         return kffi.new("igloo_proc_ops", init_data)
 
@@ -163,6 +169,11 @@ class Proc(Plugin):
         Register proc files with the kernel via portal.
         """
         for fname, proc in procs:
+            if fname in self._restored:
+                # The guest has it: just take its trampolines over.
+                yield from self._make_fops_struct(proc, fname)
+                self._created.add(fname)
+                continue
             parent_dir, file_name = self._split_proc_path(fname)
 
             # Gracefully handle failures to create directories
@@ -178,7 +189,7 @@ class Proc(Plugin):
                 self.logger.error(f"Invalid proc file name: '{file_name}' from path '{fname}'")
                 continue
 
-            fops = yield from self._make_fops_struct(proc)
+            fops = yield from self._make_fops_struct(proc, fname)
             kffi = plugins.kffi
             mmap_phys_addr = self._mmap_phys_addr(proc)
             support_mmap = any(
@@ -213,7 +224,31 @@ class Proc(Plugin):
             if result == 0 or result is None:
                 self.logger.error(f"Failed to register proc '{fname}' (kernel returned 0)")
                 continue
+            self._created.add(fname)
             self.logger.debug(f"Registered proc '{fname}' with kernel")
+
+    def save_state(self):
+        """The files and directories the guest holds."""
+        if not self._created:
+            return None
+        return {"files": sorted(self._created), "dirs": self._proc_dirs}
+
+    def load_state(self, data) -> None:
+        self._restored = set(data.get("files", []))
+        self._proc_dirs.update(data.get("dirs", {}))
+
+    def on_restore(self, tag: str) -> None:
+        """Serve the snapshot's files before the guest runs."""
+        done = []
+        for entry in self._pending_procs:
+            if entry[0] in self._restored:
+                try:
+                    run_now(self._register_procs([entry]))
+                    done.append(entry)
+                except RuntimeError:
+                    pass    # a new trampoline: the interrupt handler does it
+        self._pending_procs = [e for e in self._pending_procs if e not in done]
+        self.logger.info("restore: %d proc files taken over", len(done))
 
     def _mmap_phys_addr(self, proc: ProcFile) -> int:
         if not self._supports_default_mmap(proc):

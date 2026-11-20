@@ -1,6 +1,7 @@
 from penguin import Plugin, plugins
 from hyper.portal import PortalCmd
 from hyper.consts import HYPER_OP as hop
+from hyper.restore import run_now
 from typing import List, Dict, Generator, Optional, Tuple
 # Assuming SysctlFile is added to base models to mirror ProcFile
 from hyperfile.models.base import SysctlFile
@@ -12,6 +13,10 @@ class Sysctl(Plugin):
         self.proj_dir = self.get_arg("proj_dir")
         self._pending_sysctls: List[Tuple[str, SysctlFile]] = []
         self._sysctls: Dict[str, SysctlFile] = {}
+        # Entries the guest holds, and those a snapshot this run booted from
+        # holds (see hyper/restore.py)
+        self._created = set()
+        self._restored = set()
         plugins.portal.register_interrupt_handler(
             "sysctl", self._sysctl_interrupt_handler)
 
@@ -163,7 +168,13 @@ class Sysctl(Plugin):
                         op_signature = member_type
 
                 # We always wrap the unified proc_handler entry point using the discovered signature
-                handler_ptr = yield from kffi.callback(sysctl_file.proc_handler, func_type=op_signature)
+                handler_ptr = yield from kffi.callback(
+                    sysctl_file.proc_handler, func_type=op_signature,
+                    key=f"sysctl:{fname}:proc_handler")
+            if fname in self._restored:
+                # The guest has it: just take its trampoline over.
+                self._created.add(fname)
+                continue
 
             init_data = {
                 "dir_path": dir_path.encode("latin-1", errors="ignore"),
@@ -190,8 +201,29 @@ class Sysctl(Plugin):
             if result is None or result <= 0:
                 self.logger.error(f"Failed to register sysctl '{fname}'")
                 continue
+            self._created.add(fname)
             self.logger.debug(
                 f"Registered sysctl '{fname}' with kernel (id={result})")
+
+    def save_state(self):
+        """The entries the guest holds."""
+        return {"files": sorted(self._created)} if self._created else None
+
+    def load_state(self, data) -> None:
+        self._restored = set(data.get("files", []))
+
+    def on_restore(self, tag: str) -> None:
+        """Serve the snapshot's entries before the guest runs."""
+        done = []
+        for entry in self._pending_sysctls:
+            if entry[0] in self._restored:
+                try:
+                    run_now(self._register_sysctls([entry]))
+                    done.append(entry)
+                except RuntimeError:
+                    pass    # a new trampoline: the interrupt handler does it
+        self._pending_sysctls = [e for e in self._pending_sysctls if e not in done]
+        self.logger.info("restore: %d sysctls taken over", len(done))
 
     def _sysctl_interrupt_handler(self) -> Generator[bool, None, bool]:
         """

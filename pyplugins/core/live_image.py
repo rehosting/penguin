@@ -985,10 +985,24 @@ class LiveImage(Plugin):
     @plugins.portalcall.portalcall(GEN_LIVE_IMAGE_ACTION_FINISHED)
     def _on_live_image_finished(self):
         self.fs_generated = True
+        self._run_init_callbacks()
+        return 0
+
+    def _run_init_callbacks(self):
         for cb in self._init_callbacks:
             cb_to_call = resolve_bound_method_from_class(cb)
             cb_to_call()
-        return 0
+
+    def save_state(self):
+        """Whether the guest has built its filesystem, which it does once."""
+        return {"fs_generated": True} if self.fs_generated else None
+
+    def load_state(self, data) -> None:
+        self.fs_generated = bool(data.get("fs_generated"))
+
+    def on_restore(self, tag: str) -> None:
+        if self.fs_generated:
+            self._run_init_callbacks()
 
     @plugins.portalcall.portalcall(REPORT_ERROR)
     def _on_report_error(self, line_num):

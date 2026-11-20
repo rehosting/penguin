@@ -1,6 +1,7 @@
 from penguin import Plugin, plugins
 from hyper.portal import PortalCmd
 from hyper.consts import HYPER_OP as hop
+from hyper.restore import run_now
 from typing import List, Dict, Generator, Optional, Tuple
 from hyperfile.models.base import SysFile
 
@@ -12,6 +13,10 @@ class Sysfs(Plugin):
         self._pending_sysfs: List[Tuple[str, SysFile, int]] = []
         self._sysfs: Dict[str, SysFile] = {}
         self._sysfs_dirs: Dict[str, int] = {}  # path -> dir id
+        # Files the guest holds, and those a snapshot this run booted from
+        # holds (see hyper/restore.py)
+        self._created = set()
+        self._restored = set()
         plugins.portal.register_interrupt_handler(
             "sysfs", self._hypersysfs_interrupt_handler)
 
@@ -29,7 +34,7 @@ class Sysfs(Plugin):
                 overridden[name] = meth
         return overridden
 
-    def _make_ops_struct(self, sysfs_file: SysFile):
+    def _make_ops_struct(self, sysfs_file: SysFile, fname: str):
         """
         Build an igloo_sysfs_ops struct with function pointers for only the overridden methods,
         extracting the exact function signature from DWARF metadata.
@@ -55,7 +60,8 @@ class Sysfs(Plugin):
                     op_signature = member_type
 
             # Pass the unwrapped function signature into kffi callback registration
-            init_data[name] = yield from kffi.callback(fn, func_type=op_signature)
+            init_data[name] = yield from kffi.callback(
+                fn, func_type=op_signature, key=f"sysfs:{fname}:{name}")
 
         return kffi.new("struct igloo_sysfs_ops", init_data)
 
@@ -122,6 +128,11 @@ class Sysfs(Plugin):
 
     def _register_sysfs(self, sysfs_list: List[Tuple[str, SysFile, int]]) -> Generator[int, None, None]:
         for fname, sysfs_file, mode in sysfs_list:
+            if fname in self._restored:
+                # The guest has it: just take its trampolines over.
+                yield from self._make_ops_struct(sysfs_file, fname)
+                self._created.add(fname)
+                continue
             # Require at least one directory level (e.g., "foo/bar")
             norm_path = fname.strip("/")
             if "/" not in norm_path:
@@ -138,7 +149,7 @@ class Sysfs(Plugin):
                     f"Invalid sysfs file name: '{file_name}' from path '{fname}'")
                 continue
 
-            ops = yield from self._make_ops_struct(sysfs_file)
+            ops = yield from self._make_ops_struct(sysfs_file, fname)
             kffi = plugins.kffi
 
             init_data = {
@@ -163,7 +174,31 @@ class Sysfs(Plugin):
                 self.logger.error(
                     f"Failed to register sysfs '{fname}' (kernel returned 0)")
                 continue
+            self._created.add(fname)
             self.logger.debug(f"Registered sysfs '{fname}' with kernel")
+
+    def save_state(self):
+        """The files and directories the guest holds."""
+        if not self._created:
+            return None
+        return {"files": sorted(self._created), "dirs": self._sysfs_dirs}
+
+    def load_state(self, data) -> None:
+        self._restored = set(data.get("files", []))
+        self._sysfs_dirs.update(data.get("dirs", {}))
+
+    def on_restore(self, tag: str) -> None:
+        """Serve the snapshot's files before the guest runs."""
+        done = []
+        for entry in self._pending_sysfs:
+            if entry[0] in self._restored:
+                try:
+                    run_now(self._register_sysfs([entry]))
+                    done.append(entry)
+                except RuntimeError:
+                    pass    # a new trampoline: the interrupt handler does it
+        self._pending_sysfs = [e for e in self._pending_sysfs if e not in done]
+        self.logger.info("restore: %d sysfs files taken over", len(done))
 
     def _hypersysfs_interrupt_handler(self) -> Generator[bool, None, bool]:
         if not self._pending_sysfs:
