@@ -1194,3 +1194,32 @@ def test_patch_switches_model_across_operations():
     write = entry.write.root if hasattr(entry.write, "root") else entry.write
     assert read.model == "cycle"
     assert write.model == "discard"
+
+
+@pytest.mark.parametrize("spec,want", [
+    ("ttyS1", (4, 65)), ("/dev/ttyS0", (4, 64)), ("ttyAMA1", (204, 65)),
+    ("hvc1", (229, 1)), ("4:65", (4, 65)),
+])
+def test_serial_device_parses_names_and_numbers(spec, want):
+    assert pc._parse_serial_device(spec) == want
+
+
+@pytest.mark.parametrize("spec", ["ttyX1", "ttyS", "4-65", "sda1"])
+def test_serial_device_rejects_unknown(spec):
+    with pytest.raises(ValueError):
+        pc._parse_serial_device(spec)
+
+
+def test_serial_device_overrides_the_arch_default():
+    cfg = {"core": {"serial_device": "ttyS1"},
+           "static_files": {"/igloo/serial": {"type": "dev", "devtype": "char",
+                                              "major": 204, "minor": 65, "mode": 0o644}}}
+    pc._resolve_serial_device(cfg)
+    assert cfg["static_files"]["/igloo/serial"] == {
+        "type": "dev", "devtype": "char", "major": 4, "minor": 65, "mode": 0o644}
+
+
+def test_serial_device_unset_leaves_static_files_alone():
+    cfg = {"core": {}, "static_files": {"/igloo/serial": {"major": 204, "minor": 65}}}
+    pc._resolve_serial_device(cfg)
+    assert cfg["static_files"]["/igloo/serial"] == {"major": 204, "minor": 65}

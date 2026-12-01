@@ -2,6 +2,7 @@ import dataclasses
 import hashlib
 import sys
 import os
+import re
 import typing
 from copy import deepcopy
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
@@ -338,6 +339,40 @@ def _resolve_console_backend(config):
         config["core"]["guest_cmd"] = True
 
 
+# Device families /igloo/serial can name: (major, first minor).
+_SERIAL_FAMILIES = {"ttyS": (4, 64), "ttyAMA": (204, 64), "hvc": (229, 0)}
+
+
+def _parse_serial_device(spec):
+    """Return (major, minor) for core.serial_device: a device name from
+    _SERIAL_FAMILIES (e.g. ttyS1) or MAJOR:MINOR."""
+    spec = str(spec).strip()
+    m = re.fullmatch(r"(\d+):(\d+)", spec)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    m = re.fullmatch(r"(?:/dev/)?([A-Za-z]+?)(\d+)", spec)
+    if m and m.group(1) in _SERIAL_FAMILIES:
+        major, base = _SERIAL_FAMILIES[m.group(1)]
+        return major, base + int(m.group(2))
+    raise ValueError(
+        f"core.serial_device {spec!r}: expected MAJOR:MINOR or one of "
+        + ", ".join(f"{k}N" for k in _SERIAL_FAMILIES)
+    )
+
+
+def _resolve_serial_device(config):
+    """Point /igloo/serial at core.serial_device (in place). No-op if unset."""
+    spec = config["core"].get("serial_device")
+    if not spec:
+        return
+    major, minor = _parse_serial_device(spec)
+    statics = config.setdefault("static_files", {})
+    entry = dict(statics.get("/igloo/serial") or {})
+    entry.update({"type": "dev", "devtype": "char", "major": major, "minor": minor})
+    entry.setdefault("mode", 0o666)
+    statics["/igloo/serial"] = entry
+
+
 def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=False):
     """Load penguin config from path"""
     with open(path, "r") as f:
@@ -435,6 +470,7 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
             config["core"]["timeout"] = legacy_timeout
 
     _resolve_console_backend(config)
+    _resolve_serial_device(config)
 
     if config["core"].get("guest_cmd", False) is True:
         guesthopper_name = arch_registry.spec(config["core"]["arch"]).canonical

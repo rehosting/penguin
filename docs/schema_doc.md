@@ -1026,6 +1026,27 @@ false
 true
 ```
 
+### `core.serial_device` Guest device of the root shell serial line
+
+|||
+|-|-|
+|__Type__|string or null|
+|__Default__|`null`|
+
+Character device for /igloo/serial, the guest end of QEMU's second serial port, where the telnet root shell runs. The default comes from the architecture (e.g. ttyAMA1 on arm), which is wrong for a kernel whose UARTs use another driver. Give a device name (ttySN, ttyAMAN, hvcN) or MAJOR:MINOR.
+
+```yaml
+ttyS1
+```
+
+```yaml
+ttyAMA1
+```
+
+```yaml
+4:65
+```
+
 ### `core.startup_script` Inline guest startup script
 
 |||

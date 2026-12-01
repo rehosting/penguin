@@ -919,6 +919,21 @@ class Core(PartialModelMixin, BaseModel):
             examples=[False, True],
         ),
     ]
+    serial_device: Annotated[
+        Optional[str],
+        Field(
+            None,
+            title="Guest device of the root shell serial line",
+            description=" ".join((
+                "Character device for /igloo/serial, the guest end of QEMU's second",
+                "serial port, where the telnet root shell runs. The default comes from",
+                "the architecture (e.g. ttyAMA1 on arm), which is wrong for a kernel",
+                "whose UARTs use another driver. Give a device name (ttySN, ttyAMAN,",
+                "hvcN) or MAJOR:MINOR.",
+            )),
+            examples=["ttyS1", "ttyAMA1", "4:65"],
+        ),
+    ]
     startup_script: Annotated[
         Optional[str],
         Field(
