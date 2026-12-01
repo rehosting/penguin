@@ -52,12 +52,10 @@ Penguin plugin system for event-driven networking.
 
 import atexit
 import re
-import socket
 import subprocess
 import tempfile
 import jc
 import threading
-from contextlib import closing
 from os import environ as env
 from os import geteuid
 from os.path import join
@@ -66,6 +64,7 @@ from typing import Dict, Optional
 from pydantic import Field
 from penguin import Plugin, plugins, PluginArgs
 from penguin.defaults import static_dir
+from penguin import host_ports
 
 running_vpns = []
 
@@ -494,35 +493,13 @@ class VPN(Plugin):
         Returns:
             int: Host port mapped to the guest socket.
         """
-        host_port = guest_port
-        # procname, listening, port, reason
-        reason = ""
-        if mapped_host_port := self.fixed_maps.get((sock_type, ip, guest_port), None):
-            host_port = mapped_host_port
-            if not self._is_port_available(host_port):
-                raise RuntimeError(
-                    f"User requested to map host port {host_port} but it is not free"
-                )
-            reason = "via fixed mapping"
-        elif guest_port < 1024 and not self.has_perms:
-            host_port = self._find_free_port(guest_port)
-            reason = f"{guest_port} is privileged and user cannot bind"
-        elif not self._is_port_available(guest_port):
-            host_port = self._find_free_port(guest_port)
-            reason = f"{guest_port} is already in use"
+        host_port, reason = host_ports.choose_host_port(
+            guest_port, self.has_perms, self.mapped_ports,
+            fixed=self.fixed_maps.get((sock_type, ip, guest_port)))
 
-        if self.exposed_ip:
-            connect_to = f"{self.exposed_ip}:{host_port}"
-        elif self.container_name:
-            connect_to = f"container {self.container_name}:{host_port}"
-        else:
-            connect_to = f"container on port {host_port}"
-
-        listen_on = f"{sock_type} {ip}:{guest_port}"
-
-        self.logger.info(
-            f"{procname: >16} binds {listen_on: <20} reach it at {connect_to: <20} {reason if reason else ''}"
-        )
+        self.logger.info(host_ports.reach_message(
+            procname, sock_type, ip, guest_port, host_port, self.exposed_ip,
+            self.container_name, reason))
 
         return host_port
 
@@ -646,114 +623,20 @@ class VPN(Plugin):
         return host_port
 
     def _find_free_port(self, requested_port: int) -> int:
-        '''
-        Find a free port on the host, preferring deterministic offsets.
-
-        Logic:
-        1. Check strides of 1000 (port, port+1000, port+2000...)
-        2. If failed, increment offset by 1 and check strides again (port+1, port+1001...)
-        3. Enforce privileged port permissions.
-        4. Fallback to random OS-assigned port.
-
-        Args:
-            requested_port (int): Guest port to map from.
-        Returns:
-            int: Free host port.
-        '''
-        MAX_PORT = 65535
-        STRIDE = 1000
-        # How many small increments to try? (e.g., try base ports x to x+65)
-        MAX_OFFSET_ATTEMPTS = 66
-
-        if requested_port > MAX_PORT:
-            return self._get_random_port()
-
-        # Outer loop: The "shift" (0, 1, 2...)
-        for small_offset in range(MAX_OFFSET_ATTEMPTS):
-            # Inner loop: The "stride" (0, 1000, 2000...)
-            # We calculate how many 1000s fit into the remaining port space
-            base_port = requested_port + small_offset
-
-            if base_port > MAX_PORT:
-                break
-
-            current_port = base_port
-            while current_port <= MAX_PORT:
-                # Check 1: Privileged Port Guard
-                # If port is < 1024 and we lack perms, skip it immediately.
-                if current_port < 1024 and not self.has_perms:
-                    current_port += STRIDE
-                    continue
-
-                # Check 2: Availability
-                # We use a helper to try and bind.
-                # Check if the port is available for binding.
-                # This ensures the port is free and not currently in use.
-                if self._is_port_available(current_port):
-                    return current_port
-
-                current_port += STRIDE
-
-        # Fallback: Ask OS for a random ephemeral port
-        return self._get_random_port()
+        """A free host port near ``requested_port`` (see host_ports)."""
+        return host_ports.find_free_port(requested_port, self.has_perms,
+                                         self.mapped_ports)
 
     @staticmethod
     def _can_bind_privileged() -> bool:
-        """
-        Check if the process can bind to a privileged port.
-        Tries multiple obscure privileged ports to distinguish between
-        permission errors and port collisions.
-
-        Returns:
-            bool: True if binding is permitted, False otherwise.
-        """
-        # Try a few unlikely ports to rule out accidental collisions
-        # 43 (WHOIS), 79 (FINGER), 113 (IDENT), 514 (SHELL)
-        for port in [43, 79, 113, 514]:
-            try:
-                with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-                    s.bind(("localhost", port))
-                    return True
-            except PermissionError:
-                return False
-            except OSError:
-                # Likely EADDRINUSE, try next
-                continue
-        # If we couldn't bind to ANY of them, we assume we can't
-        return False
+        return host_ports.can_bind_privileged()
 
     def _is_port_available(self, port: int) -> bool:
-        """
-        Check if a port is available for binding.
-
-        Args:
-            port (int): Port to check.
-        Returns:
-            bool: True if port is available for binding, False otherwise.
-        """
-        # First check our mapped ports
-        if port in self.mapped_ports:
-            return False
-        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                sock.bind(("localhost", port))
-                return True
-            except OSError:
-                return False
+        return host_ports.is_port_available(port, self.mapped_ports)
 
     @staticmethod
     def _get_random_port() -> int:
-        """
-        Bind to port 0 to let the OS assign an ephemeral port.
-
-        Returns:
-            int: The ephemeral port assigned by the OS.
-        """
-        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("localhost", 0))
-            return s.getsockname()[1]
+        return host_ports.random_port()
 
     def uninit(self) -> None:
         """
