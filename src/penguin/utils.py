@@ -368,8 +368,10 @@ def hash_image_inputs(proj_dir: str, conf: Dict[str, Any]) -> str:
         # Nanosecond mtime as well, since this path is being rekeyed anyway: it catches
         # a same-size rewrite that lands inside the same whole second.
         hsh.update(f"{fs_stat.st_mtime_ns}".encode())
-    # add the fstype - if it changes we need to rebuild
-    hsh.update("ext4".encode())
+    # add the fstype - if it changes we need to rebuild. The default (ext4)
+    # keeps the key it always had.
+    _fmt = (conf.get("core") or {}).get("rootfs_format")
+    hsh.update((_fmt if _fmt and _fmt != "qcow_ext4" else "ext4").encode())
     # The debugging-tool closure is baked into the base image (gen_image.
     # tar_add_tool_closure), so a closure change must rebuild it. Hash the tiny
     # manifest.json rather than the ~100MB tarball: its in-store exe paths are

@@ -1298,6 +1298,9 @@ def run_config(
 
     # Add args from config
     args += shlex.split(conf["core"].get("extra_qemu_args", ""))
+    # core.rootfs_format=initramfs: the generated image is the initrd.
+    if conf["core"].get("rootfs_format") == "initramfs":
+        args += ["-initrd", config_image]
 
     # If we have network args
     if network := conf.get("network", None):

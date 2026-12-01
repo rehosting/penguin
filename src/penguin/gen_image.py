@@ -220,7 +220,10 @@ def make_image(fs: str, out: str, artifacts: str | None, config: dict) -> None:
         tar_add_min_files(uncompressed_tar, config)
         # Bake the debugging-tool closure into the base image (cached, reused
         # across configs) so live_image no longer re-ships ~300MB every boot.
-        tar_add_tool_closure(uncompressed_tar, config)
+        # Not for an initramfs: the whole image is unpacked into guest RAM.
+        _fmt = (config.get("core") or {}).get("rootfs_format")
+        if _fmt != "initramfs":
+            tar_add_tool_closure(uncompressed_tar, config)
 
         # core.rootfs_format=jffs2: repack the SAME assembled tree (firmware +
         # igloo overlay + preinit + tools) into a JFFS2 image, for a faithful
@@ -246,6 +249,21 @@ def make_image(fs: str, out: str, artifacts: str | None, config: dict) -> None:
                 _cmd += shlex.split(str(_opts["extra"]))
             logger.info("Repacking rootfs as JFFS2: %s", " ".join(_cmd))
             check_output(_cmd, stderr=subprocess.STDOUT)
+            return
+
+        # core.rootfs_format=initramfs: the same assembled tree as an xz newc
+        # cpio, which penguin_run passes as -initrd. For a kernel that has no
+        # block device penguin can attach (no virtio). xz with crc32 checks,
+        # which every kernel's initramfs decompressor accepts.
+        if _fmt == "initramfs":
+            _root = Path(TMP_DIR, "initramfs_root")
+            _root.mkdir(exist_ok=True)
+            check_output(["tar", "-xf", str(uncompressed_tar), "-C", str(_root)])
+            logger.info("Packing rootfs as an xz cpio initramfs")
+            check_output(
+                f"cd '{_root}' && find . | cpio -o -H newc -R 0:0 --quiet"
+                f" | xz -T0 --check=crc32 --lzma2=dict=1MiB -6 > '{QCOW}'",
+                shell=True)
             return
 
         check_output(f"pigz -c '{uncompressed_tar}' > '{MODIFIED_TARBALL}'", shell=True)

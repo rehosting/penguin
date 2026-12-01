@@ -773,7 +773,7 @@ class Core(PartialModelMixin, BaseModel):
         ),
     ]
     rootfs_format: Annotated[
-        Optional[Literal["qcow_ext4", "jffs2"]],
+        Optional[Literal["qcow_ext4", "jffs2", "initramfs"]],
         Field(
             None,
             title="Root filesystem image format",
@@ -784,9 +784,12 @@ class Core(PartialModelMixin, BaseModel):
                 "assembled tree into a JFFS2 image (mkfs.jffs2) for a NAND board "
                 "to mount as its own rootfs -- preinit and the whole penguin "
                 "userspace ride along. Board picks the image up via core.qemu_env "
-                "(e.g. AT91_NAND_IMAGE). Extensible to ubifs/squashfs."
+                "(e.g. AT91_NAND_IMAGE). 'initramfs' packs it as an xz newc cpio "
+                "and passes it as -initrd, for a kernel with no block device penguin "
+                "can attach (set core.kernel_cmdline with rdinit=/igloo/boot/preinit). "
+                "Extensible to ubifs/squashfs."
             ),
-            examples=["qcow_ext4", "jffs2"],
+            examples=["qcow_ext4", "jffs2", "initramfs"],
         ),
     ]
     rootfs_format_opts: Annotated[
