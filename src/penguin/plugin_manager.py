@@ -1137,6 +1137,25 @@ class IGLOOPluginManager:
         # Fast lookup using lowercased name
         return self._plugin_name_map.get(plugin_name.lower(), None)
 
+    def provide(self, name: str, plugin: Plugin) -> None:
+        """
+        Make ``plugin`` answer to ``name`` as well as its own name.
+
+        For a plugin that stands in for another one that cannot run, so that
+        ``plugins.<name>`` and subscriptions to ``name``'s events reach it.
+        Refuses if a different plugin already answers to ``name``.
+
+        :param name: The name to answer to (e.g. "VPN").
+        :type name: str
+        :param plugin: The plugin instance standing in.
+        :type plugin: Plugin
+        """
+        existing = self.get_plugin_by_name(name)
+        if existing is not None and existing is not plugin:
+            raise ValueError(f"{name} is already provided by {existing.name}")
+        self._plugin_name_map[name.lower()] = plugin
+        setattr(self, name, plugin)
+
     def __contains__(self, plugin: str) -> bool:
         """
         Check if a plugin is loaded by name.

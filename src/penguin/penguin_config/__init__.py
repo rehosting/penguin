@@ -308,6 +308,36 @@ def _vpn_enabled(plugins_cfg):
     return bool(vpn_cfg.get("enabled", True))
 
 
+def _plugin_enabled(plugins_cfg, name):
+    """Same test as _vpn_enabled, for any plugin: absent or null -> disabled;
+    a present dict -> enabled unless it sets ``enabled: false``."""
+    cfg = (plugins_cfg or {}).get(name)
+    if cfg is None:
+        return False
+    return bool(cfg.get("enabled", True))
+
+
+def bridge_forwards_binds(plugins_cfg):
+    """Whether igloo_bridge forwards the guest's binds to host ports itself.
+
+    By default it does when it runs and the vpn plugin does not, so a kernel
+    that cannot have vsock still gets the usual per-bind host ports. Its
+    ``auto`` argument overrides that either way.
+    """
+    if not _plugin_enabled(plugins_cfg, "igloo_bridge"):
+        return False
+    auto = (plugins_cfg.get("igloo_bridge") or {}).get("auto")
+    if auto is not None:
+        return bool(auto)
+    return not _vpn_enabled(plugins_cfg)
+
+
+def bridge_stands_in_for_vpn(plugins_cfg):
+    """Whether igloo_bridge answers to the vpn plugin's name (``plugins.VPN``)
+    so that plugins subscribing to VPN's on_bind get its forwards."""
+    return bridge_forwards_binds(plugins_cfg) and not _vpn_enabled(plugins_cfg)
+
+
 def _resolve_console_backend(config):
     """Resolve core.root_shell_backend and its transport dependency (in place).
 

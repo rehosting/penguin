@@ -16,7 +16,7 @@ from penguin import getColoredLogger, plugins
 from .common import yaml, style_config_for_dump, get_inits_from_proj
 from yamlcore import CoreDumper, CoreLoader
 from .defaults import default_plugin_path, vnc_password
-from penguin.penguin_config import _vpn_enabled, load_config
+from penguin.penguin_config import _vpn_enabled, bridge_stands_in_for_vpn, load_config
 from .plugin_manager import ArgsBox
 from .utils import hash_image_inputs, get_penguin_kernel_version, boot_fingerprint
 from .q_config import load_q_config, ROOTFS
@@ -1389,6 +1389,11 @@ def run_config(
     if execution_mode in {"qemu", "kvm"}:
         from apis.hypercall import Hypercall
         plugins.load(Hypercall, args)
+    # igloo_bridge standing in for the vpn plugin must load before any plugin
+    # that looks up plugins.VPN.
+    if bridge_stands_in_for_vpn(conf_plugins):
+        conf_plugins = {"igloo_bridge": conf_plugins["igloo_bridge"],
+                        **{k: v for k, v in conf_plugins.items() if k != "igloo_bridge"}}
     plugins.load_plugins(conf_plugins)
 
     # When booting from a snapshot, rehydrate host-side plugin state now that

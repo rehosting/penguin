@@ -1,9 +1,11 @@
-"""Host port choice shared by plugins that forward guest listeners."""
+"""Host port choice shared by vpn and igloo_bridge, and when the bridge
+forwards binds in place of vpn."""
 import socket
 
 import pytest
 
 from penguin import host_ports
+from penguin.penguin_config import bridge_forwards_binds, bridge_stands_in_for_vpn
 
 
 def _free_port():
@@ -41,3 +43,17 @@ def test_reach_message_matches_vpn_format():
                                    "10.0.0.2", None, "why")
     assert msg.split() == ["httpd", "binds", "tcp", "0.0.0.0:80", "reach",
                            "it", "at", "10.0.0.2:1080", "why"]
+
+
+@pytest.mark.parametrize("cfg,forwards,stands_in", [
+    ({}, False, False),                                           # no bridge
+    ({"igloo_bridge": {}}, True, True),                           # vpn absent
+    ({"igloo_bridge": {}, "vpn": {"enabled": False}}, True, True),
+    ({"igloo_bridge": {}, "vpn": {}}, False, False),              # vpn runs
+    ({"igloo_bridge": {"auto": False}}, False, False),            # opted out
+    ({"igloo_bridge": {"auto": True}, "vpn": {}}, True, False),   # both
+    ({"igloo_bridge": {"enabled": False}}, False, False),
+])
+def test_when_the_bridge_forwards_binds(cfg, forwards, stands_in):
+    assert bridge_forwards_binds(cfg) is forwards
+    assert bridge_stands_in_for_vpn(cfg) is stands_in
