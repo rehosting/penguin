@@ -120,10 +120,20 @@ class IglooBridge(Plugin):
         self.endpoints = []
 
         self.ffi = cffi.FFI()
+        # Newer QEMU renamed cpu_physical_memory_{read,write} to
+        # physical_memory_*; same arguments. Use whichever the library has.
         self.ffi.cdef(
             "void physical_memory_read(uint64_t addr, void *buf, uint64_t len);"
-            "void physical_memory_write(uint64_t addr, const void *buf, uint64_t len);")
-        self.qlib = self.ffi.dlopen(str(self.panda.lib_path))
+            "void physical_memory_write(uint64_t addr, const void *buf, uint64_t len);"
+            "void cpu_physical_memory_read(uint64_t addr, void *buf, uint64_t len);"
+            "void cpu_physical_memory_write(uint64_t addr, const void *buf, uint64_t len);")
+        qlib = self.ffi.dlopen(str(self.panda.lib_path))
+        try:
+            self.mem_read = qlib.physical_memory_read
+            self.mem_write = qlib.physical_memory_write
+        except AttributeError:
+            self.mem_read = qlib.cpu_physical_memory_read
+            self.mem_write = qlib.cpu_physical_memory_write
 
         host = self.get_arg("host") or "0.0.0.0"
         fwd = self.get_arg("fwd") or []
@@ -207,7 +217,7 @@ class IglooBridge(Plugin):
         tx = b""
         if tx_len:
             buf = self.ffi.new("char[]", tx_len)
-            self.qlib.physical_memory_read(tx_pa, buf, tx_len)
+            self.mem_read(tx_pa, buf, tx_len)
             tx = self.ffi.buffer(buf, tx_len)[:]
         with self.lock:
             if not self.attached:
@@ -217,7 +227,7 @@ class IglooBridge(Plugin):
             self._take_tx(tx)
             rx = self._fill_rx()
         if rx:
-            self.qlib.physical_memory_write(rx_pa, bytes(rx), len(rx))
+            self.mem_write(rx_pa, bytes(rx), len(rx))
         if tx or rx:
             self._wake()
         return len(rx)
