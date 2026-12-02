@@ -176,3 +176,68 @@ def test_created_device_is_not_recorded(tmp_path, igloo_ko_isf):
     f = _FakeDevFile("/dev/ok")
     drive(lp.plugin._register_devfs([("ok", f, -1, 0)]), responses=[5])
     assert _failures_file(tmp_path) == {}
+
+
+# --- errno contract: refusals are warnings, other failures errors ---------- #
+class _RecLogger:
+    def __init__(self):
+        self.records = []
+
+    def _rec(level):
+        def f(self, msg, *a, **k):
+            self.records.append((level, msg))
+        return f
+
+    debug = _rec("debug")
+    info = _rec("info")
+    warning = _rec("warning")
+    error = _rec("error")
+
+    def at(self, level):
+        return [m for lv, m in self.records if lv == level]
+
+
+def _neg(err):
+    return (-err) & 0xFFFFFFFFFFFFFFFF
+
+
+def test_dir_errno_raises_and_zero_id_still_accepted(tmp_path, igloo_ko_isf):
+    lp = _load(tmp_path, igloo_ko_isf)
+    with pytest.raises(RuntimeError) as ei:
+        drive(lp.plugin._get_or_create_dev_dir("net"), responses=[_neg(17)])
+    assert ei.value.errno == 17
+    # 0 was an accepted dir id before the errno contract; keep it
+    assert drive(lp.plugin._get_or_create_dev_dir("zero"), responses=[0]) == 0
+
+
+def test_refused_device_is_a_warning(tmp_path, igloo_ko_isf):
+    lp = _load(tmp_path, igloo_ko_isf)
+    lp.plugin.logger = _RecLogger()
+    lp.plugin._make_ops_struct = lambda f: (yield from ())
+    drive(lp.plugin._register_devfs([("ttyS1", _FakeDevFile("ttyS1"), -1, -1)]),
+          responses=[_neg(17)])
+    assert any("EEXIST" in m for m in lp.plugin.logger.at("warning"))
+    assert lp.plugin.logger.at("error") == []
+    # Still recorded in devfs_failures.yaml, with the decoded reason.
+    rec = _failures_file(tmp_path)["/dev/ttyS1"]
+    assert (rec["kind"], rec["errno"], rec["errno_name"]) == ("refused", 17, "EEXIST")
+
+
+def test_refused_dir_is_recorded_with_errno(tmp_path, igloo_ko_isf):
+    lp = _load(tmp_path, igloo_ko_isf)
+    lp.plugin.logger = _RecLogger()
+    drive(lp.plugin._register_devfs([("net/tun", _FakeDevFile("/dev/net/tun"), -1, 0)]),
+          responses=[_neg(20)])
+    rec = _failures_file(tmp_path)["/dev/net/tun"]
+    assert (rec["kind"], rec["errno"]) == ("refused", 20)
+    assert "net" in rec["reason"]
+    assert any("ENOTDIR" in m for m in lp.plugin.logger.at("warning"))
+    assert lp.plugin.logger.at("error") == []
+
+
+def test_failure_without_op_result_is_an_error_with_no_errno_fields(tmp_path, igloo_ko_isf):
+    lp = _load(tmp_path, igloo_ko_isf)
+    lp.plugin.logger = _RecLogger()
+    lp.plugin.record_failure("/dev/x", "because")
+    assert _failures_file(tmp_path)["/dev/x"] == {"reason": "because"}
+    assert lp.plugin.logger.at("error") == ["devfs: /dev/x not created: because"]

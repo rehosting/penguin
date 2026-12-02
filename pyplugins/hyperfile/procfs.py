@@ -1,5 +1,5 @@
 from penguin import Plugin, plugins
-from hyper.portal import PortalCmd
+from hyper.portal import PortalCmd, PortalOpError, log_portal_op_failure, portal_result_kind
 from hyper.consts import HYPER_OP as hop
 from typing import List, Dict, Generator, Optional, Tuple
 from hyperfile.models.base import ProcFile
@@ -140,8 +140,8 @@ class Proc(Plugin):
                     None,
                     req_bytes
                 )
-                if not result or result < 0:
-                    raise RuntimeError(f"Failed to create/lookup proc dir '{cur_path}'")
+                if portal_result_kind(result) != "ok":
+                    raise PortalOpError("proc dir", cur_path, result)
                 self._proc_dirs[cur_path] = result
                 parent_id = result
         return parent_id
@@ -168,6 +168,10 @@ class Proc(Plugin):
             # Gracefully handle failures to create directories
             try:
                 parent_id = yield from self._get_or_create_proc_dir(parent_dir)
+            except PortalOpError as e:
+                log_portal_op_failure(
+                    self.logger, f"proc '{fname}' (dir '{e.path}')", e)
+                continue
             except RuntimeError as e:
                 self.logger.error(
                     f"Skipping proc registration for '{fname}': {e}")
@@ -210,8 +214,8 @@ class Proc(Plugin):
                 None,
                 req_bytes
             )
-            if result == 0 or result is None:
-                self.logger.error(f"Failed to register proc '{fname}' (kernel returned 0)")
+            if portal_result_kind(result) != "ok":
+                log_portal_op_failure(self.logger, f"proc '{fname}'", result)
                 continue
             self.logger.debug(f"Registered proc '{fname}' with kernel")
 
