@@ -1,0 +1,83 @@
+# tests/integration/test_target/patches/tests/sysfs_ns_other.yaml
+# S1 for non-net users of child_ns_type. 6.13 ONLY in substance: there
+# /sys/fs/nfs and /sys/kernel/sunrpc/rpc-clients are net-namespaced, so a
+# missing child is deferred (never created) and the boot must not Oops. On 4.10
+# those dirs don't exist, the portal creates plain dirs and the files appear;
+# the script accepts either outcome. All kernels/arches; meaningful on 6.13.
+plugins:
+  verifier:
+    conditions:
+      sysfs_ns_other:
+        type: file_contains
+        file: console.log
+        string: "/tests/sysfs_ns_other.sh PASS"
+      # Shared kernel-health checks for the portal-parents tests (identical in
+      # every sysfs_* patch, so merging them is a no-op). One condition per
+      # string: file_not_contains with `strings` passes if ANY is absent.
+      kparents+no_oops_arm:
+        type: file_not_contains
+        file: console.log
+        string: "Unable to handle kernel"
+      kparents+no_null_deref_x86:
+        type: file_not_contains
+        file: console.log
+        string: "BUG: kernel NULL pointer dereference"
+      kparents+no_oops:
+        type: file_not_contains
+        file: console.log
+        string: "Oops"
+      kparents+no_kernfs_ns:
+        type: file_not_contains
+        file: console.log
+        string: "kernfs: ns"
+      kparents+no_sysctl_dup:
+        type: file_not_contains
+        file: console.log
+        string: "sysctl duplicate entry"
+      kparents+no_sysfs_dup:
+        type: file_not_contains
+        file: console.log
+        string: "cannot create duplicate filename"
+      kparents+no_warning:
+        type: file_not_contains
+        file: console.log
+        string: "WARNING:"
+
+pseudofiles:
+  /sys/fs/nfs/portal_n/x:
+    read:
+      model: const_buf
+      val: "n"
+    write:
+      model: discard
+  /sys/kernel/sunrpc/rpc-clients/portal_r/x:
+    read:
+      model: const_buf
+      val: "r"
+    write:
+      model: discard
+
+static_files:
+  /tests/sysfs_ns_other.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      set -ux
+      bb=/igloo/utils/busybox
+      fail() { echo "FAIL: $*"; exit 1; }
+      expect() {  # expect <path> <value>
+        [ -e "$1" ] || fail "$1 missing"
+        v=$($bb cat "$1") || fail "cat $1"
+        [ "$v" = "$2" ] || fail "$1 = '$v', want '$2'"
+      }
+
+      for p in /sys/fs/nfs/portal_n/x /sys/kernel/sunrpc/rpc-clients/portal_r/x; do
+        if [ -e $p ]; then
+          echo "$p present (non-namespaced kernel)"
+        else
+          echo "$p refused/deferred"
+        fi
+      done
+      $bb ls /sys/fs /sys/kernel || fail "sysfs unreadable"
+      echo "/tests/sysfs_ns_other.sh PASS"
+    mode: 73

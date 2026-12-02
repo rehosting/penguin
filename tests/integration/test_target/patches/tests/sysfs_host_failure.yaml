@@ -1,0 +1,91 @@
+# tests/integration/test_target/patches/tests/sysfs_host_failure.yaml
+# Penguin-side batch abort: an unresolvable sysfs path (here an existing
+# kernel FILE used as a dir, refused with -ENOTDIR) used to raise out of the
+# sysfs interrupt handler and drop the rest of that window's work. The valid
+# entries after it, in sysfs and in procfs, must all be registered.
+# The bad entry is listed first on purpose. All kernels/arches.
+plugins:
+  verifier:
+    conditions:
+      sysfs_host_failure:
+        type: file_contains
+        file: console.log
+        string: "/tests/sysfs_host_failure.sh PASS"
+      # Shared kernel-health checks for the portal-parents tests (identical in
+      # every sysfs_* patch, so merging them is a no-op). One condition per
+      # string: file_not_contains with `strings` passes if ANY is absent.
+      kparents+no_oops_arm:
+        type: file_not_contains
+        file: console.log
+        string: "Unable to handle kernel"
+      kparents+no_null_deref_x86:
+        type: file_not_contains
+        file: console.log
+        string: "BUG: kernel NULL pointer dereference"
+      kparents+no_oops:
+        type: file_not_contains
+        file: console.log
+        string: "Oops"
+      kparents+no_kernfs_ns:
+        type: file_not_contains
+        file: console.log
+        string: "kernfs: ns"
+      kparents+no_sysctl_dup:
+        type: file_not_contains
+        file: console.log
+        string: "sysctl duplicate entry"
+      kparents+no_sysfs_dup:
+        type: file_not_contains
+        file: console.log
+        string: "cannot create duplicate filename"
+      kparents+no_warning:
+        type: file_not_contains
+        file: console.log
+        string: "WARNING:"
+
+pseudofiles:
+  /sys/module/printk/parameters/time/portal_bad:
+    read:
+      model: const_buf
+      val: "bad"
+    write:
+      model: discard
+  /sys/kernel/kparents_hf/a:
+    read:
+      model: const_buf
+      val: "a1"
+    write:
+      model: discard
+  /sys/kparents_hf/b:
+    read:
+      model: const_buf
+      val: "b1"
+    write:
+      model: discard
+  /proc/kparents_hf:
+    read:
+      model: const_buf
+      val: "p1"
+    write:
+      model: discard
+
+static_files:
+  /tests/sysfs_host_failure.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      set -ux
+      bb=/igloo/utils/busybox
+      fail() { echo "FAIL: $*"; exit 1; }
+      expect() {  # expect <path> <value>
+        [ -e "$1" ] || fail "$1 missing"
+        v=$($bb cat "$1") || fail "cat $1"
+        [ "$v" = "$2" ] || fail "$1 = '$v', want '$2'"
+      }
+
+      expect /sys/kernel/kparents_hf/a a1
+      expect /sys/kparents_hf/b b1
+      expect /proc/kparents_hf p1
+      $bb cat /sys/module/printk/parameters/time || fail "printk time param broken"
+      echo "/tests/sysfs_host_failure.sh PASS"
+    mode: 73
