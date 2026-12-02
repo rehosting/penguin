@@ -3,6 +3,7 @@ The following penguin plugins are currently supported. Each is documented below.
 * [Coverage](#coverage): Track block-level coverage of binaries
 * [Env](#env): Track usage of boot arguments, environment variable accesses, and environment variable comparisons.
 * [Health](#health): Track system health metrics including processes run.
+* [IglooSettings](#igloosettings): Answer the guest kernel's setting queries (e.g. `random.mode`)
 * [Interfaces](#interfaces): Track network interfaces referenced
 * [KernelVersion](#kernelversion): Change output of uname syscall
 * [Lifeguard](#lifeguard): Track and block signals
@@ -67,6 +68,39 @@ printf-style action strings (`sys_read(%fd, %s:out, %d) = %d`) instead of
 writing callbacks. Drive it from the `breakpoint` CLI (over the RemoteCtrl
 plugin's socket) or the Python API. The grammar, format specifiers and filters
 are in [hooklogger.md](hooklogger.md).
+
+## IglooSettings
+Answers setting queries from the guest kernel (the igloobase
+`IGLOO_HYP_GET_SETTING` hypercall), so a rehosting knob that lives in the
+kernel is set from the project's YAML. Keys nest in YAML and flatten to the
+dotted names the kernel asks for. A key that the plugin does not know is a
+config error; a key the kernel asks for that the plugin does not know is
+logged as an error. `igloo_settings.yaml` in the results records the
+configured values and every query the kernel made.
+
+The first setting is `random.mode`:
+- `off`: stock kernel behaviour.
+- `unblock` (the default for new projects): waits for the kernel's random
+  number generator to be seeded return at once, so blocking `getrandom()`,
+  `/dev/random` reads and `poll()` on `/dev/random` cannot hang the guest.
+  `entropy_avail` and `RNDGETENTCNT` report a full pool. Output is still
+  real (non-reproducible) randomness.
+- `deterministic`: as `unblock`, and guest-visible random output becomes a
+  reproducible stream. Every run gets the same bytes, so keys and tokens
+  generated in the guest are the same across runs and across projects.
+  In-kernel randomness (ports, hash seeds, UUIDs) is never substituted.
+
+```yaml
+plugins:
+  igloo_settings:
+    settings:
+      random:
+        mode: unblock
+```
+
+Projects created before this default existed do not have the plugin; add the
+block above by hand. Kernels without the igloobase settings op never query the
+plugin, so it does nothing there.
 
 ## Interfaces
 Track network interfaces referenced in executed commands. Results are

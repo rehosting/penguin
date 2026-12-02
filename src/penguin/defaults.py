@@ -94,6 +94,20 @@ default_plugins: dict[str, dict] = {
     "penguest": {},
     # Host vsock endpoint for the guest `penguest.vsock` client (no-op without vsock).
     "penguest_vsock": {},
+    # Unblock guest randomness: without it, a daemon calling blocking
+    # getrandom() or reading /dev/random can wait forever on a 4.10 guest,
+    # because nothing under emulation credits the kernel's entropy pool
+    # (#918). "unblock" keeps real (non-reproducible) random output;
+    # "deterministic" is opt-in, since as a default it would give every
+    # rehost the same keys and tokens. Needs a kernel with the igloobase
+    # settings op; on older kernels the plugin is never queried.
+    "igloo_settings": {
+        "settings": {
+            "random": {
+                "mode": "unblock",
+            },
+        },
+    },
 }
 
 # We add ioctl wildcard -> 0 in single-iteration mode
