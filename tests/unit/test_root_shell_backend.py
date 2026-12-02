@@ -189,3 +189,25 @@ def test_launch_gateway_returns_none_when_child_dies_immediately():
         "telnet", "/nonexistent/gateway_script.py", 2323, "/tmp/no-such-vsock", 12341234
     )
     assert proc is None
+
+
+def test_vsock_connect_script_names_the_run_socket(tmp_path):
+    # guest_cmd.py's fallback discovery matches any "*vsocket*" under /tmp and
+    # refuses on more than one; vsock listeners such as penguest_vsock live at
+    # <uds_path>_<port> right beside the run's UDS, so connect.sh must pass the
+    # run's own socket explicitly in both the shell and the command paths.
+    s = _render_connect_script_vsock("c", 2323, 2222, uds_path="/tmp/tmpab c/vsocket")
+    active = _active_lines(s)
+    assert any("--shell --socket '/tmp/tmpab c/vsocket'" in ln for ln in active)
+    assert any("\"$GUEST_CMD\" --socket '/tmp/tmpab c/vsocket' \"$@\"" in ln for ln in active)
+    p = tmp_path / "connect.sh"
+    p.write_text(s)
+    assert subprocess.run(["sh", "-n", str(p)]).returncode == 0
+    # Without a known socket the script keeps guest_cmd.py's own discovery.
+    assert "--socket" not in _render_connect_script_vsock("c", 2323, 2222)
+
+
+def test_write_connect_script_threads_uds_path(tmp_path):
+    _write_connect_script(str(tmp_path), "c", 2323, True, True, backend="vsock",
+                          uds_path="/tmp/x/vsocket")
+    assert "--socket /tmp/x/vsocket" in (tmp_path / "connect.sh").read_text()

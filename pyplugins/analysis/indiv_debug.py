@@ -6,17 +6,23 @@ import shlex
 INDIV_DEBUG_PORTALCALL_MAGIC = 0xfeedbeef
 
 
-def guest_cmd(cmd):
+def guest_cmd(cmd, uds_path=None):
     """Run a command in the guest, logging output to a file.
 
     These debug helpers -- gdbserver, strace/ltrace, and the blocking
     wait-for-attach loops -- run for the whole debug session, well past the
     agent's default command timeout. Opt out of the cap with --timeout 0 so the
     agent never kills them out from under us.
+
+    ``uds_path`` is this run's vsock UDS path. Pass it: guest_cmd.py's fallback
+    auto-discovery refuses when more than one ``*vsocket*`` file exists under
+    /tmp, and other vsock listeners (``<uds_path>_<port>``, e.g. penguest_vsock)
+    live right next to it.
     """
-    subprocess.Popen(
-        ["python3", "/igloo_static/guesthopper/guest_cmd.py", "--timeout", "0", cmd]
-    )
+    argv = ["python3", "/igloo_static/guesthopper/guest_cmd.py", "--timeout", "0"]
+    if uds_path:
+        argv += ["--socket", str(uds_path)]
+    subprocess.Popen(argv + [cmd])
 
 
 class IndivDebug(Plugin):
@@ -33,10 +39,14 @@ class IndivDebug(Plugin):
         self.conf = self.get_arg("conf")
         self.guesthopper_enabled = self.conf.get("core").get("guest_cmd", False)
         self.guesthopper_running = False
+        self.uds_path = self.get_arg("uds_path")
         if self.guesthopper_enabled:
             plugins.portalcall.portalcall(INDIV_DEBUG_PORTALCALL_MAGIC)(self._initialize_debug)
         else:
             self.logger.debug("IndivDebug: guest_cmd is disabled")
+
+    def _guest_cmd(self, cmd):
+        guest_cmd(cmd, uds_path=self.uds_path)
 
     def _initialize_debug(self):
         if self.guesthopper_enabled:
@@ -80,7 +90,7 @@ class IndivDebug(Plugin):
 
         # Create output dir and launch tool to trace process
         log_name = f"{trace_tool}_{path.replace('/', '_')}_{pid}.txt"
-        guest_cmd(f"""
+        self._guest_cmd(f"""
             /igloo/utils/busybox mkdir -p /igloo/shared/trace
             /igloo/utils/{trace_tool} -p {str(pid)} \
                 >/igloo/shared/trace/{shlex.quote(log_name)} 2>&1
@@ -89,7 +99,7 @@ class IndivDebug(Plugin):
         # Wait until the tracing program attaches to the process and resume it
         # Checking this field of /proc/PID/stat seems to be a reliable way to do this.
         # When the process is paused, it is "T" and changes to "t" when a ptrace debugger attaches.
-        guest_cmd(f"""
+        self._guest_cmd(f"""
             while [ "$(/igloo/utils/busybox cut -d ' ' -f 3 /proc/{str(pid)}/stat)" != "t" ]; do
                 /igloo/utils/busybox sleep 0.1
             done
@@ -106,6 +116,6 @@ class IndivDebug(Plugin):
         if port is None:
             return False
 
-        guest_cmd(f"/igloo/utils/gdbserver --attach 0.0.0.0:{port} {str(pid)}")
+        self._guest_cmd(f"/igloo/utils/gdbserver --attach 0.0.0.0:{port} {str(pid)}")
 
         return True

@@ -83,7 +83,7 @@ def kill_vpn() -> None:
             pass
 
 
-def guest_cmd(cmd: str, timeout: float = 30.0) -> subprocess.CompletedProcess:
+def guest_cmd(cmd: str, timeout: float = 30.0, uds_path: str | None = None) -> subprocess.CompletedProcess:
     """
     Run a command in the guest using guesthopper.
 
@@ -96,12 +96,16 @@ def guest_cmd(cmd: str, timeout: float = 30.0) -> subprocess.CompletedProcess:
     Args:
         cmd (str): Command to run in the guest.
         timeout (float): Max seconds to wait host-side.
+        uds_path (str, optional): This run's vsock UDS path. Pass it: guest_cmd.py's
+            auto-discovery refuses when several ``*vsocket*`` files exist under
+            /tmp (e.g. ``<uds_path>_<port>`` listeners such as penguest_vsock).
     Returns:
         subprocess.CompletedProcess: Result of the command execution.
     """
     try:
+        sock_args = ["--socket", str(uds_path)] if uds_path else []
         return subprocess.run(
-            ["python3", "/igloo_static/guesthopper/guest_cmd.py", "--timeout", "20", cmd],
+            ["python3", "/igloo_static/guesthopper/guest_cmd.py", "--timeout", "20", *sock_args, cmd],
             capture_output=True,
             timeout=timeout,
         )
@@ -552,7 +556,7 @@ class VPN(Plugin):
         """
         # No `ip addr` parser in jc, and ifconfig only shows multiple addresses when you assign an alias
         cmd = "/igloo/utils/busybox ip route show"
-        result = guest_cmd(cmd)
+        result = guest_cmd(cmd, uds_path=self.get_arg("uds_path"))
         parsed = jc.parse("ip-route", result.stdout.decode("latin-1"))
         self.logger.debug(f"{cmd} exited with status {result.returncode}: {result.stderr}")
         if result.returncode != 0:
@@ -564,7 +568,7 @@ class VPN(Plugin):
                 return
         self.logger.debug(f"Adding {ip} to {dev}")
         cmd = f"/igloo/utils/busybox ip addr add {ip}/{24 if ipvn == 4 else 64} dev {dev}"
-        result = guest_cmd(cmd)
+        result = guest_cmd(cmd, uds_path=self.get_arg("uds_path"))
         if result.returncode != 0:
             self.logger.error(f"{cmd} exited with status {result.returncode}: {result.stderr}")
             raise RuntimeError(f"Failed to add IP {ip} to device {dev}!")
