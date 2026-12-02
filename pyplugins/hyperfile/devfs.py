@@ -2,10 +2,14 @@ import os
 
 from penguin import Plugin, plugins
 from penguin.common import yaml
-from hyper.portal import PortalCmd
+from hyper.portal import (PortalCmd, PortalOpError, log_portal_op_failure, portal_errno,
+                          portal_errno_name, portal_result_kind)
 from hyper.consts import HYPER_OP as hop
 from typing import List, Dict, Generator, Optional, Tuple
 from hyperfile.models.base import DevFile
+
+# record_failure() default: no portal op result (None is a real one, WRITE_FAIL).
+_NO_OP_RESULT = object()
 
 # Every /dev node penguin failed to create, with the reason. Written at init
 # (empty) and rewritten on each failure, so "devfs ran, nothing failed" ({})
@@ -157,14 +161,29 @@ class Devfs(Plugin):
                 return parent
         return None
 
-    def record_failure(self, path: str, reason: str, **details) -> None:
+    def record_failure(self, path: str, reason: str, *, op_result=_NO_OP_RESULT,
+                       op_what: Optional[str] = None, **details) -> None:
         """
-        Record that the /dev node ``path`` was not created, log it at error
-        level, and rewrite ``devfs_failures.yaml``. Also used by the
-        pseudofiles plugin for config entries it drops.
+        Record that the /dev node ``path`` was not created, log it, and
+        rewrite ``devfs_failures.yaml``. Also used by the pseudofiles plugin
+        for config entries it drops.
+
+        ``op_result`` is the failed portal op's result (or a PortalOpError)
+        when the driver answered: its decoded kind and errno go in the record,
+        and it is logged by log_portal_op_failure (a refusal by design is a
+        warning, anything else an error) as ``op_what``. Without it the
+        failure is logged at error level.
         """
-        self.logger.error(f"devfs: {path} not created: {reason}")
         entry = {"reason": reason}
+        if op_result is _NO_OP_RESULT:
+            self.logger.error(f"devfs: {path} not created: {reason}")
+        else:
+            log_portal_op_failure(self.logger, op_what or f"devfs '{path}'", op_result)
+            raw = op_result.result if isinstance(op_result, PortalOpError) else op_result
+            err = portal_errno(raw)
+            entry["kind"] = portal_result_kind(raw)
+            entry["errno"] = err
+            entry["errno_name"] = portal_errno_name(err)
         entry.update(details)
         self.failures[path] = entry
         self._write_failures()
@@ -227,9 +246,10 @@ class Devfs(Plugin):
                 req_bytes
             )
 
-            if result is None or result < 0:
-                raise RuntimeError(
-                    f"Failed to create/lookup devfs dir '{cur_path}'")
+            # Dir ids may be 0 here (the existing check accepted it); only an
+            # errno, None or a negative value is a failure.
+            if result is None or portal_errno(result) is not None or result < 0:
+                raise PortalOpError("devfs dir", cur_path, result)
 
             self._dev_dirs[cur_path] = result
             parent_id = result
@@ -244,6 +264,11 @@ class Devfs(Plugin):
 
             try:
                 parent_id = yield from self._get_or_create_dev_dir(parent_dir)
+            except PortalOpError as e:
+                self.record_failure(
+                    f"/dev/{fname}", str(e), op_result=e,
+                    op_what=f"devfs '{fname}' (dir '{e.path}')")
+                continue
             except RuntimeError as e:
                 self.record_failure(f"/dev/{fname}", str(e))
                 continue
@@ -296,14 +321,16 @@ class Devfs(Plugin):
                 req_bytes
             )
 
-            # The driver answers a failed create with WRITE_FAIL, which reaches
-            # us as None; a successful one returns a positive entry id.
-            if result is None or result <= 0:
+            # A successful create returns a positive entry id. Anything else
+            # (WRITE_FAIL, which reaches us as None, 0 from an old driver, or
+            # -errno) is a failure; the decoded errno goes in the record.
+            if portal_result_kind(result) != "ok":
                 self.record_failure(
                     f"/dev/{fname}",
                     "the guest driver refused to create the device (see the "
                     "guest console for the kernel's reason, e.g. no free device "
                     "numbers or a name that already exists)",
+                    op_result=result, op_what=f"devfs device '{fname}'",
                     major=major, minor=minor,
                 )
                 continue

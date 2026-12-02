@@ -153,3 +153,36 @@ def test_interrupt_handler_drains_pending(tmp_path, igloo_ko_isf):
     assert len(lp.plugin._pending_sysctls) == 2
     drive(lp.plugin._sysctl_interrupt_handler(), responses=[1, 1])
     assert lp.plugin._pending_sysctls == []
+
+
+# --- errno contract: refusals are warnings, other failures errors ---------- #
+class _RecLogger:
+    def __init__(self):
+        self.records = []
+
+    def _rec(level):
+        def f(self, msg, *a, **k):
+            self.records.append((level, msg))
+        return f
+
+    debug = _rec("debug")
+    info = _rec("info")
+    warning = _rec("warning")
+    error = _rec("error")
+
+    def at(self, level):
+        return [m for lv, m in self.records if lv == level]
+
+
+def _neg(err):
+    return (-err) & 0xFFFFFFFFFFFFFFFF
+
+
+@pytest.mark.parametrize("result,level", [(_neg(95), "warning"), (_neg(11), "warning"),
+                                          (None, "error"), (_neg(5), "error")])
+def test_register_failure_levels(tmp_path, igloo_ko_isf, result, level):
+    lp = _load(tmp_path, igloo_ko_isf)
+    lp.plugin.logger = _RecLogger()
+    drive(lp.plugin._register_sysctls([("net/x", _FakeSysctlFile("net/x"))]),
+          responses=[result])
+    assert len(lp.plugin.logger.at(level)) == 1

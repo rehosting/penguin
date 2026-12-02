@@ -184,3 +184,54 @@ def test_interrupt_handler_drains_pending(tmp_path, igloo_ko_isf):
     assert len(lp.plugin._pending_procs) == 2
     drive(lp.plugin._proc_interrupt_handler(), responses=[1, 1])
     assert lp.plugin._pending_procs == []
+
+
+# --- errno contract: refusals are warnings, other failures errors ---------- #
+class _RecLogger:
+    def __init__(self):
+        self.records = []
+
+    def _rec(level):
+        def f(self, msg, *a, **k):
+            self.records.append((level, msg))
+        return f
+
+    debug = _rec("debug")
+    info = _rec("info")
+    warning = _rec("warning")
+    error = _rec("error")
+
+    def at(self, level):
+        return [m for lv, m in self.records if lv == level]
+
+
+def _neg(err):
+    return (-err) & 0xFFFFFFFFFFFFFFFF
+
+
+def test_dir_errno_raises_portal_op_error(tmp_path, igloo_ko_isf):
+    lp = _load(tmp_path, igloo_ko_isf)
+    with pytest.raises(RuntimeError) as ei:
+        drive(lp.plugin._get_or_create_proc_dir("net"), responses=[_neg(20)])
+    assert ei.value.errno == 20 and ei.value.kind == "refused"
+    assert "net" not in lp.plugin._proc_dirs
+
+
+def test_refused_dir_is_a_warning_and_the_batch_continues(tmp_path, igloo_ko_isf):
+    lp = _load(tmp_path, igloo_ko_isf)
+    lp.plugin.logger = _RecLogger()
+    batch = [("net/a", _FakeProcFile("net/a")), ("b", _FakeProcFile("b"))]
+    _ret, yielded = drive(lp.plugin._register_procs(batch),
+                          responses=[_neg(95), 3], collect=True)
+    assert len(yielded) == 2  # dir (refused), then file b
+    assert any("EOPNOTSUPP" in m for m in lp.plugin.logger.at("warning"))
+    assert lp.plugin.logger.at("error") == []
+
+
+@pytest.mark.parametrize("result,level", [(_neg(17), "warning"), (None, "error"),
+                                          (0, "error"), (_neg(12), "error")])
+def test_file_failure_levels(tmp_path, igloo_ko_isf, result, level):
+    lp = _load(tmp_path, igloo_ko_isf)
+    lp.plugin.logger = _RecLogger()
+    drive(lp.plugin._register_procs([("foo", _FakeProcFile("foo"))]), responses=[result])
+    assert len(lp.plugin.logger.at(level)) == 1
