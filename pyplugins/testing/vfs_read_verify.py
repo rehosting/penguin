@@ -148,6 +148,13 @@ KNOWN_GAPS = {
 MIN_WINDOW_READS = 4
 MAX_WINDOW_BYTES = 64
 
+# Never chosen for the windowed read: their content changes between two reads
+# (/proc/self/status carries live counters such as VmRSS and voluntary context
+# switches), so "windowed == one-shot" fails on a healthy driver. On loongarch64
+# 6.13 it was the largest required file, got picked, and failed with two
+# same-length reads that differed in content.
+VOLATILE_PREFIXES = ("/proc/self/",)
+
 # Read for information only. Sizes are recorded so we learn what is actually
 # available on these guests -- in particular whether anything here exceeds a
 # portal chunk, which is what would let the multi-chunk case become a hard
@@ -340,12 +347,14 @@ class VfsReadVerify(Plugin):
     def _pick_window(self, sizes):
         """Choose (path, window) so the windowed read spans several reads.
 
-        Largest readable required path wins, with a window sized to give at
+        Largest readable, non-volatile required path wins (see
+        VOLATILE_PREFIXES), with a window sized to give at
         least MIN_WINDOW_READS data-bearing reads. Derived from measurement
         because a window that happens to equal the file size proves nothing --
         and silently looked like a driver bug when it happened.
         """
-        readable = [(n, p) for p, n in sizes.items() if n]
+        readable = [(n, p) for p, n in sizes.items()
+                    if n and not p.startswith(VOLATILE_PREFIXES)]
         if not readable:
             return None, 0
         n, path = max(readable)

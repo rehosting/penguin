@@ -982,3 +982,21 @@ def test_an_n_a_verdict_is_logged_too(tmp_path, igloo_ko_isf):
 
     assert "handle_table=n/a" in log
     assert "bad_handles=n/a" in log
+
+
+def test_volatile_self_status_is_never_the_windowed_file(tmp_path, igloo_ko_isf):
+    """/proc/self/status changes between reads, so it can't anchor the
+    windowed == one-shot comparison even when it is the largest file read.
+
+    Regression: loongarch64 6.13 picked it (1121B, larger than /proc/version
+    and /proc/mounts), and two same-length reads differed in content.
+    """
+    lp = _load(tmp_path, igloo_ko_isf, FakeFS(GUEST_FILES))
+    pick = lp.plugin._pick_window
+    path, window = pick({"/proc/self/status": 1121, "/proc/version": 120,
+                         "/proc/mounts": 300})
+    assert path == "/proc/mounts"
+    assert window == 64
+    # Only volatile paths readable: no pick, so the contract reports that
+    # nothing could be exercised rather than a false driver failure.
+    assert pick({"/proc/self/status": 1121}) == (None, 0)
