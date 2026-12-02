@@ -155,3 +155,245 @@ def test_interrupt_handler_drains_pending(tmp_path, igloo_ko_isf):
     assert len(lp.plugin._pending_sysfs) == 2
     drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[1, 1, 1, 1])
     assert lp.plugin._pending_sysfs == []
+
+
+# --- refusals, deferral and batch isolation (errno contract) --------------- #
+def _u64(v):
+    return v & 0xFFFFFFFFFFFFFFFF
+
+
+EOPNOTSUPP, ENOTDIR, EEXIST, EAGAIN, ENOENT, ENOMEM = 95, 20, 17, 11, 2, 12
+
+
+class _RecLogger:
+    def __init__(self):
+        self.records = []
+
+    def _rec(level):
+        def f(self, msg, *a, **k):
+            self.records.append((level, msg))
+        return f
+
+    debug = _rec("debug")
+    info = _rec("info")
+    warning = _rec("warning")
+    error = _rec("error")
+
+    def at(self, level):
+        return [m for lv, m in self.records if lv == level]
+
+
+class _EventPortal(_Portal):
+    """_Portal plus the netdev-event API the deferral uses."""
+
+    def __init__(self, budget=100):
+        super().__init__(budget)
+        self.netdev_event_seq = 0
+        self.subscribed = set()
+
+    def subscribe_netdev_events(self, name):
+        self.subscribed.add(name)
+
+    def unsubscribe_netdev_events(self, name):
+        self.subscribed.discard(name)
+
+
+class _Netdevs:
+    def __init__(self, names):
+        self._pending_netdevs = list(names)
+        self.registered = []
+
+    def ensure_netdev_from_path(self, path):
+        pass
+
+    def _netdevs_interrupt_handler(self):
+        while self._pending_netdevs:
+            self.registered.append(self._pending_netdevs.pop(0))
+            yield "register-netdev"
+        return False
+
+
+def _load_ev(tmp_path, isf, portal=None, netdevs=None):
+    doubles = {"kffi": _KFFI([isf]), "portal": portal or _EventPortal()}
+    if netdevs is not None:
+        doubles["netdevs"] = netdevs
+    lp = load_pyplugin(SYSFS, outdir=tmp_path, real_isf=isf, doubles=doubles)
+    lp.plugin.logger = _RecLogger()
+    return lp
+
+
+def _ops(yielded):
+    import hyper.consts as consts
+    names = {consts.HYPER_OP.HYPER_OP_SYSFS_CREATE_OR_LOOKUP_DIR: "dir",
+             consts.HYPER_OP.HYPER_OP_SYSFS_CREATE_FILE: "file"}
+    return [names.get(getattr(c, "op", None), c) for c in yielded]
+
+
+def test_refused_dir_is_skipped_with_warning_and_batch_continues(tmp_path, igloo_ko_isf):
+    lp = _load_ev(tmp_path, igloo_ko_isf)
+    batch = [("bus/platform/drivers/x/f", _FakeSysFile("bus/platform/drivers/x/f"), 0o644),
+             ("kernel/ok/a", _FakeSysFile("kernel/ok/a"), 0o644)]
+    # bus=1 platform=2 drivers=3 x -> ENOTDIR ; kernel=4 ok=5 file=6
+    _r, y = drive(lp.plugin._register_sysfs(batch),
+                  responses=[1, 2, 3, _u64(-ENOTDIR), 4, 5, 6], collect=True)
+    assert _ops(y) == ["dir"] * 4 + ["dir", "dir", "file"]
+    log = lp.plugin.logger
+    assert any("bus/platform/drivers/x" in m and "ENOTDIR" in m for m in log.at("warning"))
+    assert log.at("error") == []
+    assert lp.plugin._deferred_sysfs == {}
+
+
+def test_refused_dir_warns_once_per_dir(tmp_path, igloo_ko_isf):
+    lp = _load_ev(tmp_path, igloo_ko_isf)
+    batch = [(f"bus/platform/{n}", _FakeSysFile(f"bus/platform/{n}"), 0o644) for n in "ab"]
+    drive(lp.plugin._register_sysfs(batch),
+          responses=[1, _u64(-EOPNOTSUPP), _u64(-EOPNOTSUPP)])
+    assert len(lp.plugin.logger.at("warning")) == 1
+
+
+def test_refused_file_is_a_warning_not_an_error(tmp_path, igloo_ko_isf):
+    lp = _load_ev(tmp_path, igloo_ko_isf)
+    drive(lp.plugin._register_sysfs([("bus/platform/f", _FakeSysFile("bus/platform/f"), 0o644)]),
+          responses=[1, 2, _u64(-EOPNOTSUPP)])
+    log = lp.plugin.logger
+    assert any("EOPNOTSUPP" in m for m in log.at("warning")) and log.at("error") == []
+
+
+def test_old_driver_failure_is_an_error_and_batch_continues(tmp_path, igloo_ko_isf):
+    # Old drivers answer WRITE_FAIL -> None: an error, but no abort.
+    lp = _load_ev(tmp_path, igloo_ko_isf)
+    batch = [("a/f", _FakeSysFile("a/f"), 0o644), ("b/g", _FakeSysFile("b/g"), 0o644)]
+    _r, y = drive(lp.plugin._register_sysfs(batch), responses=[None, 7, 8], collect=True)
+    assert _ops(y) == ["dir", "dir", "file"]
+    assert len(lp.plugin.logger.at("error")) == 1
+    assert "a" not in lp.plugin._sysfs_dirs and lp.plugin._sysfs_dirs["b"] == 7
+
+
+def test_unexpected_exception_in_one_entry_does_not_stop_the_batch(tmp_path, igloo_ko_isf):
+    lp = _load_ev(tmp_path, igloo_ko_isf)
+
+    class _Boom(_FakeSysFile):
+        pass
+
+    def bad_ops(sysfs_file):
+        if isinstance(sysfs_file, _Boom):
+            raise TypeError("bad model")
+        return b""
+        yield  # pragma: no cover
+
+    lp.plugin._make_ops_struct = bad_ops
+    batch = [("a/f", _Boom("a/f"), 0o644), ("a/g", _FakeSysFile("a/g"), 0o644)]
+    _r, y = drive(lp.plugin._register_sysfs(batch), responses=[3, 9], collect=True)
+    assert _ops(y) == ["dir", "file"]
+    assert any("bad model" in m for m in lp.plugin.logger.at("error"))
+
+
+def test_eagain_defers_until_a_netdev_event(tmp_path, igloo_ko_isf):
+    portal = _EventPortal()
+    lp = _load_ev(tmp_path, igloo_ko_isf, portal=portal)
+    f = _FakeSysFile("class/net/br0/bridge/portal_z")
+    lp.plugin.register_sysfs(f)
+    # class=1 net=2 br0 -> EAGAIN
+    drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[1, 2, _u64(-EAGAIN)])
+    assert "class/net/br0/bridge/portal_z" in lp.plugin._deferred_sysfs
+    assert "sysfs" in portal.subscribed
+    assert lp.plugin.logger.at("error") == []
+
+    # A window without a netdev event does not retry (no portal ops at all).
+    _r, y = drive(lp.plugin._hypersysfs_interrupt_handler(), collect=True)
+    assert y == [] and lp.plugin._deferred_sysfs
+
+    # The guest registers br0: the next window retries from the cached prefix.
+    portal.netdev_event_seq += 1
+    _r, y = drive(lp.plugin._hypersysfs_interrupt_handler(),
+                  responses=[3, 4, 5], collect=True)
+    assert _ops(y) == ["dir", "dir", "file"]  # br0, bridge, file
+    assert lp.plugin._deferred_sysfs == {} and lp.plugin._defer_attempts == {}
+
+    # Nothing left: the next window unsubscribes.
+    drive(lp.plugin._hypersysfs_interrupt_handler())
+    assert "sysfs" not in portal.subscribed
+
+
+def test_deferral_is_bounded(tmp_path, igloo_ko_isf):
+    portal = _EventPortal()
+    lp = _load_ev(tmp_path, igloo_ko_isf, portal=portal)
+    max_attempts = type(lp.plugin).__init__.__globals__["SYSFS_DEFER_MAX_ATTEMPTS"]
+    lp.plugin._sysfs_dirs.update({"class": 1, "class/net": 2})
+    lp.plugin.register_sysfs(_FakeSysFile("class/net/never0/x"))
+    windows = 0
+    while lp.plugin._pending_sysfs or lp.plugin._deferred_sysfs:
+        drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[_u64(-EAGAIN)])
+        portal.netdev_event_seq += 1
+        windows += 1
+        assert windows <= max_attempts + 2
+    assert windows == max_attempts + 1
+    assert any("Giving up" in m for m in lp.plugin.logger.at("warning"))
+
+
+def test_enoent_parent_gone_forgets_cache_and_defers(tmp_path, igloo_ko_isf):
+    # S8: the borrowed netdev was deleted, the cached dir id is stale.
+    portal = _EventPortal()
+    lp = _load_ev(tmp_path, igloo_ko_isf, portal=portal)
+    lp.plugin._sysfs_dirs.update({"devices": 1, "devices/virtual": 2,
+                                  "devices/virtual/net": 3,
+                                  "devices/virtual/net/n2": 4,
+                                  "devices/virtual/net/n2/sub": 5})
+    lp.plugin.register_sysfs(_FakeSysFile("devices/virtual/net/n2/portal_d"))
+    drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[_u64(-ENOENT)])
+    assert "devices/virtual/net/n2" not in lp.plugin._sysfs_dirs
+    assert "devices/virtual/net/n2/sub" not in lp.plugin._sysfs_dirs
+    assert lp.plugin._sysfs_dirs["devices/virtual/net"] == 3
+    assert "devices/virtual/net/n2/portal_d" in lp.plugin._deferred_sysfs
+
+    # n2 recreated -> event -> re-resolved from the parent, then the file.
+    portal.netdev_event_seq += 1
+    _r, y = drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[14, 15], collect=True)
+    assert _ops(y) == ["dir", "file"]
+    assert lp.plugin._sysfs_dirs["devices/virtual/net/n2"] == 14
+
+
+def test_enoent_on_dir_op_forgets_the_parent(tmp_path, igloo_ko_isf):
+    portal = _EventPortal()
+    lp = _load_ev(tmp_path, igloo_ko_isf, portal=portal)
+    lp.plugin._sysfs_dirs.update({"class": 1, "class/net": 2, "class/net/eth9": 3})
+    lp.plugin.register_sysfs(_FakeSysFile("class/net/eth9/newdir/f"))
+    drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[_u64(-ENOENT)])
+    assert "class/net/eth9" not in lp.plugin._sysfs_dirs
+    assert lp.plugin._sysfs_dirs["class/net"] == 2
+
+
+def test_other_errno_is_an_error_not_deferred(tmp_path, igloo_ko_isf):
+    lp = _load_ev(tmp_path, igloo_ko_isf)
+    lp.plugin.register_sysfs(_FakeSysFile("a/f"))
+    drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[1, _u64(-ENOMEM)])
+    assert lp.plugin._deferred_sysfs == {}
+    assert any("ENOMEM" in m for m in lp.plugin.logger.at("error"))
+
+
+def test_handler_drains_pending_netdevs_first(tmp_path, igloo_ko_isf):
+    netdevs = _Netdevs(["netauto1"])
+    lp = _load_ev(tmp_path, igloo_ko_isf, netdevs=netdevs)
+    lp.plugin.register_sysfs(_FakeSysFile("class/net/netauto1/portal_q"))
+    _r, y = drive(lp.plugin._hypersysfs_interrupt_handler(),
+                  responses=[None, 1, 2, 3, 4], collect=True)
+    assert y[0] == "register-netdev" and netdevs.registered == ["netauto1"]
+    assert _ops(y[1:]) == ["dir", "dir", "dir", "file"]
+
+
+def test_handler_honours_budget_and_requeues(tmp_path, igloo_ko_isf):
+    portal = _EventPortal(budget=1)
+    lp = _load_ev(tmp_path, igloo_ko_isf, portal=portal)
+    lp.plugin.register_sysfs(_FakeSysFile("a/x"))
+    lp.plugin.register_sysfs(_FakeSysFile("a/y"))
+    portal.interrupts.clear()
+    drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[1, 2])
+    assert len(lp.plugin._pending_sysfs) == 1 and portal.interrupts == ["sysfs"]
+
+
+def test_uninit_lists_entries_still_deferred(tmp_path, igloo_ko_isf):
+    lp = _load_ev(tmp_path, igloo_ko_isf)
+    lp.plugin.register_sysfs(_FakeSysFile("class/net/br9/x"))
+    drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[1, 2, _u64(-EAGAIN)])
+    lp.plugin.uninit()
+    assert any("class/net/br9/x" in m for m in lp.plugin.logger.at("warning"))
