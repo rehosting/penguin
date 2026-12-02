@@ -1067,7 +1067,16 @@ def guest_cmd(ctx, args):
     # We pass ctx.obj['VERBOSE'] (set by global flag) to startup checks.
     _startup_checks(ctx.obj['VERBOSE'])
 
-    guest_cmd_args = ["python3", "/igloo_static/guesthopper/guest_cmd.py"] + list(args)
+    args = list(args)
+    if not any(a == "--socket" or a.startswith("--socket=") for a in args):
+        # guest_cmd.py's own discovery matches any "*vsocket*" file under /tmp and
+        # refuses on more than one -- but each run also has <uds_path>_<port>
+        # listeners beside its UDS (e.g. penguest_vsock's vsocket_49617). Pick
+        # the run's UDS by its exact name when that is unambiguous.
+        found = sorted(glob.glob("/tmp/*/vsocket"))
+        if len(found) == 1:
+            args = ["--socket", found[0]] + args
+    guest_cmd_args = ["python3", "/igloo_static/guesthopper/guest_cmd.py"] + args
     result = subprocess.run(guest_cmd_args, capture_output=True, text=True, check=False)
     if result.stdout:
         sys.stdout.write(result.stdout)

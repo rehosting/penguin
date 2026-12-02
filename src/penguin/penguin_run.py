@@ -267,7 +267,8 @@ exit 0
             .replace("@@GUEST_CMD_HINT@@", guest_cmd_hint))
 
 
-def _render_connect_script_vsock(container_name, telnet_port, ssh_port=None) -> str:
+def _render_connect_script_vsock(container_name, telnet_port, ssh_port=None,
+                                 uds_path=None) -> str:
     """Render results/<n>/connect.sh for the vsock console backend.
 
     Instead of telnetting a serial port, it drives the guest command channel
@@ -281,6 +282,10 @@ def _render_connect_script_vsock(container_name, telnet_port, ssh_port=None) -> 
     _launch_telnet_gateway), so the familiar ``<engine> exec -it <container>
     telnet localhost <telnet_port>`` still works -- both land on the same clean
     vsock channel.
+
+    ``uds_path`` (this run's vsock UDS) is passed to guest_cmd.py as --socket:
+    its auto-discovery refuses when more than one ``*vsocket*`` file exists under
+    /tmp, and vsock listeners such as penguest_vsock sit at ``<uds_path>_<port>``.
     """
     guest_cmd_py = "/igloo_static/guesthopper/guest_cmd.py"
     tmpl = r'''#!/bin/sh
@@ -349,11 +354,11 @@ fi
 
 if [ "$#" -eq 0 ]; then
   # Interactive pty shell over vsock (-it gives guest_cmd.py a real terminal).
-  exec "$ENGINE" exec -it "$CONTAINER" python3 "$GUEST_CMD" --shell
+  exec "$ENGINE" exec -it "$CONTAINER" python3 "$GUEST_CMD" --shell@@SOCKET_ARGS@@
 fi
 
 # Command mode: run "$@" once over vsock.
-exec "$ENGINE" exec -i "$CONTAINER" python3 "$GUEST_CMD" "$@"
+exec "$ENGINE" exec -i "$CONTAINER" python3 "$GUEST_CMD"@@SOCKET_ARGS@@ "$@"
 '''
     # Telnet/SSH front doors ride the same vsock session and are bound to the
     # container's network on the standard ports (open auth), so the rehosted
@@ -377,19 +382,23 @@ exec "$ENGINE" exec -i "$CONTAINER" python3 "$GUEST_CMD" "$@"
         hint.append("#   (container IP is in runtime.yaml; or from the host: "
                     f"'<engine> exec -it {cname} telnet localhost {telnet_port}')")
     frontdoor_hint = "\n".join(hint) + "\n"
+    socket_args = f" --socket {shlex.quote(str(uds_path))}" if uds_path else ""
     return (tmpl
+            .replace("@@SOCKET_ARGS@@", socket_args)
             .replace("@@CONTAINER@@", cname)
             .replace("@@FRONTDOOR_HINT@@", frontdoor_hint)
             .replace("@@GUEST_CMD@@", guest_cmd_py))
 
 
 def _write_connect_script(out_dir, container_name, telnet_port, root_shell,
-                          guest_cmd, backend="vsock", ssh_port=None) -> None:
+                          guest_cmd, backend="vsock", ssh_port=None,
+                          uds_path=None) -> None:
     """Write results/<n>/connect.sh (executable) for this run."""
     path = os.path.join(out_dir, "connect.sh")
     with open(path, "w") as f:
         if root_shell and backend == "vsock":
-            f.write(_render_connect_script_vsock(container_name, telnet_port, ssh_port))
+            f.write(_render_connect_script_vsock(container_name, telnet_port, ssh_port,
+                                                 uds_path))
         else:
             f.write(_render_connect_script(container_name, telnet_port, root_shell,
                                            guest_cmd))
@@ -1054,6 +1063,7 @@ def run_config(
         conf["core"].get("guest_cmd", False),
         root_shell_backend,
         ssh_port,
+        vpn_args.get("uds_path"),
     )
     if telnet_console:
         # Let the image's `rootshell` helper find the real console port.
