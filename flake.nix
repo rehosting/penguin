@@ -696,6 +696,9 @@
               # way mk-image.nix runs it. Without it the tests see python's
               # "can't open file" exit 2, not a relocation result.
               ./nix/relocate-store.py
+              # test_wrapper_subnet.py sources the bash wrapper to test its
+              # subnet auto-discovery helpers.
+              ./penguin
             ];
           };
         in

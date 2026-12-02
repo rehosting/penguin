@@ -224,7 +224,9 @@ def _run_wrapper(tmp_path, args, env, cwd=None):
     engine, log = _fake_engine(tmp_path)
     full_env = {k: v for k, v in os.environ.items() if k != "PENGUIN_SUBNET"}
     full_env.update(env, PENGUIN_CONTAINER_ENGINE=str(engine))
-    r = subprocess.run([str(WRAPPER), "--image", "example/penguin:test", "--name", "t", *args, "--help"],
+    # Run through bash rather than the `#!/usr/bin/env bash` shebang: the nix
+    # build sandbox (CI unit tests) has no /usr/bin/env.
+    r = subprocess.run(["bash", str(WRAPPER), "--image", "example/penguin:test", "--name", "t", *args, "--help"],
                        env=full_env, cwd=cwd or tmp_path, stdin=subprocess.DEVNULL,
                        capture_output=True, text=True, timeout=60)
     return r, _created(log)
@@ -281,6 +283,8 @@ def test_sourcing_does_not_run_main():
 def test_wrapper_runs_main_however_invoked(tmp_path, how):
     """The source guard must not stop main for any way the wrapper is run,
     including the heredoc the penguin_install scripts generate."""
+    if how in ("exec", "symlink", "installer") and not os.path.exists("/usr/bin/env"):
+        pytest.skip("shebang exec needs /usr/bin/env (absent in the nix build sandbox)")
     text = WRAPPER.read_text()
     if how == "exec":
         cmd = [str(WRAPPER)]
