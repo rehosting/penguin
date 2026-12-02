@@ -4,7 +4,7 @@ import re
 import coloredlogs
 import yaml
 from os.path import join, isfile, basename
-from yamlcore import CoreDumper, CoreLoader
+from yamlcore import CCoreLoader, CoreDumper, CoreLoader
 
 _redirect_handler: logging.Handler | None = None
 
@@ -101,13 +101,21 @@ CoreDumper.add_representer(OctInt, _octint_representer)
 # Configs can carry binary blobs (e.g. inlined lib_inject .so contents) as
 # bytes. yamlcore's CoreDumper lacks a bytes representer, so reuse PyYAML's
 # !!binary (base64) one — symmetric with the construct_yaml_binary constructor
-# registered on CoreLoader below, so these round-trip.
+# registered on both config loaders below, so these round-trip.
 CoreDumper.add_representer(bytes, yaml.representer.SafeRepresenter.represent_binary)
-yaml.add_constructor(
-    'tag:yaml.org,2002:binary',
-    yaml.constructor.SafeConstructor.construct_yaml_binary,
-    Loader=CoreLoader,
-)
+for _loader in (CoreLoader, CCoreLoader):
+    yaml.add_constructor(
+        'tag:yaml.org,2002:binary',
+        yaml.constructor.SafeConstructor.construct_yaml_binary,
+        Loader=_loader,
+    )
+
+# Configs are read with ConfigLoader: CoreLoader's YAML 1.2 core schema on
+# libyaml's C parser, ~7x faster than CoreLoader's pure-Python one. A run
+# parses a config, its patches and a snapshot's saved config, tens of
+# thousands of lines. (yamlcore defines CCoreLoader unconditionally, so it
+# already needs PyYAML built with libyaml.)
+ConfigLoader = CCoreLoader
 # yaml.Dumper.add_representer(tuple, tuple_representer)
 # yaml.SafeDumper.add_representer(tuple, tuple_representer)
 

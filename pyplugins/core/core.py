@@ -233,7 +233,7 @@ class Core(Plugin):
             f.write(yaml.dump(plugs))  # Names and args
 
         # Record config in outdir, rendered like dump_config (octal modes, hex
-        # addresses); read back with CoreLoader (see manager.py).
+        # addresses); read back with ConfigLoader (see manager.py).
         with open(os.path.join(self.outdir, "core_config.yaml"), "w") as f:
             f.write(yaml.dump(common.style_config_for_dump(self.get_arg("conf").args),
                               sort_keys=False, default_flow_style=False, width=None,
@@ -343,7 +343,7 @@ class Core(Plugin):
             f.write(yaml.dump(plugins))  # Names and args
 
         # Record config in outdir, rendered like dump_config (octal modes, hex
-        # addresses); read back with CoreLoader (see manager.py).
+        # addresses); read back with ConfigLoader (see manager.py).
         with open(os.path.join(self.outdir, "core_config.yaml"), "w") as f:
             f.write(yaml.dump(common.style_config_for_dump(self.get_arg("conf").args),
                               sort_keys=False, default_flow_style=False, width=None,

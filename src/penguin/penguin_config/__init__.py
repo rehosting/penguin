@@ -13,9 +13,9 @@ from collections import defaultdict
 import click
 import jsonschema
 try:
-    from penguin.common import yaml, CoreDumper, CoreLoader, style_config_for_dump
+    from penguin.common import yaml, CoreDumper, ConfigLoader, style_config_for_dump
 except ImportError:
-    from yamlcore import CoreLoader, CoreDumper
+    from yamlcore import CCoreLoader as ConfigLoader, CoreDumper
     import yaml
 
     def style_config_for_dump(obj, _key=None):
@@ -290,7 +290,7 @@ def load_unpatched_config(path):
     Load a configuration without applying any patches. No validation.
     '''
     with open(path, "r") as f:
-        config = yaml.load(f, Loader=CoreLoader)
+        config = yaml.load(f, Loader=ConfigLoader)
     return config
 
 
@@ -341,7 +341,7 @@ def _resolve_console_backend(config):
 def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=False):
     """Load penguin config from path"""
     with open(path, "r") as f:
-        config = yaml.load(f, Loader=CoreLoader)
+        config = yaml.load(f, Loader=ConfigLoader)
 
     # Render Jinja2 meta-variables ({{ arch }}, {{ core.* }}, user vars:, and the
     # late-bound {{ kernel_version }}) per-file, before merging. main_ctx is
@@ -383,7 +383,7 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
             patch_relocated = Path(proj_dir, patch)
             if patch_relocated.exists():
                 with open(patch_relocated, "r") as f:
-                    patch_data = yaml.load(f, Loader=CoreLoader)
+                    patch_data = yaml.load(f, Loader=ConfigLoader)
                 try:
                     patch_data = templating.substitute(
                         patch_data,
@@ -559,7 +559,7 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
             args: Dict[str, Any] = {}
             if os.path.isfile(sidecar):
                 with open(sidecar, "r") as f:
-                    loaded = yaml.load(f, Loader=CoreLoader)
+                    loaded = yaml.load(f, Loader=ConfigLoader)
                 if isinstance(loaded, dict):
                     args = loaded
                 else:

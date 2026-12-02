@@ -14,8 +14,8 @@ from pathlib import Path
 from time import sleep
 from penguin import getColoredLogger, plugins
 
-from .common import yaml, style_config_for_dump, get_inits_from_proj
-from yamlcore import CoreDumper, CoreLoader
+from .common import yaml, style_config_for_dump, get_inits_from_proj, ConfigLoader
+from yamlcore import CoreDumper
 from .defaults import default_plugin_path, vnc_password
 from penguin.penguin_config import _vpn_enabled, load_config
 from .plugin_manager import ArgsBox
@@ -660,7 +660,7 @@ def run_config(
                                       f"snapshot_{snap_tag}.config.yaml")
         if os.path.isfile(saved_cfg_path):
             with open(saved_cfg_path) as f:
-                saved_conf = yaml.load(f, Loader=CoreLoader)
+                saved_conf = yaml.load(f, Loader=ConfigLoader)
             # Carry the restore intent onto the saved config.
             saved_conf.setdefault("core", {}).setdefault("snapshot", {})
             saved_conf["core"]["snapshot"]["boot_from"] = boot_from
@@ -930,7 +930,7 @@ def run_config(
             saved_cfg_path = os.path.join(qcow_dir, f"snapshot_{snap_tag}.config.yaml")
             with open(saved_cfg_path, "w") as f:
                 # Same rendering as dump_config (octal modes, hex addresses);
-                # read back with CoreLoader on restore. The resolved conf is
+                # read back with ConfigLoader on restore. The resolved conf is
                 # already validated, so we don't re-validate here.
                 yaml.dump(style_config_for_dump(conf), f, sort_keys=False,
                           default_flow_style=False, width=None, Dumper=CoreDumper)
