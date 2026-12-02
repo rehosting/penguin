@@ -40,6 +40,7 @@ from collections.abc import Iterator
 from hyper.consts import igloo_hypercall_constants as iconsts
 from hyper.consts import HYPER_OP as hop
 from typing import Union, Callable, Optional, Any
+import errno
 import struct
 import functools
 
@@ -124,6 +125,122 @@ def _caller_chain(it, limit: int = 4) -> str:
 # where the install burst corrupts guest kernel memory (empirically ~50+ at
 # once breaks MIPS targets like fwr8102; this leaves wide margin).
 PORTAL_INSTALL_BUDGET_PER_WINDOW = 32
+
+# ---------------------------------------------------------------------------
+# Pseudofile op results (the host<->driver contract).
+#
+# The pseudofile ops (sysfs today; procfs/devfs/sysctl as their driver sides
+# adopt it) answer success with HYPER_RESP_READ_NUM and a positive id. A
+# refusal or error is HYPER_RESP_READ_NUM with header.size = (u64)-errno, the
+# encoding handle_op_exec already uses. ids are small positive ints, so a value
+# in the top 4095 of the range (Linux's IS_ERR_VALUE window, where no id or
+# kernel pointer can be) is an errno. The driver sends arch-independent
+# (asm-generic) numbers, so these constants are fixed rather than taken from
+# the guest arch. Older drivers answer HYPER_RESP_WRITE_FAIL, which reaches the
+# generator as None: "failed, no reason given".
+# ---------------------------------------------------------------------------
+PORTAL_ENOENT = 2
+PORTAL_EAGAIN = 11
+PORTAL_EEXIST = 17
+PORTAL_ENOTDIR = 20
+PORTAL_EOPNOTSUPP = 95
+# Refused by design: warn once and skip, it will never work for this path.
+PORTAL_REFUSAL_ERRNOS = frozenset({PORTAL_EOPNOTSUPP, PORTAL_ENOTDIR, PORTAL_EEXIST})
+_PORTAL_MAX_ERRNO = 4095
+
+# Bits in the guest's portal interrupt word (igloo_driver portal_internal.h).
+PORTAL_INTERRUPT_PENDING = 0x1
+PORTAL_INTERRUPT_NETDEV = 0x2
+
+# A handler that raises is re-queued this many times in a row before the
+# portal stops re-queueing it (so a persistent bug can't cost a window per
+# syscall forever).
+PORTAL_HANDLER_MAX_RETRIES = 3
+
+
+def portal_errno(result: Any) -> Optional[int]:
+    """
+    Decode a pseudofile op result into a positive errno, or None.
+
+    ``result`` is what a portal generator receives back: an int for
+    HYPER_RESP_READ_NUM, or None for HYPER_RESP_WRITE_FAIL / no response.
+    Returns the errno when the driver sent ``-errno`` (64-bit form, or the
+    32-bit form defensively, or an already-negative int), else None (success
+    ids, None and 0 all return None; callers keep their own checks for those).
+    """
+    if not isinstance(result, int) or isinstance(result, bool):
+        return None
+    if result < 0:
+        return -result if -result <= _PORTAL_MAX_ERRNO else None
+    for width in (1 << 64, 1 << 32):
+        if width - _PORTAL_MAX_ERRNO <= result < width:
+            return width - result
+    return None
+
+
+def portal_errno_name(err: Optional[int]) -> str:
+    """Human-readable name for a wire errno ('EOPNOTSUPP', ...)."""
+    if err is None:
+        return "no errno (old driver)"
+    if err == PORTAL_EOPNOTSUPP:
+        return "EOPNOTSUPP"  # errno.errorcode says ENOTSUP (same value)
+    return errno.errorcode.get(err, f"errno {err}")
+
+
+def portal_result_kind(result: Any) -> str:
+    """
+    Classify a pseudofile op result.
+
+    - ``"ok"``: a positive id
+    - ``"refused"``: refused by design (EOPNOTSUPP, ENOTDIR, EEXIST); skip
+    - ``"defer"``: EAGAIN, the parent doesn't exist yet; retry later
+    - ``"gone"``: ENOENT, the parent id is unknown or the kernel removed it
+    - ``"error"``: anything else, including None/0 from an old driver
+    """
+    err = portal_errno(result)
+    if err is None:
+        return "ok" if isinstance(result, int) and result > 0 else "error"
+    if err in PORTAL_REFUSAL_ERRNOS:
+        return "refused"
+    if err == PORTAL_EAGAIN:
+        return "defer"
+    if err == PORTAL_ENOENT:
+        return "gone"
+    return "error"
+
+
+class PortalOpError(RuntimeError):
+    """
+    A pseudofile op failed. ``kind`` is portal_result_kind(result), ``errno``
+    the driver's reason (None from drivers that predate the errno contract),
+    ``path`` the component or file that failed.
+    """
+
+    def __init__(self, what: str, path: str, result: Any) -> None:
+        self.path = path
+        self.result = result
+        self.errno = portal_errno(result)
+        self.kind = portal_result_kind(result)
+        super().__init__(
+            f"Failed to create/lookup {what} '{path}' ({portal_errno_name(self.errno)})")
+
+
+def log_portal_op_failure(logger: Any, what: str, result: Any) -> None:
+    """
+    Log a failed pseudofile op at the level its reason deserves: a refusal by
+    design is a warning (the config asks for something the kernel owns), any
+    other failure an error. ``result`` is the op result or a PortalOpError.
+    """
+    if isinstance(result, PortalOpError):
+        result = result.result
+    kind = portal_result_kind(result)
+    name = portal_errno_name(portal_errno(result))
+    if kind == "refused":
+        logger.warning(f"Cannot model {what}: the driver refused it ({name}); skipping")
+    elif kind == "defer":
+        logger.warning(f"Skipping {what}: its parent does not exist yet ({name})")
+    else:
+        logger.error(f"Failed to register {what} ({name})")
 
 
 class PortalCmd:
@@ -265,6 +382,11 @@ class Portal(Plugin):
         # Generic interrupts mechanism
         self._interrupt_handlers = {}  # plugin_name -> handler_function
         self._pending_interrupts = set()  # Set of plugin names with pending work
+        # Guest events: plugins that want a window after the guest registers a
+        # netdev (driver ORs PORTAL_INTERRUPT_NETDEV into the interrupt word).
+        self._netdev_event_subscribers = set()
+        self.netdev_event_seq = 0
+        self._handler_failures = {}  # plugin_name -> consecutive failures
 
         # Global per-interrupt-window budget for pseudofile installs. Draining
         # every plugin's full pending list in one window floods the portal's
@@ -313,7 +435,13 @@ class Portal(Plugin):
         # Process one item from each plugin that has pending interrupts
         interrupts = self._pending_interrupts.copy()
         self._pending_interrupts.clear()
+        word = self._portal_read_interrupt_value()
         self._portal_clear_interrupt()
+        if word & PORTAL_INTERRUPT_NETDEV:
+            self.netdev_event_seq += 1
+            self.logger.debug("Guest netdev event; waking %s",
+                              sorted(self._netdev_event_subscribers))
+            interrupts |= self._netdev_event_subscribers
         # Refill the per-window install budget. Install handlers decrement it
         # via take_install_budget() and re-queue their remainder if it runs out.
         self._install_budget = self._install_budget_max
@@ -322,8 +450,46 @@ class Portal(Plugin):
                 handler_fn = self._interrupt_handlers[plugin_name]
                 self.logger.debug(f"Processing interrupt for {plugin_name}")
                 # Call handler function without any arguments
-                # Plugin is responsible for tracking its own pending work
-                yield from handler_fn()
+                # Plugin is responsible for tracking its own pending work.
+                # One plugin's exception must not drop the others in this
+                # batch (they were already removed from _pending_interrupts).
+                try:
+                    yield from handler_fn()
+                except Exception as e:
+                    self._handler_failed(plugin_name, e)
+                else:
+                    self._handler_failures.pop(plugin_name, None)
+
+    def _handler_failed(self, plugin_name: str, exc: Exception) -> None:
+        """
+        Log a handler exception and re-queue the plugin, a bounded number of
+        times in a row, so the rest of its pending work gets another window.
+        """
+        failures = self._handler_failures.get(plugin_name, 0) + 1
+        self._handler_failures[plugin_name] = failures
+        self.logger.error(
+            f"Interrupt handler for {plugin_name} raised {type(exc).__name__}: {exc}",
+            exc_info=exc)
+        if failures <= PORTAL_HANDLER_MAX_RETRIES:
+            self.queue_interrupt(plugin_name)
+        else:
+            self.logger.error(
+                f"Not re-queueing {plugin_name}: its handler failed {failures} times in a row")
+
+    def subscribe_netdev_events(self, plugin_name: str) -> None:
+        """
+        Run ``plugin_name``'s interrupt handler in the window after the guest
+        registers or renames a network interface (in init_net).
+
+        Needs a driver that raises PORTAL_INTERRUPT_NETDEV; with older drivers
+        the subscription is simply never triggered. Handlers can compare
+        ``netdev_event_seq`` to tell an event window from other windows.
+        """
+        self._netdev_event_subscribers.add(plugin_name)
+
+    def unsubscribe_netdev_events(self, plugin_name: str) -> None:
+        """Undo subscribe_netdev_events()."""
+        self._netdev_event_subscribers.discard(plugin_name)
 
     def register_interrupt_handler(
             self, plugin_name: str, handler_fn: Callable[[], Iterator]) -> None:
@@ -390,6 +556,21 @@ class Portal(Plugin):
         """
         self._interrupt_handlers = {}
         self._pending_interrupts = set()
+        self._netdev_event_subscribers = set()
+
+    def _portal_read_interrupt_value(self) -> int:
+        """
+        Read the guest's portal interrupt word (0 if unknown or unreadable).
+        """
+        if not self.portal_interrupt:
+            return 0
+        try:
+            buf = plugins.mem.read_bytes_panda(
+                self._get_cpu(), self.portal_interrupt, 8)
+            return struct.unpack(f"{self.endian_format}Q", buf)[0]
+        except (ValueError, struct.error) as e:
+            self.logger.debug(f"Failed to read portal interrupt: {e}")
+            return 0
 
     def _portal_set_interrupt_value(self, value: int) -> None:
         """
@@ -414,9 +595,15 @@ class Portal(Plugin):
         """
         Set the portal interrupt to signal an event.
 
+        Leaves a word the guest already made non-zero alone: any non-zero
+        value takes a window, and overwriting it would lose event bits the
+        driver set (PORTAL_INTERRUPT_NETDEV).
+
         **Returns:** None
         """
-        self._portal_set_interrupt_value(1)
+        if self._portal_read_interrupt_value():
+            return
+        self._portal_set_interrupt_value(PORTAL_INTERRUPT_PENDING)
 
     def _portal_clear_interrupt(self) -> None:
         """
