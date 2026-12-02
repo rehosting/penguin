@@ -294,6 +294,124 @@ def load_unpatched_config(path):
     return config
 
 
+def rr_machine(conf) -> bool:
+    """Whether the guest runs on the machine a recording records."""
+    return bool(conf["core"].get("rr_record") or conf["core"].get("rr_prepare"))
+
+
+def saved_snapshot_config_path(proj_dir, tag):
+    """Where a snapshot's saved config lives (written next to its overlay)."""
+    return os.path.join(proj_dir, "qcows", f"snapshot_{tag}.config.yaml")
+
+
+def restore_config(proj_dir, boot_from, tag, rr_record=False):
+    """The config a run restoring snapshot ``tag`` runs with, or None.
+
+    That is the exact config the snapshot was saved with: the snapshot froze
+    guest state produced by it, so it is the coherent default (``run
+    --ignore-saved-config`` opts out). It carries the restore (boot_from, tag)
+    and, with ``rr_record``, a recording of what runs after it, which needs the
+    snapshot to have been saved on the machine a recording records. None if
+    the snapshot has no saved config.
+    """
+    path = saved_snapshot_config_path(proj_dir, tag)
+    if not os.path.isfile(path):
+        return None
+    with open(path) as f:
+        conf = yaml.load(f, Loader=ConfigLoader)
+    snap = conf.setdefault("core", {}).setdefault("snapshot", {})
+    snap["boot_from"] = boot_from
+    snap["tag"] = tag
+    if rr_record:
+        if not rr_machine(conf):
+            raise ValueError(
+                f"core.rr_record from snapshot '{tag}': it was saved without "
+                "core.rr_prepare (or rr_record), on a machine a recording can't "
+                "load it into; save one with core.rr_prepare: true")
+        conf["core"]["rr_record"] = True
+    return conf
+
+
+def _snapshot_keys(proj_dir, path):
+    """core.snapshot.boot_from/tag and core.rr_record of a config, quickly.
+
+    Reads the config and its patches in load_config's order (the listed
+    patches, then patch_*.yaml and patches/*.yaml if auto_patching) and takes
+    each key's last non-null value, as patch_config's merge does, without
+    load_config's templating, merging and validation. None when that might
+    not match what load_config would give: a layer that isn't a mapping, a
+    patch listing patches, or a templated value.
+    """
+    def read(p):
+        with open(p) as f:
+            return yaml.load(f, Loader=ConfigLoader)
+
+    config = read(path)
+    if not isinstance(config, dict):
+        return None
+    layers = [config]
+    core = config.get("core")
+    if core is not None and not isinstance(core, dict):
+        return None
+    patch_files = [Path(proj_dir, p) for p in config.get("patches") or []]
+    if (core or {}).get("auto_patching", True):
+        patch_files += sorted(Path(proj_dir).glob("patch_*.yaml"))
+        patches_dir = Path(proj_dir, "patches")
+        if patches_dir.exists():
+            patch_files += sorted(patches_dir.glob("*.yaml"))
+    for p in patch_files:
+        if p.exists():
+            layer = read(p)
+            if layer is None:
+                continue
+            if not isinstance(layer, dict) or layer.get("patches"):
+                return None
+            layers.append(layer)
+
+    keys = {}
+    for layer in layers:
+        core = layer.get("core")
+        if core is None:
+            continue
+        if not isinstance(core, dict):
+            return None
+        if core.get("rr_record") is not None:
+            keys["rr_record"] = core["rr_record"]
+        snap = core.get("snapshot")
+        if snap is None:
+            continue
+        if not isinstance(snap, dict):
+            return None
+        for k in ("boot_from", "tag"):
+            if snap.get(k) is not None:
+                keys[k] = snap[k]
+    if any(isinstance(v, str) and "{{" in v for v in keys.values()):
+        return None
+    return keys
+
+
+def snapshot_boot_config(proj_dir, path, boot_from=None):
+    """The saved config of a run that restores a snapshot, without load_config.
+
+    A run with core.snapshot.boot_from (or ``boot_from``, from ``run
+    --from-snapshot``) runs with the snapshot's saved config (restore_config),
+    and takes only boot_from, the tag and rr_record from the provided config.
+    Those are read without load_config, whose templating, merging and
+    validation take seconds and would be thrown away. So the provided config
+    isn't validated either. None when the run doesn't restore a snapshot with
+    a saved config, or when only load_config can tell (see _snapshot_keys);
+    the caller then loads the provided config as usual.
+    """
+    keys = _snapshot_keys(proj_dir, path)
+    if keys is None:
+        return None
+    boot_from = boot_from or keys.get("boot_from")
+    if not boot_from:
+        return None
+    return restore_config(proj_dir, boot_from, keys.get("tag") or "boot",
+                          bool(keys.get("rr_record")))
+
+
 def _vpn_enabled(plugins_cfg):
     """Whether the vpn plugin (which owns the vsock transport) is enabled.
 

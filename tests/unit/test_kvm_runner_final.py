@@ -50,6 +50,8 @@ class TestKVMRunnerSelection(unittest.TestCase):
 
         self.mock_kvmqemu = start("compat.qemu_compat.KVMQemu")
         self.mock_load_config = start("penguin.penguin_run.load_config")
+        # Not a snapshot boot: the config comes from load_config
+        start("penguin.penguin_run.snapshot_boot_config").return_value = None
         self.mock_qconfig = start("penguin.penguin_run.load_q_config")
         start("penguin.penguin_run.get_penguin_kernel_version").return_value = (4, 10)
         start("penguin.penguin_run.hash_image_inputs")

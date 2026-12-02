@@ -20,7 +20,7 @@ from .common import get_inits_from_proj
 from .gen_config import fakeroot_gen_config, fakeroot_refresh
 from .manager import PandaRunner, calculate_score
 from .run_summary import write_run_summary
-from penguin.penguin_config import load_config
+from penguin.penguin_config import load_config, snapshot_boot_config
 
 from .plugin_manager import find_local_plugins
 from .utils import hash_image_inputs
@@ -83,7 +83,13 @@ def _validate_project(proj_dir, config_path):
 
 def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=False,
                     from_snapshot=None, ignore_saved_config=False):
-    config = _validate_project(proj_dir, config_path)
+    # A run restoring a snapshot runs with its saved config; skip loading the
+    # provided one (penguin_run's run_config does the same)
+    config = None
+    if not ignore_saved_config and os.path.isfile(config_path):
+        config = snapshot_boot_config(proj_dir, config_path, from_snapshot)
+    if config is None:
+        config = _validate_project(proj_dir, config_path)
 
     # You already have a config, let's just run it. This is what happens
     # in each iterative run normally. Here we just do it directly.

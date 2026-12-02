@@ -14,10 +14,12 @@ from pathlib import Path
 from time import sleep
 from penguin import getColoredLogger, plugins
 
-from .common import yaml, style_config_for_dump, get_inits_from_proj, ConfigLoader
+from .common import yaml, style_config_for_dump, get_inits_from_proj
 from yamlcore import CoreDumper
 from .defaults import default_plugin_path, vnc_password
-from penguin.penguin_config import _vpn_enabled, load_config
+from penguin.penguin_config import (
+    _vpn_enabled, load_config, restore_config, rr_machine, saved_snapshot_config_path,
+    snapshot_boot_config)
 from .plugin_manager import ArgsBox
 from .utils import hash_image_inputs, get_penguin_kernel_version, boot_fingerprint
 from .q_config import load_q_config, ROOTFS
@@ -579,11 +581,6 @@ def redirect_stdout_stderr(stdout_path, stderr_path):
             print("stdout or stderr is None - cannot restore")
 
 
-def rr_machine(conf) -> bool:
-    """Whether the guest runs on the machine a recording records."""
-    return bool(conf["core"].get("rr_record") or conf["core"].get("rr_prepare"))
-
-
 def run_config(
     proj_dir,
     conf_yaml,
@@ -628,62 +625,57 @@ def run_config(
     if logger is None:
         logger = getColoredLogger("penguin.run")
 
-    # Image isn't in our config, but the path we use is a property
-    # of configs files section - we'll hash it to get a path
-    # Read input config and validate
-    if resolved_kernel:
-        logger.info(f"Using pre-resolved kernel: {resolved_kernel}")
-        conf = load_config(proj_dir, conf_yaml, resolved_kernel=resolved_kernel, verbose=True)
-    else:
-        conf = load_config(proj_dir, conf_yaml, verbose=True)
-
     # `penguin run --from-snapshot <tag>` is sugar for core.snapshot.boot_from;
     # it crosses the subprocess boundary as an env var so we apply it here.
     boot_from_env = os.environ.get("PENGUIN_SNAPSHOT_BOOT_FROM")
-    if boot_from_env:
-        conf["core"].setdefault("snapshot", {})["boot_from"] = boot_from_env
-        logger.info("Restoring from snapshot '%s' (--from-snapshot)", boot_from_env)
+    ignore_saved = bool(os.environ.get("PENGUIN_SNAPSHOT_IGNORE_SAVED_CONFIG"))
 
     # When restoring, default to the *exact config the snapshot was saved with*
-    # (persisted next to the overlay at save time). The snapshot froze guest
-    # state produced by that config, so reusing it is the coherent, low-surprise
-    # default — running a restored guest under a different config is the kind of
-    # mismatch the fingerprint exists to catch. A user can opt out with
-    # `run --ignore-saved-config` to deliberately drive the restored guest with
-    # the provided config instead (still fingerprint-gated).
-    snap_cfg = conf["core"].get("snapshot") or {}
-    boot_from = snap_cfg.get("boot_from")
-    ignore_saved = bool(os.environ.get("PENGUIN_SNAPSHOT_IGNORE_SAVED_CONFIG"))
-    if boot_from and not ignore_saved:
-        snap_tag = snap_cfg.get("tag", "boot")
-        saved_cfg_path = os.path.join(proj_dir, "qcows",
-                                      f"snapshot_{snap_tag}.config.yaml")
-        if os.path.isfile(saved_cfg_path):
-            with open(saved_cfg_path) as f:
-                saved_conf = yaml.load(f, Loader=ConfigLoader)
-            # Carry the restore intent onto the saved config.
-            saved_conf.setdefault("core", {}).setdefault("snapshot", {})
-            saved_conf["core"]["snapshot"]["boot_from"] = boot_from
-            saved_conf["core"]["snapshot"]["tag"] = snap_tag
-            # And a recording of what runs after the restore, which needs the
-            # machine the snapshot was saved on to be the one it records.
-            if conf["core"].get("rr_record"):
-                if not rr_machine(saved_conf):
-                    raise ValueError(
-                        f"core.rr_record from snapshot '{snap_tag}': it was saved "
-                        "without core.rr_prepare (or rr_record), on a machine a "
-                        "recording can't load it into; save one with "
-                        "core.rr_prepare: true")
-                saved_conf["core"]["rr_record"] = True
-            conf = saved_conf
-            logger.info("Loaded the config this snapshot was saved with (%s); "
-                        "pass --ignore-saved-config to override", saved_cfg_path)
+    # (restore_config). The snapshot froze guest state produced by that config,
+    # so reusing it is the coherent, low-surprise default — running a restored
+    # guest under a different config is the kind of mismatch the fingerprint
+    # exists to catch. A user can opt out with `run --ignore-saved-config` to
+    # deliberately drive the restored guest with the provided config instead
+    # (still fingerprint-gated). Such a run needs only three keys of the
+    # provided config, so it usually skips load_config (snapshot_boot_config).
+    conf = None if ignore_saved else snapshot_boot_config(proj_dir, conf_yaml, boot_from_env)
+    if conf is not None:
+        snap_cfg = conf["core"]["snapshot"]
+        logger.info("Loaded the config snapshot '%s' was saved with (%s); "
+                    "pass --ignore-saved-config to override", snap_cfg["boot_from"],
+                    saved_snapshot_config_path(proj_dir, snap_cfg["tag"]))
+    else:
+        # Image isn't in our config, but the path we use is a property
+        # of configs files section - we'll hash it to get a path
+        # Read input config and validate
+        if resolved_kernel:
+            logger.info(f"Using pre-resolved kernel: {resolved_kernel}")
+            conf = load_config(proj_dir, conf_yaml, resolved_kernel=resolved_kernel, verbose=True)
         else:
-            logger.warning("Snapshot '%s' has no saved config (%s); restoring "
-                           "with the provided config", snap_tag, saved_cfg_path)
-    elif boot_from and ignore_saved:
-        logger.info("--ignore-saved-config: restoring with the provided config "
-                    "rather than the snapshot's saved config")
+            conf = load_config(proj_dir, conf_yaml, verbose=True)
+
+        if boot_from_env:
+            conf["core"].setdefault("snapshot", {})["boot_from"] = boot_from_env
+            logger.info("Restoring from snapshot '%s' (--from-snapshot)", boot_from_env)
+
+        snap_cfg = conf["core"].get("snapshot") or {}
+        boot_from = snap_cfg.get("boot_from")
+        if boot_from and not ignore_saved:
+            snap_tag = snap_cfg.get("tag", "boot")
+            saved_conf = restore_config(proj_dir, boot_from, snap_tag,
+                                        conf["core"].get("rr_record"))
+            if saved_conf is not None:
+                conf = saved_conf
+                logger.info("Loaded the config this snapshot was saved with (%s); "
+                            "pass --ignore-saved-config to override",
+                            saved_snapshot_config_path(proj_dir, snap_tag))
+            else:
+                logger.warning("Snapshot '%s' has no saved config (%s); restoring "
+                               "with the provided config", snap_tag,
+                               saved_snapshot_config_path(proj_dir, snap_tag))
+        elif boot_from and ignore_saved:
+            logger.info("--ignore-saved-config: restoring with the provided config "
+                        "rather than the snapshot's saved config")
 
     pkversion = get_penguin_kernel_version(conf)
 
@@ -927,7 +919,7 @@ def run_config(
             # with, so a restore can default to it (see the boot_from handling
             # above). Travels with the overlay in qcows/ and is bundled by
             # `pack --with-snapshot`.
-            saved_cfg_path = os.path.join(qcow_dir, f"snapshot_{snap_tag}.config.yaml")
+            saved_cfg_path = saved_snapshot_config_path(proj_dir, snap_tag)
             with open(saved_cfg_path, "w") as f:
                 # Same rendering as dump_config (octal modes, hex addresses);
                 # read back with ConfigLoader on restore. The resolved conf is
