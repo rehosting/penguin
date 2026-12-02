@@ -37,9 +37,12 @@ Example usage
     plugins.kffi.cdef("struct my_payload { int a; char b[10]; };")
 """
 
+import gc
 import inspect
 import hashlib
+import lzma
 import os
+import shutil
 from collections import Counter
 from os.path import isfile, join, realpath
 from pathlib import Path
@@ -87,9 +90,19 @@ class KFFI(Plugin):
             self.logger.error(f"ISF file not found: {self.isf}")
             raise FileNotFoundError(f"ISF file not found: {self.isf}")
 
-        self.logger.debug(f"Loading ISF file: {self.isf}")
         self.igloo_ko_isf = realpath(join(kernel, f"../igloo.ko.{arch}.json.xz"))
-        self.ffi = DFFI([self.igloo_ko_isf, self.isf])
+        # The path DFFI files the kernel's types under (get_symbol(path=...))
+        self.isf = self._decompressed_isf(self.isf)
+        self.logger.debug(f"Loading ISF file: {self.isf}")
+        # Building the kernel's ~180k type/symbol objects takes most of the load;
+        # the garbage collector would rescan them as they pile up (~0.4 s)
+        gc_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            self.ffi = DFFI([self.igloo_ko_isf, self.isf])
+        finally:
+            if gc_enabled:
+                gc.enable()
         self._tramp_callbacks = {}
         self._tramp_addresses = {}
         # The guest's trampolines by callback key, across a snapshot restore
@@ -99,6 +112,44 @@ class KFFI(Plugin):
         self.tramp_init = False
         self._is_32bit = self.panda.bits == 32
         self._is_big_endian = getattr(self.panda, "endianness", "little") == "big"
+
+    def _decompressed_isf(self, isf: str) -> str:
+        """
+        A decompressed copy of the kernel's ISF, kept in the project's
+        qcows/cache, or ``isf`` itself if there's no project or it can't be
+        written.
+
+        dwarffi parses the .json.xz in ~2.3 s, ~0.6 s of it decompressing
+        (58 MB for a 4.10 kernel); the rest builds Python objects, which no
+        cache can skip. The copy is named by the source's path, size and
+        mtime, so another kernel (an image or --dev-static change) gets its own.
+        """
+        proj_dir = self.get_arg("proj_dir")
+        if not proj_dir:
+            return isf
+        st = os.stat(isf)
+        key = hashlib.sha256(f"{isf}:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()[:16]
+        name = os.path.basename(isf).removesuffix(".json.xz")
+        cache_dir = Path(proj_dir).resolve() / "qcows" / "cache"
+        cached = cache_dir / f"{name}.{key}.json"
+        if cached.exists():
+            return str(cached)
+        tmp = cache_dir / f"{cached.name}.tmp{os.getpid()}"
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            with lzma.open(isf) as src, open(tmp, "wb") as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+            # Atomic, for instances of a project starting together
+            os.replace(tmp, cached)
+        except OSError as e:
+            self.logger.warning(f"Can't cache a decompressed {isf} in {cache_dir}: {e}")
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return isf
+        self.logger.debug(f"Cached a decompressed {isf} as {cached}")
+        return str(cached)
 
     def __init_tramp_functionality(self):
         if self.tramp_init:
