@@ -1,0 +1,79 @@
+# tests/integration/test_target/patches/tests/sysfs_ops_abi.yaml
+# S7: a kobj_attribute under a kobject whose sysfs_ops call show(obj, buf)
+# (bus, driver) or swap arguments (module) would get a stale register as its
+# buffer. The driver refuses those dirs' files (-EOPNOTSUPP). Placement in
+# dirs with compatible ops (device, class, plain kobjects) is covered by the
+# other tests. All kernels/arches.
+plugins:
+  verifier:
+    conditions:
+      sysfs_ops_abi:
+        type: file_contains
+        file: console.log
+        string: "/tests/sysfs_ops_abi.sh PASS"
+      # Shared kernel-health checks for the portal-parents tests (identical in
+      # every sysfs_* patch, so merging them is a no-op). One condition per
+      # string: file_not_contains with `strings` passes if ANY is absent.
+      kparents+no_oops_arm:
+        type: file_not_contains
+        file: console.log
+        string: "Unable to handle kernel"
+      kparents+no_null_deref_x86:
+        type: file_not_contains
+        file: console.log
+        string: "BUG: kernel NULL pointer dereference"
+      kparents+no_oops:
+        type: file_not_contains
+        file: console.log
+        string: "Oops"
+      kparents+no_kernfs_ns:
+        type: file_not_contains
+        file: console.log
+        string: "kernfs: ns"
+      kparents+no_sysctl_dup:
+        type: file_not_contains
+        file: console.log
+        string: "sysctl duplicate entry"
+      kparents+no_sysfs_dup:
+        type: file_not_contains
+        file: console.log
+        string: "cannot create duplicate filename"
+      kparents+no_warning:
+        type: file_not_contains
+        file: console.log
+        string: "WARNING:"
+
+pseudofiles:
+  /sys/bus/platform/portal_b:
+    read:
+      model: const_buf
+      val: "b"
+    write:
+      model: discard
+  /sys/module/printk/portal_m:
+    read:
+      model: const_buf
+      val: "m"
+    write:
+      model: discard
+
+static_files:
+  /tests/sysfs_ops_abi.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      set -ux
+      bb=/igloo/utils/busybox
+      fail() { echo "FAIL: $*"; exit 1; }
+      expect() {  # expect <path> <value>
+        [ -e "$1" ] || fail "$1 missing"
+        v=$($bb cat "$1") || fail "cat $1"
+        [ "$v" = "$2" ] || fail "$1 = '$v', want '$2'"
+      }
+
+      [ -e /sys/bus/platform/portal_b ] && fail "file attached to the bus kobject (bus_sysfs_ops)"
+      [ -e /sys/module/printk/portal_m ] && fail "file attached to the module kobject (module_sysfs_ops)"
+      $bb cat /sys/bus/platform/drivers_autoprobe || fail "bus attrs broken"
+      $bb ls /sys/module/printk/parameters || fail "module params broken"
+      echo "/tests/sysfs_ops_abi.sh PASS"
+    mode: 73

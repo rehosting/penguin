@@ -1,0 +1,77 @@
+# tests/integration/test_target/patches/tests/sysfs_netdev_delete.yaml
+# S8: the portal pins the borrowed device kobject. Deleting the interface must
+# not Oops or WARN; the pin must not stop the name being registered again.
+# ksysdel0 is auto-registered (deletable by default). All kernels/arches.
+plugins:
+  verifier:
+    conditions:
+      sysfs_netdev_delete:
+        type: file_contains
+        file: console.log
+        string: "/tests/sysfs_netdev_delete.sh PASS"
+      # Shared kernel-health checks for the portal-parents tests (identical in
+      # every sysfs_* patch, so merging them is a no-op). One condition per
+      # string: file_not_contains with `strings` passes if ANY is absent.
+      kparents+no_oops_arm:
+        type: file_not_contains
+        file: console.log
+        string: "Unable to handle kernel"
+      kparents+no_null_deref_x86:
+        type: file_not_contains
+        file: console.log
+        string: "BUG: kernel NULL pointer dereference"
+      kparents+no_oops:
+        type: file_not_contains
+        file: console.log
+        string: "Oops"
+      kparents+no_kernfs_ns:
+        type: file_not_contains
+        file: console.log
+        string: "kernfs: ns"
+      kparents+no_sysctl_dup:
+        type: file_not_contains
+        file: console.log
+        string: "sysctl duplicate entry"
+      kparents+no_sysfs_dup:
+        type: file_not_contains
+        file: console.log
+        string: "cannot create duplicate filename"
+      kparents+no_warning:
+        type: file_not_contains
+        file: console.log
+        string: "WARNING:"
+
+pseudofiles:
+  /sys/devices/virtual/net/ksysdel0/portal_d:
+    read:
+      model: const_buf
+      val: "d0"
+    write:
+      model: discard
+
+static_files:
+  /tests/sysfs_netdev_delete.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      set -ux
+      bb=/igloo/utils/busybox
+      fail() { echo "FAIL: $*"; exit 1; }
+      expect() {  # expect <path> <value>
+        [ -e "$1" ] || fail "$1 missing"
+        v=$($bb cat "$1") || fail "cat $1"
+        [ "$v" = "$2" ] || fail "$1 = '$v', want '$2'"
+      }
+
+      expect /sys/devices/virtual/net/ksysdel0/portal_d d0
+      $bb ip link del ksysdel0 || fail "ip link del ksysdel0"
+      $bb ip link show dev ksysdel0 && fail "ksysdel0 still exists"
+      [ -e /sys/class/net/ksysdel0 ] && fail "/sys/class/net/ksysdel0 still exists"
+      $bb ls /sys/class/net /sys/devices/virtual/net || fail "net dirs unreadable"
+      # the name is free again
+      $bb brctl addbr ksysdel0 || $bb ip link add ksysdel0 type bridge || fail "re-creating ksysdel0 failed"
+      [ -L /sys/class/net/ksysdel0 ] || fail "re-created ksysdel0 has no class link"
+      $bb sleep 2
+      $bb ls /sys/class/net/ksysdel0/ || fail "re-created ksysdel0 unreadable"
+      echo "/tests/sysfs_netdev_delete.sh PASS"
+    mode: 73

@@ -1,0 +1,83 @@
+# tests/integration/test_target/patches/tests/sysfs_runtime_iface.yaml
+# S3 (the #94 regression): a pseudofile under a bridge the firmware creates at
+# runtime. Penguin doesn't pre-create br7 (RUNTIME_CREATED_IFACE). The driver
+# must refuse to create /sys/class/net/br7 (-EAGAIN) instead of squatting the
+# name, so `brctl addbr br7` succeeds; the host then retries after the guest's
+# netdev event and the file appears in the bridge's attribute group (bridge/).
+# All kernels/arches (CONFIG_BRIDGE=y everywhere; busybox has brctl).
+plugins:
+  verifier:
+    conditions:
+      sysfs_runtime_iface:
+        type: file_contains
+        file: console.log
+        string: "/tests/sysfs_runtime_iface.sh PASS"
+      # Shared kernel-health checks for the portal-parents tests (identical in
+      # every sysfs_* patch, so merging them is a no-op). One condition per
+      # string: file_not_contains with `strings` passes if ANY is absent.
+      kparents+no_oops_arm:
+        type: file_not_contains
+        file: console.log
+        string: "Unable to handle kernel"
+      kparents+no_null_deref_x86:
+        type: file_not_contains
+        file: console.log
+        string: "BUG: kernel NULL pointer dereference"
+      kparents+no_oops:
+        type: file_not_contains
+        file: console.log
+        string: "Oops"
+      kparents+no_kernfs_ns:
+        type: file_not_contains
+        file: console.log
+        string: "kernfs: ns"
+      kparents+no_sysctl_dup:
+        type: file_not_contains
+        file: console.log
+        string: "sysctl duplicate entry"
+      kparents+no_sysfs_dup:
+        type: file_not_contains
+        file: console.log
+        string: "cannot create duplicate filename"
+      kparents+no_warning:
+        type: file_not_contains
+        file: console.log
+        string: "WARNING:"
+
+pseudofiles:
+  /sys/class/net/br7/bridge/portal_z:
+    read:
+      model: const_buf
+      val: "z7"
+    write:
+      model: discard
+
+static_files:
+  /tests/sysfs_runtime_iface.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      set -ux
+      bb=/igloo/utils/busybox
+      fail() { echo "FAIL: $*"; exit 1; }
+      expect() {  # expect <path> <value>
+        [ -e "$1" ] || fail "$1 missing"
+        v=$($bb cat "$1") || fail "cat $1"
+        [ "$v" = "$2" ] || fail "$1 = '$v', want '$2'"
+      }
+
+      [ -e /sys/class/net/br7 ] && fail "br7 exists before the firmware created it (squatted)"
+      $bb brctl addbr br7 || $bb ip link add br7 type bridge || fail "creating bridge br7 failed"
+      $bb ip link show dev br7 || fail "br7 not registered"
+      [ -L /sys/class/net/br7 ] || fail "/sys/class/net/br7 is not the kernel's symlink"
+      [ -d /sys/class/net/br7/bridge ] || fail "br7 has no bridge/ group"
+      # Deferred entries are retried at the first syscall after the netdev event.
+      i=0
+      while [ ! -e /sys/class/net/br7/bridge/portal_z ] && [ $i -lt 30 ]; do
+        $bb sleep 1; i=$((i+1))
+      done
+      expect /sys/class/net/br7/bridge/portal_z z7
+      [ -e /sys/class/net/br7/portal_z ] && fail "portal_z landed beside bridge/, not in it"
+      $bb cat /sys/class/net/br7/bridge/forward_delay || fail "bridge attrs broken"
+      echo "/tests/sysfs_runtime_iface.sh PASS"
+    mode: 73

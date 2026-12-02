@@ -1,0 +1,84 @@
+# tests/integration/test_target/patches/tests/sysfs_link_borrow.yaml
+# S4 (#110's link-follow): class and bus device entries are symlinks; the file
+# must land in the canonical /sys/devices/... dir instead of failing with
+# "cannot create duplicate filename". /sys/class/mem/null exists everywhere;
+# /sys/bus/cpu/devices/cpu0 is checked only where the kernel registers cpu0.
+# All kernels/arches.
+plugins:
+  verifier:
+    conditions:
+      sysfs_link_borrow:
+        type: file_contains
+        file: console.log
+        string: "/tests/sysfs_link_borrow.sh PASS"
+      # Shared kernel-health checks for the portal-parents tests (identical in
+      # every sysfs_* patch, so merging them is a no-op). One condition per
+      # string: file_not_contains with `strings` passes if ANY is absent.
+      kparents+no_oops_arm:
+        type: file_not_contains
+        file: console.log
+        string: "Unable to handle kernel"
+      kparents+no_null_deref_x86:
+        type: file_not_contains
+        file: console.log
+        string: "BUG: kernel NULL pointer dereference"
+      kparents+no_oops:
+        type: file_not_contains
+        file: console.log
+        string: "Oops"
+      kparents+no_kernfs_ns:
+        type: file_not_contains
+        file: console.log
+        string: "kernfs: ns"
+      kparents+no_sysctl_dup:
+        type: file_not_contains
+        file: console.log
+        string: "sysctl duplicate entry"
+      kparents+no_sysfs_dup:
+        type: file_not_contains
+        file: console.log
+        string: "cannot create duplicate filename"
+      kparents+no_warning:
+        type: file_not_contains
+        file: console.log
+        string: "WARNING:"
+
+pseudofiles:
+  /sys/class/mem/null/portal_l:
+    read:
+      model: const_buf
+      val: "l0"
+    write:
+      model: discard
+  /sys/bus/cpu/devices/cpu0/portal_c:
+    read:
+      model: const_buf
+      val: "c0"
+    write:
+      model: discard
+
+static_files:
+  /tests/sysfs_link_borrow.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      set -ux
+      bb=/igloo/utils/busybox
+      fail() { echo "FAIL: $*"; exit 1; }
+      expect() {  # expect <path> <value>
+        [ -e "$1" ] || fail "$1 missing"
+        v=$($bb cat "$1") || fail "cat $1"
+        [ "$v" = "$2" ] || fail "$1 = '$v', want '$2'"
+      }
+
+      [ -L /sys/class/mem/null ] || fail "/sys/class/mem/null is not a symlink"
+      expect /sys/class/mem/null/portal_l l0
+      expect /sys/devices/virtual/mem/null/portal_l l0
+      $bb cat /sys/class/mem/null/dev || fail "null's own attrs broken"
+      if [ -L /sys/bus/cpu/devices/cpu0 ]; then
+        expect /sys/devices/system/cpu/cpu0/portal_c c0
+      else
+        echo "no cpu0 device on this kernel; bus link case skipped"
+      fi
+      echo "/tests/sysfs_link_borrow.sh PASS"
+    mode: 73
