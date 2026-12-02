@@ -18,10 +18,14 @@ import subprocess
 import penguin
 from penguin import arch_registry
 from threading import Lock
-from typing import List, Tuple, Any, Optional, Dict
+from typing import TYPE_CHECKING, List, Tuple, Any, Optional, Dict
 
-from .analyses import PenguinAnalysis
 from .defaults import default_plugin_path, static_dir as STATIC_DIR
+
+if TYPE_CHECKING:
+    # Imported where it's used instead: analyses pulls in graphs, networkx and
+    # pyvis (with IPython), ~1.6 s, and every run imports utils.
+    from .analyses import PenguinAnalysis
 
 logger = penguin.getColoredLogger("utils.get_kernel")
 
@@ -437,7 +441,7 @@ def boot_fingerprint(proj_dir: str, conf: Dict[str, Any]) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
-def _load_penguin_analysis_from(plugin_file: str) -> PenguinAnalysis:
+def _load_penguin_analysis_from(plugin_file: str) -> "PenguinAnalysis":
     """
     Given a path to a python file, load it and find the first class
     that subclasses PenguinAnalysis. Instantiate it with run_dir and
@@ -465,6 +469,8 @@ def _load_penguin_analysis_from(plugin_file: str) -> PenguinAnalysis:
 
     plugin = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(plugin)
+
+    from .analyses import PenguinAnalysis
 
     # For each class in the plugin, check if it subclasses PenguinAnalysis
     # If so, add it to our list of classes

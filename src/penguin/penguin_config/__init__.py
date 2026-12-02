@@ -11,7 +11,6 @@ import textwrap
 from collections import defaultdict
 
 import click
-import jsonschema
 try:
     from penguin.common import yaml, CoreDumper, ConfigLoader, style_config_for_dump
 except ImportError:
@@ -70,6 +69,8 @@ def _validate_config_schema(config, is_dump, path=None, origin_map=None):
         config.clear()
         config.update(validated_model.model_dump(exclude_none=True))
 
+    # Imported here: a snapshot boot never validates (snapshot_boot_config)
+    import jsonschema
     jsonschema.validate(
         instance=_jsonify_dict(config),
         schema=structure.Main.model_json_schema(),
