@@ -414,7 +414,7 @@ class RunOnBind(Plugin):
             if self.shutdown_after_cmd:
                 self.logger.info("Shutting down after successful bind commands")
                 self.shutting_down = True
-                self.panda.end_analysis()
+                self.plugins.request_shutdown(self, f"commands succeeded for {guest_endpoint}")
             return
 
         self.logger.warning(f"commands failed for {guest_endpoint}; waiting for another endpoint to try")
@@ -560,7 +560,11 @@ class RunOnBind(Plugin):
 
         The command is passed as one argument so the guest shell, not the host, splits it.
         """
-        full_cmd = ["python3", GUEST_CMD_WRAPPER, cmd]
+        # Name this run's vsock socket explicitly: guest_cmd.py's auto-discovery
+        # refuses when other <uds_path>_<port> listeners (penguest_vsock) exist.
+        uds_path = self.get_arg("uds_path")
+        sock_args = ["--socket", str(uds_path)] if uds_path else []
+        full_cmd = ["python3", GUEST_CMD_WRAPPER, *sock_args, cmd]
         self.logger.info(f"Running GUEST command: {cmd}")
         try:
             result = subprocess.run(
