@@ -134,6 +134,142 @@ create_subnet_network() {
         --label penguin.network=1 "$network_name" >/dev/null 2>&1
 }
 
+# Host-route overlap checks for the bridge subnet.
+#
+# Docker and podman accept an explicit --subnet that overlaps a host route, and
+# the bridge's connected route then shadows the real one: if a candidate lands
+# on (or inside) the host's LAN, the host loses that network. So the wrapper
+# checks candidates against the host's IPv4 routes itself.
+
+# awk helpers shared by the checks below. parse(c, r) reads an IPv4 CIDR or a
+# bare address (= /32) into r["net"], r["len"] and returns 0 if it isn't one.
+# overlap() compares two prefixes at the shorter length, so a /22 LAN blocks
+# all four of its /24s (an octet match would miss three of them).
+PENGUIN_CIDR_AWK='
+function parse(c, r,   p, a, o, n, i) {
+    p = index(c, "/")
+    a = p ? substr(c, 1, p - 1) : c
+    if (a !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) return 0
+    if (p && substr(c, p + 1) !~ /^[0-9]+$/) return 0
+    split(a, o, ".")
+    n = 0
+    for (i = 1; i <= 4; i++) { if (o[i] + 0 > 255) return 0; n = n * 256 + o[i] }
+    r["net"] = n
+    r["len"] = p ? substr(c, p + 1) + 0 : 32
+    return r["len"] <= 32
+}
+function overlap(an, al, bn, bl,   blk, i) {
+    blk = 1    # 2^(32 - shorter length), without ^ (busybox awk may lack it)
+    for (i = (al < bl ? al : bl); i < 32; i++) blk *= 2
+    return int(an / blk) == int(bn / blk)
+}'
+
+# Reduce `ip -4 route show table all` / `ip -4 -o addr show` output (iproute2
+# or busybox) on stdin to one destination per line. All tables, because policy
+# routing (VPNs, tailscale's table 52) can carry a network outside `main`; the
+# `local`/`broadcast` entries are the host's own addresses, which sit inside
+# networks that are listed anyway. Route types (unreachable, blackhole, ...)
+# are kept: overlapping them is never needed for auto-discovery. Multipath
+# `nexthop` continuation lines, IPv6 and default routes are dropped.
+ip_route_destinations() {
+    awk '
+        $1 ~ /^[0-9]+:$/ { if ($3 == "inet") print $4; next }  # ip -o addr
+        {
+            d = $1
+            if (d ~ /^(unicast|unreachable|blackhole|prohibit|local|broadcast|throw|nat|anycast|multicast)$/) d = $2
+            if (d == "default" || d == "0.0.0.0/0") next
+            if (d ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) print d
+        }'
+}
+
+# Linux without iproute2: the main table from /proc/net/route (little-endian
+# hex destination and mask), default route excluded.
+proc_net_route_destinations() {
+    awk '
+        function h(s,   i, v) {
+            s = toupper(s); v = 0
+            for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789ABCDEF", substr(s, i, 1)) - 1
+            return v
+        }
+        NR > 1 && NF >= 8 && $8 != "00000000" {
+            m = h($8); len = 0
+            while (m > 0) { len += m % 2; m = int(m / 2) }
+            print h(substr($2, 7, 2)) "." h(substr($2, 5, 2)) "." h(substr($2, 3, 2)) "." h(substr($2, 1, 2)) "/" len
+        }' "${1:-/proc/net/route}"
+}
+
+# Print the host's IPv4 route destinations and interface addresses, one CIDR or
+# address per line. PENGUIN_HOST_ROUTES (newline-separated) replaces the probe;
+# the tests use it, and setting it empty disables the check.
+host_ipv4_routes() {
+    if [ -n "${PENGUIN_HOST_ROUTES+x}" ]; then
+        printf '%s\n' "$PENGUIN_HOST_ROUTES"
+    elif command_exists ip; then
+        {
+            # `table all` is iproute2/busybox; fall back to main if unsupported.
+            ip -4 route show table all 2>/dev/null || ip -4 route show 2>/dev/null || true
+            ip -4 -o addr show 2>/dev/null || true
+        } | ip_route_destinations | sort -u
+    elif [ -r /proc/net/route ]; then
+        proc_net_route_destinations /proc/net/route | sort -u
+    fi
+    # Otherwise (macOS: Docker Desktop, colima, podman machine) the engine and
+    # its bridges run inside a VM, so a bridge subnet never enters this host's
+    # routing table and there is nothing here to shadow.
+    return 0
+}
+
+# Print the first host route/address that overlaps the given IPv4 CIDR, if any.
+# Returns 0 if one was found, 1 otherwise (including a non-IPv4 argument).
+subnet_route_conflict() {
+    host_ipv4_routes | awk -v cand="$1" "$PENGUIN_CIDR_AWK"'
+        BEGIN { ok = parse(cand, C); found = 0 }
+        ok && !found && parse($1, R) && overlap(C["net"], C["len"], R["net"], R["len"]) {
+            print $1; found = 1
+        }
+        END { exit found ? 0 : 1 }'
+}
+
+# Print the auto-discover candidates 192.168.x.0/24, starting at octet $1 and
+# wrapping, that overlap none of the routes/addresses read on stdin. One awk
+# pass that marks the third octets each route covers, so the cost is linear in
+# the number of routes and independent of how many candidates get tried.
+free_auto_subnets() {
+    awk -v start="$1" "$PENGUIN_CIDR_AWK"'
+        BEGIN { base = 3232235520 }    # 192.168.0.0
+        parse($1, R) && overlap(base, 16, R["net"], R["len"]) {
+            if (R["len"] <= 16) { lo = 0; cnt = 256 }
+            else {
+                cnt = 1; for (i = R["len"]; i < 24; i++) cnt *= 2
+                lo = int(int((R["net"] - base) / 256) / cnt) * cnt
+            }
+            for (i = 0; i < cnt; i++) used[lo + i] = 1
+        }
+        END {
+            for (k = 0; k < 256; k++) {
+                o = (start + k) % 256
+                if (!(o in used)) print "192.168." o ".0/24"
+            }
+        }'
+}
+
+# Auto-discover a subnet: optimistically try candidate 192.168.x.0/24s until
+# one is created, and set the globals `subnet` and `network_name`. Start at a
+# random octet so concurrent runs are unlikely to collide on the same first
+# candidate. Candidates overlapping a host route are never tried; the engine
+# rejects the ones its own networks already use.
+auto_create_subnet_network() {
+    local cands cand
+    cands="$(host_ipv4_routes | free_auto_subnets $((RANDOM % 256)))"
+    for cand in $cands; do
+        if create_subnet_network "$cand"; then
+            subnet="$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Wait until a container name is free. A force-remove (`rm -f`) returns before
 # the daemon has actually released the name, so a follow-up `run --name` can
 # still collide. Poll `inspect` until it fails, bounded by a ~10s timeout.
@@ -212,7 +348,7 @@ penguin_run() {
                 echo "                Covers guest tools, kernels/ and igloo.ko (unpack the tarball under kernels/ in"
                 echo "                your fragment), guest-utils/, libnvram/. Does NOT cover the qemu fork."
                 echo "  --subnet: IP subnet to use. For example --subnet 192.168.0.0/24 would produce a network with firmware reachable at 192.168.0.2."
-                echo "            Default: automatically find next free /24 subnet in 192.168.x.x"
+                echo "            Default: automatically find a free /24 subnet in 192.168.x.x that overlaps no host route"
                 echo "            Set to 'none' to disable network creation."
                 echo "            May also be set via PENGUIN_SUBNET or a .penguin-subnet file (walked up from cwd)."
                 echo "            Precedence: --subnet > PENGUIN_SUBNET > .penguin-subnet > auto-discover."
@@ -992,29 +1128,22 @@ penguin_run() {
     # Dynamic network
     if [ "$subnet" != "none" ]; then
         if [ -n "$subnet" ]; then
-            # User-specified subnet: must be creatable or fail loudly.
+            # User-specified subnet (--subnet, PENGUIN_SUBNET or .penguin-subnet):
+            # must be creatable or fail loudly. A host-route overlap only warns:
+            # it is a deliberate choice, and the only way to run at all when a
+            # route (e.g. a VPN's 192.168.0.0/16) covers every auto candidate.
+            local conflict
+            if conflict=$(subnet_route_conflict "$subnet"); then
+                echo "${RED}WARNING:${RESET} requested subnet $subnet overlaps host route $conflict; the bridge may shadow that network on this host." >&2
+            fi
             if ! create_subnet_network "$subnet"; then
                 echo "${RED}ERROR:${RESET} could not create a network for requested subnet $subnet (already in use?)." >&2
                 exit 1
             fi
         else
-            # Auto-discover: optimistically try candidate /24s until one is
-            # created. Start at a random octet so concurrent runs are unlikely
-            # to collide on the same first candidate.
-            local start=$((RANDOM % 256))
-            local created=false
-            local k octet cand
-            for ((k=0; k<256; k++)); do
-                octet=$(( (start + k) % 256 ))
-                cand="192.168.$octet.0/24"
-                if create_subnet_network "$cand"; then
-                    subnet="$cand"
-                    created=true
-                    break
-                fi
-            done
-            if ! $created; then
-                echo "${RED}ERROR:${RESET} no available 192.168.x.0/24 subnet found." >&2
+            # Auto-discover (sets `subnet` and `network_name`).
+            if ! auto_create_subnet_network; then
+                echo "${RED}ERROR:${RESET} no available 192.168.x.0/24 subnet found (candidates overlapping a host route are skipped); pass --subnet." >&2
                 exit 1
             fi
         fi
@@ -1364,4 +1493,7 @@ main() {
 
 # Find and replace /host_ with ./
 #main ${1+"$@"} | sed 's/\/host_/\.\//g'
-main ${1+"$@"}
+# Run only when executed, so tests can source the helpers.
+if [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+    main ${1+"$@"}
+fi
