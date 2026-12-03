@@ -133,3 +133,20 @@ def test_mixed_known_and_unknown(tmp_path):
     tests, failures, cases = _suite(tmp_path)
     assert (tests, failures) == (2, 1)
     assert cases == {"good": False, "bogus": True}
+
+
+# ------------------------------------------------------------ runs only once
+
+def test_second_uninit_does_not_overwrite_a_failure(tmp_path):
+    _condition_file(tmp_path, "console.log", "hello world\n")
+    lp = _load(tmp_path, conditions={
+        "absent": {"type": "file_contains", "file": "console.log", "string": "nope"},
+    })
+    lp.plugin.uninit()
+    # Teardown continues and the file changes; a late re-evaluation would pass.
+    _condition_file(tmp_path, "console.log", "nope\n")
+    lp.plugin.uninit()
+
+    tests, failures, cases = _suite(tmp_path)
+    assert (tests, failures) == (1, 1)
+    assert cases == {"absent": True}
