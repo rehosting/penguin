@@ -238,7 +238,7 @@ On a divergence, the replay writes the differing RAM pages to `rr.log.diff/`.
 This builds penguin branch `kvm` with the record/replay QEMU and the armel kernel:
 
     nix build .#dockerImage \
-      --override-input linux-builder 'git+file:///path/to/linux_builder?ref=kvm_arm32' \
+      --override-input linux-builder 'git+file:///path/to/linux_builder?ref=kvm' \
       --override-input igloo-driver <igloo_driver kvmperf-mailbox-arm32 kernels, built against that linux_builder> \
       --override-input penguin-qemu 'git+file:///path/to/qemu_builder?ref=rr_kvm' \
       --no-write-lock-file --accept-flake-config -o result-image
@@ -265,7 +265,7 @@ This builds penguin branch `kvm` with the record/replay QEMU and the armel kerne
   | `b4ca9c49` | `core.rr_prepare` |
   | `66fa4ab7`, `d37ae143`, `b6672c70`, `5f611652` | Faster snapshot loads |
 
-- **Guest kernel** (linux_builder branch `kvm_arm32`):
+- **Guest kernel** (linux_builder branch `kvm`, which contains `kvm_aarch64` and `kvm_arm32`):
   - the armel 4.10 kernel for AArch32 KVM;
   - `uImage.armel`;
   - `4065d6a`: `clrex` instead of a dummy `strex` on exception return.
