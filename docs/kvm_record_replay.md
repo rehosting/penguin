@@ -239,7 +239,7 @@ This builds penguin branch `kvm` with the record/replay QEMU and the armel kerne
 
     nix build .#dockerImage \
       --override-input linux-builder 'git+file:///path/to/linux_builder?ref=kvm' \
-      --override-input igloo-driver <igloo_driver kvmperf-mailbox-arm32 kernels, built against that linux_builder> \
+      --override-input igloo-driver <igloo_driver branch kvm kernels, built against that linux_builder> \
       --override-input penguin-qemu 'git+file:///path/to/qemu_builder?ref=rr_kvm' \
       --no-write-lock-file --accept-flake-config -o result-image
     docker load < result-image
