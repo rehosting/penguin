@@ -11,24 +11,37 @@ module reads the artifacts that already exist — it never recomputes them —
 and writes one digest that humans triaging a run and outer loops
 (explore / CI / escalation) can parse without re-opening everything.
 
-Schema (``schema_version`` 1)
+Schema (``schema_version`` 2)
 -----------------------------
 
 - ``score`` (float): total score, the sum of the ``scores`` values (same
   number written to ``score.txt``).
 - ``scores`` (dict): the per-metric dict from ``calculate_score``, verbatim.
+  ``processes_run``, ``modules_loaded`` and ``blocks_covered`` appear only when
+  ``coverage.csv`` was written; nothing in this version writes it, so they are
+  normally absent rather than ``0``.
 - ``binds`` (list): one entry per working service bind from ``netbinds.csv``:
   ``{proc, proto, ipvn, ip, port, time}`` plus ``pid`` when the CSV carries a
   pid column and ``{state, closed_time}`` when it carries lifecycle columns.
   Only ``listening``/``closed`` sockets are included — ``pending``/
   ``transient`` binds are not working services and are excluded.
-- ``crashes`` (list): entries from ``crashes.yaml`` when present, else ``[]``.
+- ``crashes`` (list|null): entries from ``crashes.yaml``; ``[]`` if the crash
+  reporter ran and found none, ``null`` if it did not run (no ``crashes.yaml``).
+  The reporter is off in most runs, so ``[]`` must not be read as "nothing
+  crashed" without first establishing that something was watching.
 - ``unmodeled_pseudofiles`` (int|null): number of distinct paths in
   ``pseudofiles_failures.yaml``; ``null`` if the tracker didn't run.
 - ``stalled_threads`` (int|null): number of blocked threads reported in
-  ``waitgraph.yaml``; ``null`` if stall diagnostics didn't run.
-- ``panic`` (bool): kernel panic observed (derived from the ``nopanic``
-  score metric).
+  ``waitgraph.yaml``; ``null`` if stall diagnostics didn't run. No plugin in
+  this version writes ``waitgraph.yaml``, so this is currently always ``null``;
+  the key is kept so consumers have a stable schema.
+- ``panic`` (bool|null): kernel panic observed. ``True`` when one was seen,
+  ``False`` when the console was read and none was found, and ``null`` when the
+  check did not run -- there was no ``console.log`` to read, or the caller
+  scored with ``have_console=False`` (``core.show_output: true`` sends serial to
+  stdout *instead of* a log file, so the detector has nothing to read). A run
+  that stopped without panicking and a run whose panic detector never ran are
+  different facts and must not both report ``False``.
 - ``wallclock_s`` (float|null): wallclock duration of the emulation run,
   measured by the caller; ``null`` if unknown.
 - ``suggest`` (list): remediation suggestions. Always present (stable key
@@ -36,7 +49,11 @@ Schema (``schema_version`` 1)
   work lands.
 
 Fields sourced from optional artifacts distinguish "producer didn't run"
-(``null``) from "producer ran and found nothing" (``0`` / ``[]``).
+(``null``) from "producer ran and found nothing" (``0`` / ``[]``). That rule is
+the schema's, not a per-field courtesy: every field above obeys it. Schema 1
+stated the rule and then contradicted it two paragraphs earlier for ``crashes``
+and ``panic``, so both reported a negative finding when nothing had been
+measured.
 
 ``summary.json`` is written only for runs that completed and scored — outer
 loops must treat a missing ``summary.json`` as "run did not complete".
@@ -60,7 +77,7 @@ from .common import yaml
 logger = getColoredLogger("penguin.run_summary")
 
 SUMMARY_FILE = "summary.json"
-SUMMARY_SCHEMA_VERSION = 1
+SUMMARY_SCHEMA_VERSION = 2
 
 
 def _load_yaml(path):
@@ -119,10 +136,20 @@ def _load_binds(result_dir: str) -> list[dict]:
     return binds
 
 
-def _load_crashes(result_dir: str) -> list:
-    """Read crash records from crashes.yaml (crash reporter) when present."""
-    data = _load_yaml(os.path.join(result_dir, "crashes.yaml"))
+def _load_crashes(result_dir: str):
+    """Read crash records from crashes.yaml (crash reporter) when present.
+
+    Returns None when the reporter didn't run, so consumers can tell that apart
+    from "ran and found no crashes" (``[]``). The distinction is not academic:
+    the reporter is off in most runs, so an unconditional ``[]`` reports
+    "nothing crashed" for runs where nothing was watching.
+    """
+    path = os.path.join(result_dir, "crashes.yaml")
+    if not os.path.isfile(path):
+        return None
+    data = _load_yaml(path)
     if data is None:
+        # Present but empty or unparseable: the reporter ran, so [] not null.
         return []
     # Written as {"crashes": [...]}; tolerate a bare list too.
     if isinstance(data, dict):
@@ -155,8 +182,28 @@ def _count_stalled_threads(result_dir: str):
     return 0
 
 
+def _panic_state(result_dir: str, scores: dict[str, int], have_console: bool | None):
+    """Resolve ``panic`` to True / False / None.
+
+    ``nopanic`` is 0 only if the detector positively matched, so that answer is
+    trusted first. A 1 is ambiguous -- it is the initial value as well as the
+    "read the console, found nothing" result -- so the question becomes whether
+    the check could have run at all.
+    """
+    if scores.get("nopanic", 1) == 0:
+        return True
+    if have_console is False:
+        return None
+    if not os.path.isfile(os.path.join(result_dir, "console.log")):
+        return None
+    return False
+
+
 def build_run_summary(
-    result_dir: str, scores: dict[str, int], wallclock_s: float | None = None
+    result_dir: str,
+    scores: dict[str, int],
+    wallclock_s: float | None = None,
+    have_console: bool | None = None,
 ) -> dict:
     """
     Aggregate a completed run's artifacts into the summary dict.
@@ -165,6 +212,11 @@ def build_run_summary(
     :param scores: Per-metric score dict from ``calculate_score`` (embedded
         verbatim; the total is derived from it, matching ``score.txt``).
     :param wallclock_s: Emulation wallclock seconds, if the caller measured it.
+    :param have_console: The same value the caller passed to
+        ``calculate_score``. Pass it: without it, a run scored with
+        ``have_console=False`` that happens to have a stale ``console.log``
+        reports ``panic: false`` for a check that never ran. ``None`` means
+        "unknown" and falls back to the console log's presence.
     :return: The summary dict (see module docstring for the schema).
     """
     return {
@@ -175,19 +227,24 @@ def build_run_summary(
         "crashes": _load_crashes(result_dir),
         "unmodeled_pseudofiles": _count_unmodeled_pseudofiles(result_dir),
         "stalled_threads": _count_stalled_threads(result_dir),
-        "panic": scores.get("nopanic", 1) == 0,
+        "panic": _panic_state(result_dir, scores, have_console),
         "wallclock_s": round(wallclock_s, 3) if wallclock_s is not None else None,
         "suggest": [],
     }
 
 
 def write_run_summary(
-    result_dir: str, scores: dict[str, int], wallclock_s: float | None = None
+    result_dir: str,
+    scores: dict[str, int],
+    wallclock_s: float | None = None,
+    have_console: bool | None = None,
 ) -> str:
     """
     Build and write ``summary.json`` into ``result_dir``. Returns its path.
     """
-    summary = build_run_summary(result_dir, scores, wallclock_s=wallclock_s)
+    summary = build_run_summary(
+        result_dir, scores, wallclock_s=wallclock_s, have_console=have_console
+    )
     path = os.path.join(result_dir, SUMMARY_FILE)
     with open(path, "w") as f:
         json.dump(summary, f, indent=2)
