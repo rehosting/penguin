@@ -696,6 +696,9 @@
               # way mk-image.nix runs it. Without it the tests see python's
               # "can't open file" exit 2, not a relocation result.
               ./nix/relocate-store.py
+              # test_run_teardown.py drives the wrapper's `down` against a
+              # fake container engine.
+              ./penguin
             ];
           };
         in

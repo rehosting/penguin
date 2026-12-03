@@ -232,7 +232,8 @@ penguin_run() {
                 echo "  --wrapper-help: this message"
                 echo ""
                 echo "Wrapper-handled commands:"
-                echo "  down (aka clean/teardown): Force-remove this project's container and its docker network, and reap"
+                echo "  down (aka clean/teardown): Stop this project's container (gracefully first, so the run writes its final"
+                echo "       result files; PENGUIN_STOP_TIMEOUT seconds, default 60), remove it and its docker network, and reap"
                 echo "       any dangling penguin networks (zero attached containers). Resolves the container via --name or the"
                 echo "       penguin.root label of the current directory. Idempotent. Use --name to target a specific container."
                 echo ""
@@ -945,7 +946,20 @@ penguin_run() {
             down_nets=$("$ENGINE" inspect "$down_name" \
                 --format '{{range $k,$v := .NetworkSettings.Networks}}{{println $k}}{{end}}' \
                 2>/dev/null | grep '^nw_' || true)
+            # Stop gracefully first: SIGTERM lets the run unload its plugins,
+            # which is when several result files (health_final.yaml,
+            # env_missing.yaml, ...) are written. rm -f alone kills it and
+            # they are lost. The container is --rm, so a stop usually removes
+            # it; rm -f then cleans up whatever is left.
+            local stop_timeout="${PENGUIN_STOP_TIMEOUT:-60}"
+            local removed=false
+            if "$ENGINE" stop -t "$stop_timeout" "$down_name" >/dev/null 2>&1; then
+                removed=true
+            fi
             if "$ENGINE" rm -f "$down_name" >/dev/null 2>&1; then
+                removed=true
+            fi
+            if $removed; then
                 echo "Removed container: $down_name"
             fi
             if [ -n "$down_nets" ]; then
