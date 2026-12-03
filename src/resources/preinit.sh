@@ -6,7 +6,14 @@
 # fork/exec through init.sh and the source.d helpers, and init.sh clears it at
 # the handoff into the firmware init so only the firmware is covered. With
 # core.analysis_scope: none the line is omitted and all shells report.
-/igloo/boot/busybox insmod /igloo/boot/igloo.ko
+# Everything below talks to the host through igloo.ko. If it did not load
+# (most often a kernel/driver mismatch: "invalid module format"), every later
+# step fails with errors that point elsewhere, so stop here and say why.
+if ! /igloo/boot/busybox insmod /igloo/boot/igloo.ko; then
+    echo "[IGLOO INIT] FATAL: igloo.ko failed to load (kernel/driver mismatch?). Last kernel messages:" >&2
+    /igloo/boot/busybox dmesg 2>/dev/null | /igloo/boot/busybox tail -n 8 >&2
+    exit 1
+fi
 # Penguin's internal env (ROOT_SHELL, igloo_init, IGLOO_*, ...) now arrives over
 # the portal instead of the kernel cmdline (which MIPS caps at 256 bytes).
 # Source it here so it lands in PID1's environment and propagates to
@@ -16,8 +23,7 @@ if [ -s /igloo/boot/igloo_env.sh ]; then
     . /igloo/boot/igloo_env.sh
 fi
 /igloo/boot/hyp_file_op get gen_live_image.sh /igloo/boot/gen_live_image.sh
-/igloo/boot/busybox sh /igloo/boot/gen_live_image.sh
-if [ $? -ne 0 ]; then
+if ! /igloo/boot/busybox sh /igloo/boot/gen_live_image.sh; then
     echo "[IGLOO INIT] ERROR: gen_live_image.sh failed. See /igloo/shared/host_files/live_image_guest.log for details." >&2
     exit 1
 fi
