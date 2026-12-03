@@ -1,0 +1,49 @@
+plugins:
+  syscall_strfilter_test: {}
+  verifier:
+    conditions:
+      strfilter_exact:
+        type: file_contains
+        file: syscall_strfilter.txt
+        string: "strfilter exact: passed"
+      strfilter_startswith:
+        type: file_contains
+        file: syscall_strfilter.txt
+        string: "strfilter startswith: passed"
+      strfilter_endswith:
+        type: file_contains
+        file: syscall_strfilter.txt
+        string: "strfilter endswith: passed"
+      strfilter_contains:
+        type: file_contains
+        file: syscall_strfilter.txt
+        string: "strfilter contains: passed"
+      strfilter_long_exact:
+        type: file_contains
+        file: syscall_strfilter.txt
+        string: "strfilter long exact: passed"
+      strfilter_long_endswith:
+        type: file_contains
+        file: syscall_strfilter.txt
+        string: "strfilter long endswith: passed"
+      strfilter_no_false_match:
+        type: file_not_contains
+        file: syscall_strfilter.txt
+        string: "unexpected match"
+
+static_files:
+  /tests/syscall_strfilter.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      # Each path is opened only to fire the syscall_strfilter_test hooks;
+      # none of the files exist.
+      BB=/igloo/utils/busybox
+      # should match
+      $BB cat /tmp/sf_exact /tmp/sf_prefix_abc /tmp/a.sf_sfx /tmp/a_sf_middle_b > /dev/null 2>&1
+      $BB cat /tmp/sf_long_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > /dev/null 2>&1
+      # must not match
+      $BB cat /tmp/sf_exac /tmp/sf_neg /tmp/x.sf_nsfx.no /tmp/sf_long_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > /dev/null 2>&1
+      echo "syscall_strfilter: done"
+      exit 0
+    mode: 73

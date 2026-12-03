@@ -14,6 +14,13 @@ plugins:
         type: file_contains
         file: anonfs_test.txt
         string: "MOCK_SOCKET_RECEIVED:6"
+      # Socket ops the Python model does not implement must fail with an
+      # error, not oops the kernel (igloo_driver fills proto_ops with
+      # sock_no_* stubs).
+      anonfs_sock_unsupported_ops:
+        type: file_contains
+        file: console.log
+        string: "/tests/anonfs_sock_ops.sh PASS"
 
 static_files:
   /tests/anonfs_test.sh:
@@ -86,4 +93,55 @@ static_files:
       os.close(fd_counter)
 
       print("anonfs stat tests pass")
+    mode: 73
+
+  /tests/anonfs_sock_ops.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      # Call socket ops MockSocket does not model on the Python-backed socket.
+      # Each must return an error (EOPNOTSUPP and friends) and the guest must
+      # survive. send_syscall parses numbers as hex; it knows "ioctl" by name,
+      # the socket calls are looked up per arch below.
+      set -u
+      BB=/igloo/utils/busybox
+      SC=/igloo/utils/send_syscall
+      case $($BB uname -m) in
+        armv*l)  getsockname=0x16f getpeername=0x170 setsockopt=0x126 getsockopt=0x127 listen=0x11c shutdown=0x125 accept=0x11d ;;
+        aarch64) getsockname=0xcc getpeername=0xcd setsockopt=0xd0 getsockopt=0xd1 listen=0xc9 shutdown=0xd2 accept=0xca ;;
+        x86_64)  getsockname=0x33 getpeername=0x34 setsockopt=0x36 getsockopt=0x37 listen=0x32 shutdown=0x30 accept=0x2b ;;
+        mips|mips64) # o32 numbers (test_target's mips userland is o32)
+                 getsockname=0x104c getpeername=0x104b setsockopt=0x1055 getsockopt=0x104d listen=0x104e shutdown=0x1056 accept=0x1048 ;;
+        *) echo "anonfs_sock_ops: no syscall table for $($BB uname -m), ioctl only"
+           getsockname= ;;
+      esac
+
+      # Opening the path makes the anonfs_test plugin hand back a socket fd.
+      exec 5<>/tmp/anon_sock
+      fail=0
+      call() {
+        out=$($SC "$@" 2>&1)
+        echo "$out" | $BB grep -q 'syscall returned -' || { echo "unexpected: $* -> $out"; fail=1; }
+        echo "$*: $(echo "$out" | $BB tail -n1)"
+      }
+      # TCGETS-style ioctl (what isatty() does) and a random command
+      call ioctl 5 0x5401 0
+      call ioctl 5 0x540d 0
+      if [ -n "$getsockname" ]; then
+        call $getsockname 5 0 0
+        call $getpeername 5 0 0
+        # level 6 = IPPROTO_TCP, so the call reaches proto_ops, not sock_setsockopt
+        call $setsockopt 5 6 1 0 0
+        call $getsockopt 5 6 1 0 0
+        call $listen 5 1
+        call $accept 5 0 0
+        call $shutdown 5 2
+      fi
+      exec 5>&-
+      if [ $fail -ne 0 ]; then
+        echo "anonfs_sock_ops: FAIL"
+        exit 1
+      fi
+      echo "anonfs_sock_ops: all unsupported ops returned errors"
+      exit 0
     mode: 73
