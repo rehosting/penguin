@@ -152,7 +152,8 @@ class Mem(Plugin):
         return 4096
 
     def write_bytes(self, addr: Union[int, Ptr], data: bytes,
-                    pid: Optional[int] = None) -> Generator[Any, Any, int]:
+                    pid: Optional[int] = None,
+                    verify: bool = False) -> Generator[Any, Any, int]:
         """
         Write bytes to guest memory.
 
@@ -166,11 +167,18 @@ class Mem(Plugin):
             Data to write.
         pid : int, optional
             Process ID for context.
+        verify : bool, optional
+            Read the range back after writing and compare. Default False. A
+            write that the guest acknowledged can still be invisible to the
+            process, for example when it landed in a page that is not the one
+            the process maps; this is how a caller finds out.
 
         Returns
         -------
         int
-            Number of bytes written.
+            Number of bytes written: ``len(data)`` on success, fewer when the
+            guest refused a chunk (the write stops there), and, with
+            ``verify``, the length of the prefix that reads back as written.
         """
         if isinstance(addr, Ptr):
             addr = addr.address
@@ -181,49 +189,75 @@ class Mem(Plugin):
 
         rsize = self._get_rsize()
         cpu = None
+        written = total_len
 
         # Handle single chunk (Fast Path)
         if total_len <= rsize:
+            done = False
             if self.try_panda:
                 if cpu is None:
                     cpu = self._get_cpu()
                 try:
                     addr_u = addr & self.addr_mask
                     self.write_bytes_panda(cpu, addr_u, data)
-                    return total_len
+                    done = True
                 except ValueError:
                     pass
-            yield PortalCmd(hop.HYPER_OP_WRITE, addr, total_len, pid, data)
-            return total_len
+            if not done:
+                # The portal sends False for a refused write (WRITE_FAIL).
+                ok = yield PortalCmd(hop.HYPER_OP_WRITE, addr, total_len, pid, data)
+                if ok is False:
+                    written = 0
+        else:
+            # Multi-chunk write
+            num_chunks = (total_len + rsize - 1) // rsize
 
-        # Multi-chunk write
-        num_chunks = (total_len + rsize - 1) // rsize
+            for i in range(num_chunks):
+                offset = i * rsize
+                chunk_addr = addr + offset
 
-        for i in range(num_chunks):
-            offset = i * rsize
-            chunk_addr = addr + offset
+                # Slicing memoryview is zero-copy
+                chunk_view = view[offset:offset + rsize]
+                chunk_len = len(chunk_view)
 
-            # Slicing memoryview is zero-copy
-            chunk_view = view[offset:offset + rsize]
-            chunk_len = len(chunk_view)
+                success = False
+                if self.try_panda:
+                    if cpu is None:
+                        cpu = self._get_cpu()
+                    try:
+                        addr_u = chunk_addr & self.addr_mask
+                        # ffi.new accepts memoryview/buffer protocol
+                        self.write_bytes_panda(cpu, addr_u, chunk_view)
+                        success = True
+                    except ValueError:
+                        pass
 
-            success = False
-            if self.try_panda:
-                if cpu is None:
-                    cpu = self._get_cpu()
-                try:
-                    addr_u = chunk_addr & self.addr_mask
-                    # ffi.new accepts memoryview/buffer protocol
-                    self.write_bytes_panda(cpu, addr_u, chunk_view)
-                    success = True
-                except ValueError:
-                    pass
+                if not success:
+                    # Convert view back to bytes for the portal command if needed
+                    ok = yield PortalCmd(hop.HYPER_OP_WRITE, chunk_addr, chunk_len, pid, chunk_view.tobytes())
+                    if ok is False:
+                        # Stop at the first refused chunk: the count returned
+                        # is then the contiguous prefix that was written.
+                        written = offset
+                        break
 
-            if not success:
-                # Convert view back to bytes for the portal command if needed
-                yield PortalCmd(hop.HYPER_OP_WRITE, chunk_addr, chunk_len, pid, chunk_view.tobytes())
+        if written and verify:
+            back = yield from self.read_bytes(addr, written, pid, required=True)
+            if back is None:
+                self.logger.warning(
+                    f"write_bytes: could not read back {written} bytes at {addr:#x} to verify the write")
+                return 0
+            if back != bytes(view[:written]):
+                same = next(i for i in range(written) if back[i] != view[i])
+                self.logger.warning(
+                    f"write_bytes: {written} bytes written at {addr:#x} but the "
+                    f"read-back differs from offset {same}")
+                written = same
 
-        return total_len
+        if written < total_len:
+            self.logger.warning(
+                f"write_bytes: wrote {written} of {total_len} bytes at {addr:#x}")
+        return written
 
     def write_bytes_panda(self, cpu, addr: Union[int, Ptr], data: bytes) -> None:
         '''
