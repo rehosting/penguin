@@ -6,6 +6,7 @@ into ``plugins.osi`` (out of scope for the cheap harness), but the decision
 logic they lean on — name extraction, allow/deny classification, and the
 modules.log writer — is plain host logic and is what we drive here.
 """
+import logging
 from pathlib import Path
 
 from penguin.testing import load_pyplugin
@@ -109,3 +110,78 @@ def test_finit_module_blocks_denied_module(tmp_path):
     lp.dispatch_syscall("finit_module", None, None, sc, 5, 0, 0, on_return=False)
     assert sc.skip_syscall is True and sc.retval == 0
     assert (tmp_path / "modules.log").read_text().splitlines() == ["/lib/evil.ko"]
+
+
+# --- outcome record and configurable result for blocked loads ----------------
+
+
+def _kmods_rows(tmp_path):
+    lines = (tmp_path / "kmods.csv").read_text().splitlines()
+    assert lines[0] == "path,action,retval,count"
+    return [line.split(",") for line in lines[1:]]
+
+
+def _finit(lp, osi, name):
+    osi._fd_name = name
+    sc = _Sys()
+    lp.dispatch_syscall("finit_module", None, None, sc, 5, 0, 0, on_return=False)
+    return sc
+
+
+def test_kmods_csv_records_what_happened_to_each_load(tmp_path):
+    osi = _OSI()
+    lp = load_pyplugin(str(KMODS), outdir=tmp_path,
+                       args={"allowlist": ["wireguard"], "denylist": ["evil"]},
+                       doubles={"osi": osi})
+    for name in ("/lib/wireguard.ko", "/lib/evil.ko", "/lib/foo.ko", "/lib/foo.ko"):
+        _finit(lp, osi, name)
+    assert _kmods_rows(tmp_path) == [
+        ["/lib/wireguard.ko", "allowed", "", "1"],
+        ["/lib/evil.ko", "denied", "0", "1"],
+        ["/lib/foo.ko", "faked", "0", "1"],
+        ["/lib/foo.ko", "faked", "0", "2"],
+    ]
+    # modules.log keeps its one-path-per-line format.
+    assert (tmp_path / "modules.log").read_text().splitlines() == [
+        "/lib/wireguard.ko", "/lib/evil.ko", "/lib/foo.ko", "/lib/foo.ko"]
+
+
+def test_blocked_and_denied_results_are_configurable(tmp_path):
+    osi = _OSI()
+    lp = load_pyplugin(str(KMODS), outdir=tmp_path,
+                       args={"denylist": ["evil"], "blocked_result": "ENODEV",
+                             "denied_result": "EPERM"},
+                       doubles={"osi": osi})
+    sc = _finit(lp, osi, "/lib/foo.ko")
+    assert sc.skip_syscall is True and sc.retval == -19   # -ENODEV
+    sc = _finit(lp, osi, "/lib/evil.ko")
+    assert sc.skip_syscall is True and sc.retval == -1    # -EPERM
+    assert [r[1:3] for r in _kmods_rows(tmp_path)] == [["faked", "-19"], ["denied", "-1"]]
+
+
+def test_init_module_uses_blocked_result(tmp_path):
+    osi = _OSI(args=["insmod", "/lib/modules/foo.ko"])
+    lp = load_pyplugin(str(KMODS), outdir=tmp_path,
+                       args={"blocked_result": "ENOENT"}, doubles={"osi": osi})
+    sc = _Sys()
+    lp.dispatch_syscall("init_module", None, None, sc, 0, 0, 0, on_return=False)
+    assert sc.skip_syscall is True and sc.retval == -2   # -ENOENT
+    assert _kmods_rows(tmp_path) == [["/lib/modules/foo.ko", "faked", "-2", "1"]]
+
+
+def test_repeated_blocked_load_warns(tmp_path):
+    osi = _OSI()
+    lp = load_pyplugin(str(KMODS), outdir=tmp_path, doubles={"osi": osi})
+    # Capture on the plugin's own logger: penguin loggers need not propagate.
+    records = []
+    handler = logging.Handler(logging.WARNING)
+    handler.emit = records.append
+    lp.plugin.logger.addHandler(handler)
+    try:
+        for _ in range(9):
+            _finit(lp, osi, "/lib/usb-host.ko")
+        assert not records
+        _finit(lp, osi, "/lib/usb-host.ko")
+    finally:
+        lp.plugin.logger.removeHandler(handler)
+    assert len(records) == 1 and "faked 10 times" in records[0].getMessage()

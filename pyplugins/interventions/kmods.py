@@ -59,16 +59,51 @@ Both lists can be used together. Denylist takes precedence over allowlist.
 Module names should not include the .ko extension or path.
 When quiet is set to true, only errors are logged; otherwise, info-level logs are shown (default).
 
+By default a blocked load (not on the allowlist, or on the denylist) is skipped
+and reported to the guest as a success. Firmware that loads a driver and then
+waits for its hardware can loop on that. To report a failure instead, set the
+result returned for blocked loads (``success``, ``ENODEV``, ``ENOENT`` or
+``EPERM``), separately for unlisted and for denied modules:
+
+.. code-block:: yaml
+
+    plugins:
+      kmods:
+        blocked_result: ENODEV
+        denied_result: EPERM
+
 Outputs
 -------
 
 - modules.log: List of all kernel modules that were attempted to be loaded
+- kmods.csv: One row per load attempt: module path, what happened (``allowed``,
+  ``faked`` or ``denied``), the result returned to the guest (empty when the
+  real syscall ran) and how many times that module
+  has been attempted so far, so a firmware retrying a load stands out.
 """
 
+import errno
 import logging
-from typing import Optional, List
+from collections import Counter
+from typing import Literal, Optional, List
 from pydantic import Field
 from penguin import plugins, Plugin, PluginArgs
+
+# What a blocked load returns to the guest. "success" keeps the historical
+# behaviour (skip the load and report 0).
+BlockedResult = Literal["success", "ENODEV", "ENOENT", "EPERM"]
+_RESULT_RETVAL = {
+    "success": 0,
+    "ENODEV": -errno.ENODEV,
+    "ENOENT": -errno.ENOENT,
+    "EPERM": -errno.EPERM,
+}
+
+KMODS_CSV = "kmods.csv"
+KMODS_CSV_HEADER = "path,action,retval,count\n"
+# Warn when one module's blocked load has been attempted this many times
+# (and at every further power of ten).
+REPEAT_WARN_AT = 10
 
 
 class KmodTracker(Plugin):
@@ -95,6 +130,16 @@ class KmodTracker(Plugin):
         quiet: bool = Field(
             default=False, description="If true, only errors are logged."
         )
+        blocked_result: BlockedResult = Field(
+            default="success",
+            description="Result returned for a load that is not on the allowlist: "
+            "'success' (skip the load and report success) or an errno name.",
+        )
+        denied_result: BlockedResult = Field(
+            default="success",
+            description="Result returned for a load on the denylist: "
+            "'success' (skip the load and report success) or an errno name.",
+        )
 
     def __init__(self):
         """Initialize the KmodTracker plugin and load configuration."""
@@ -104,6 +149,13 @@ class KmodTracker(Plugin):
         self.denylist = self.get_arg("denylist") or []
         # Get quiet mode setting (defaults to False)
         self.quiet = self.get_arg("quiet") or False
+
+        self.blocked_retval = _RESULT_RETVAL[self.get_arg("blocked_result") or "success"]
+        self.denied_retval = _RESULT_RETVAL[self.get_arg("denied_result") or "success"]
+        # Attempts per module path, to spot firmware that retries a load.
+        self.attempts = Counter()
+        with open(self.get_arg("outdir") + "/" + KMODS_CSV, "w") as f:
+            f.write(KMODS_CSV_HEADER)
 
         # Set log level based on quiet mode
         if self.quiet:
@@ -180,6 +232,35 @@ class KmodTracker(Plugin):
         with open(self.get_arg("outdir") + "/modules.log", "a") as f:
             f.write(f"{kmod_path}\n")
 
+    def record_outcome(self, kmod_path: Optional[str], action: str,
+                       retval: Optional[int] = None) -> None:
+        """
+        Record what happened to a module load attempt in kmods.csv.
+
+        Args:
+            kmod_path: Path of the module, or None if it could not be determined.
+            action: "allowed", "faked" or "denied".
+            retval: The value returned to the guest when the load was skipped,
+                None when the real syscall ran.
+        """
+        path = kmod_path or ""
+        self.attempts[path] += 1
+        count = self.attempts[path]
+        with open(self.get_arg("outdir") + "/" + KMODS_CSV, "a") as f:
+            f.write(f"{path},{action},{'' if retval is None else retval},{count}\n")
+        if action != "allowed" and count >= REPEAT_WARN_AT and \
+                str(count).strip("0") == "1":
+            self.logger.warning(
+                f"Load of {path or 'an unknown module'} was {action} {count} times; "
+                "the firmware may be retrying it (see kmods.csv)")
+
+    def _block(self, syscall, kmod_path: Optional[str], denied: bool) -> None:
+        """Skip the load and return the configured result to the guest."""
+        retval = self.denied_retval if denied else self.blocked_retval
+        syscall.retval = retval
+        syscall.skip_syscall = True
+        self.record_outcome(kmod_path, "denied" if denied else "faked", retval)
+
     @plugins.syscalls.syscall("on_sys_init_module_enter")
     def init_module(self, regs, proto, syscall, module_image, size, param_values):
         """
@@ -235,18 +316,17 @@ class KmodTracker(Plugin):
         # Check if module is explicitly denied (denylist takes precedence)
         if kmod_path and self.is_denied(kmod_path):
             self.logger.info(f"Blocking denied module: {kmod_path}")
-            syscall.retval = 0
-            syscall.skip_syscall = True
+            self._block(syscall, kmod_path, denied=True)
             return
 
         # Check if module is in allowlist
         if kmod_path and self.is_allowed(kmod_path):
             self.logger.info(f"Allowing module from allowlist to load: {kmod_path}")
+            self.record_outcome(kmod_path, "allowed")
             return
 
-        # Block module loading by default (fake success)
-        syscall.retval = 0
-        syscall.skip_syscall = True
+        # Block module loading by default (blocked_result, success unless set)
+        self._block(syscall, kmod_path, denied=False)
 
     @plugins.syscalls.syscall("on_sys_finit_module_enter")
     def finit_module(self, regs, proto, syscall, fd, param_values, flags):
@@ -278,15 +358,14 @@ class KmodTracker(Plugin):
         # Check if module is explicitly denied (denylist takes precedence)
         if self.is_denied(fdname):
             self.logger.info(f"Blocking denied module: {fdname}")
-            syscall.skip_syscall = True
-            syscall.retval = 0
+            self._block(syscall, fdname, denied=True)
             return
 
         # Check if module is in allowlist
         if self.is_allowed(fdname):
             self.logger.info(f"Allowing module from allowlist to load: {fdname}")
+            self.record_outcome(fdname, "allowed")
             return
 
-        # Block module loading by default (fake success)
-        syscall.skip_syscall = True
-        syscall.retval = 0
+        # Block module loading by default (blocked_result, success unless set)
+        self._block(syscall, fdname, denied=False)
