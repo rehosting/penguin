@@ -11,6 +11,44 @@ from penguin.init_plugin import InitPlugin, cached_analysis
 
 logger = getColoredLogger("penguin.init.init_finder")
 
+_EXEC_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+
+# "start" as a whole word in the name: rc.start, rc_start, start, start.sh.
+# Not restart, startup or other words that merely contain it.
+_START_WORD = re.compile(r"(^|[\W_])start([\W_]|$)")
+# Helpers that have "start" as a word but are never an init.
+_START_HELPERS = ("start-stop-daemon",)
+
+
+def _resolve_in_root(fsroot: str, rel: str) -> str | None:
+    """
+    Resolve ``rel`` (a path inside the extracted filesystem) to a host path,
+    following symlinks *inside* ``fsroot``. An absolute link target is taken
+    relative to the firmware root, not the host's. Returns None for a dangling
+    link or a symlink loop.
+    """
+    path = rel.lstrip("/")
+    for _ in range(40):
+        full = os.path.join(fsroot, path)
+        if not os.path.islink(full):
+            return full if os.path.exists(full) else None
+        target = os.readlink(full)
+        if os.path.isabs(target):
+            path = target.lstrip("/")
+        else:
+            path = os.path.normpath(os.path.join(os.path.dirname(path), target))
+        if path.startswith(".."):
+            return None
+    return None
+
+
+def _is_executable_in_root(fsroot: str, rel: str) -> bool:
+    """True if ``rel`` is (or links, within ``fsroot``, to) an executable file."""
+    full = _resolve_in_root(fsroot, rel)
+    if full is None or not os.path.isfile(full):
+        return False
+    return bool(os.stat(full).st_mode & _EXEC_BITS)
+
 
 class InitFinder(InitPlugin):
     '''
@@ -80,12 +118,9 @@ class InitFinder(InitPlugin):
         # Remove entries longer than 32 characters.
         inits = [i for i in inits if len(i) <= 32]
 
-        # Final pass to ensure all inits are executable.
-        # Trim the first / in the path to ensure it's relative to our extract dir
-        inits = [
-            i for i in inits
-            if os.stat(os.path.join(filesystem_root_path, i[:1])).st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        ]
+        # Final pass to ensure all inits are executable, resolving symlinks
+        # inside the extracted filesystem rather than on the host.
+        inits = [i for i in inits if _is_executable_in_root(filesystem_root_path, i)]
 
         return inits
 
@@ -111,8 +146,9 @@ class InitFinder(InitPlugin):
         if any([x in name for x in ["init", "start"]]) and not any(
             [x in name for x in ["inittab", "telinit", "initd"]]
         ):
-            # If 'start' is in the name, ensure it's not part of "restart" or "startup".
-            if "start" in name and not re.search(r"[\W_\-\.]start[\W_\-\.]", name):
+            # If 'start' is in the name, it must be the word "start" (rc.start,
+            # start.sh), not part of "restart" or "startup".
+            if "start" in name and (not _START_WORD.search(name) or name in _START_HELPERS):
                 return False
 
             # Handle symlinks: make sure the link target exists.
@@ -133,11 +169,11 @@ class InitFinder(InitPlugin):
                 return False
 
             # Check if the file is executable.
-            if os.path.isfile(filepath) and os.stat(filepath).st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
+            if _is_executable_in_root(fsroot, os.path.relpath(filepath, fsroot)):
                 return True
 
         elif "rcS" in name:
-            if os.path.isfile(filepath) and os.stat(filepath).st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
+            if _is_executable_in_root(fsroot, os.path.relpath(filepath, fsroot)):
                 return True
 
         return False
