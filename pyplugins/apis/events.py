@@ -63,7 +63,6 @@ EVENTS = {
     102:                ('igloo_string_cmp',      (str,)),
     103:                ('igloo_getenv',          (str,)),
     104:                ('igloo_strstr',          (str, str)),
-    iconsts.IGLOO_IOCTL_ENOTTY: ('igloo_ioctl',           (str, int)),
     107:                ('igloo_nvram_get_miss',  (str,)),
     108:                ('igloo_nvram_get_hit',   (str,)),
     109:                ('igloo_nvram_set',       (str, str)),
@@ -76,7 +75,6 @@ EVENTS = {
     iconsts.IGLOO_IPV4_RELEASE: ('igloo_ipv4_release',    (str, int)),
     iconsts.IGLOO_IPV6_RELEASE: ('igloo_ipv6_release',    (str, int)),
     iconsts.IGLOO_HYP_UNAME:    ('igloo_uname',           (int, int)),
-    iconsts.IGLOO_HYP_ENOENT:   ('igloo_hyp_enoent',      (str,)),
     0xB335A535:         ('igloo_send_hypercall',  (None, int, int)),
     # crc32("busybox")
     0x8507FAE1: ('igloo_shell', (int, int, int)),
