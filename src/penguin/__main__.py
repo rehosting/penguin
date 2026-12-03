@@ -81,9 +81,28 @@ def _validate_project(proj_dir, config_path):
     return config
 
 
+def _warn_if_no_timeout(timeout, config):
+    """Say how a run without a timeout should be ended.
+
+    Several result files are written only when plugins unload at the end of a
+    run. A run with no timeout ends only when it is stopped, and a hard kill
+    skips that step. Returns True if it warned.
+    """
+    if timeout is not None or config.get("core", {}).get("timeout") is not None:
+        return False
+    logger.warning(
+        "No timeout set (core.timeout / --timeout): the run continues until it "
+        "is stopped. Stop it with Ctrl+C, `penguin down` or `docker stop` (not "
+        "a hard kill) so plugins unload and the final result files "
+        "(health_final.yaml, env_missing.yaml, ...) are written."
+    )
+    return True
+
+
 def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=False,
                     from_snapshot=None, ignore_saved_config=False):
     config = _validate_project(proj_dir, config_path)
+    _warn_if_no_timeout(timeout, config)
 
     # You already have a config, let's just run it. This is what happens
     # in each iterative run normally. Here we just do it directly.

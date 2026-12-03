@@ -725,6 +725,9 @@
               ./guest-utils/native/getrandom_probe.c
               ./.github/workflows/build.yaml
               ./nix/mk-native-helpers.nix
+              # test_run_teardown.py drives the wrapper's `down` against a
+              # fake container engine.
+              ./penguin
             ];
           };
           # Self-test for nix/check-built-against.nix, on synthetic manifests
