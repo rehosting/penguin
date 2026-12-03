@@ -235,7 +235,7 @@ On a divergence, the replay writes the differing RAM pages to `rr.log.diff/`.
 
 ### 2.8 Building the image
 
-This builds penguin branch `rr_kvm32` with the record/replay QEMU and the armel kernel:
+This builds penguin branch `kvm` with the record/replay QEMU and the armel kernel:
 
     nix build .#dockerImage \
       --override-input linux-builder 'git+file:///path/to/linux_builder?ref=kvm_arm32' \
@@ -255,7 +255,7 @@ This builds penguin branch `rr_kvm32` with the record/replay QEMU and the armel 
 - **QEMU** (qemu_builder branch `rr_kvm`):
   - patches `0013`–`0031` on QEMU 11.1;
   - the recorder `src/target/arm/kvm-rr.c`, the replayer `src/target/arm/tcg/rr-replay.c`, and the log format `src/target/arm/rr.h`.
-- **penguin** (branch `rr_kvm32`, on top of the 32-bit KVM support in `kvm_arm32`):
+- **penguin** (branch `kvm`, which combines the KVM work of `kvm_aarch64` and `kvm_arm32` with the record/replay branches `rr_kvm` and `rr_kvm32`):
 
   | Commit | Change |
   |---|---|
