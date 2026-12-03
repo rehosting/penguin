@@ -148,10 +148,15 @@ def handler(pt_regs, **ctx):
 
 The injection rules:
 
-- 1 extra positional arg -> `is_enter`
-- 2 extra positional args -> `is_enter`, `tgid_pid`
+- 1 extra positional arg without a default -> `is_enter`
+- 2 extra positional args without defaults -> `is_enter`, `tgid_pid`
 - Parameters explicitly named `is_enter` / `tgid_pid` are bound by name.
 - A `**kwargs` parameter receives `is_enter` and `tgid_pid`.
+- Any other parameter with a default keeps its default, so the closure idiom
+  `def handler(pt_regs, name=name)` works.
+- A handler with 3 or more extra parameters without defaults, or a
+  keyword-only parameter without a default that is not `is_enter` /
+  `tgid_pid`, is rejected with `TypeError` when it is registered.
 
 Handlers may be plain functions or generators (`yield from`) so they can perform portal memory reads.
 

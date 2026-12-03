@@ -105,12 +105,35 @@ If True, do not raise an error if the symbol is not found.
 
 ### Handler Function Signature
 
+The handler always receives `pt_regs` as its first argument. Additional context can be requested by declaring extra parameters:
+
 ```python
 def handler(pt_regs):
     """
     pt_regs: Register state at probe point (see below)
     """
+
+def handler(pt_regs, is_enter):
+    """is_enter: True on function entry, False on return."""
+
+def handler(pt_regs, is_enter, tgid_pid):
+    """tgid_pid: (tgid << 32) | tid for the triggering task."""
+
+def handler(pt_regs, **ctx):
+    """ctx contains is_enter and tgid_pid."""
 ```
+
+The injection rules:
+
+- 1 extra positional arg without a default -> `is_enter`
+- 2 extra positional args without defaults -> `is_enter`, `tgid_pid`
+- Parameters explicitly named `is_enter` / `tgid_pid` are bound by name.
+- A `**kwargs` parameter receives `is_enter` and `tgid_pid`.
+- Any other parameter with a default keeps its default, so the closure idiom
+  `def handler(pt_regs, name=name)` works.
+- A handler with 3 or more extra parameters without defaults, or a
+  keyword-only parameter without a default that is not `is_enter` /
+  `tgid_pid`, is rejected with `TypeError` when it is registered.
 
 ## pt_regs Object
 
