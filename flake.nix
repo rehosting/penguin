@@ -87,9 +87,11 @@
   # against the kernel DERIVATIONS this flake stages rather than an unpacked
   # kernel-devel tarball, so a mismatched pair is not expressible.
   #
-  # Check that by content, not by version number, whenever this line moves: the
-  # release's `kernels/BUILT_AGAINST.txt` must record the linux_builder commit
-  # pinned above and the kernel store paths this flake resolves. v0.0.99's is
+  # Checked by content, not by version number: the release's
+  # `kernels/BUILT_AGAINST.txt` must record the kernel store paths this flake
+  # resolves from the linux-builder pin above. nix/check-built-against.nix
+  # enforces that at evaluation time, so a mismatched pair fails `nix build` /
+  # `nix flake check` instead of shipping an image whose insmod fails. v0.0.99's is
   # byte-identical to v0.0.98's -- linux_builder b87fad4, which is the v4.0.1
   # tag -- so this bump moves the driver module and nothing about the kernels.
   inputs.igloo-driver = {
@@ -209,6 +211,19 @@
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
       pkgsFor = system: import nixpkgs { inherit system; };
+
+      # The (kernel, module) lockstep invariant, checked at evaluation time:
+      # igloo-driver unchanged when its BUILT_AGAINST.txt names the kernel store
+      # paths linux-builder stages here, an evaluation error otherwise. Everything
+      # below consumes the driver through this value (the image's igloo_static
+      # and the unit tests' ISF), so a mismatched pair cannot build. See
+      # nix/check-built-against.nix. linux_builder only evaluates its cells for
+      # x86_64-linux, so that package set is the one compared on every system.
+      iglooDriverChecked = import ./nix/check-built-against.nix {
+        inherit (nixpkgs) lib;
+        inherit igloo-driver;
+        linuxBuilderPackages = linux-builder.packages.x86_64-linux;
+      };
     in
     {
       packages = forAllSystems (
@@ -439,10 +454,10 @@
           ];
 
           iglooStatic = import ./nix/mk-igloo-static.nix {
+            igloo-driver = iglooDriverChecked;
             inherit
               pkgs
               kernels
-              igloo-driver
               penguin-tools
               toolDists
               libnvram
@@ -683,7 +698,7 @@
           # (the tarball's single top-level dir is stripped by the nix fetcher).
           # Keep the kver/arch in sync with _ISF_KVER/_ISF_ARCH in
           # src/penguin/testing/harness.py.
-          iglooKoIsf = "${igloo-driver}/6.13/igloo.ko.armel.json.xz";
+          iglooKoIsf = "${iglooDriverChecked}/6.13/igloo.ko.armel.json.xz";
           # conftest.py puts the repo root on sys.path so tests can
           # `import pyplugins.<...>`; pyplugins/ is deliberately not packaged.
           testTree = pkgs.lib.fileset.toSource {
@@ -698,8 +713,56 @@
               ./nix/relocate-store.py
             ];
           };
+          # Self-test for nix/check-built-against.nix, on synthetic manifests
+          # (no build, no download): a matching manifest must pass the driver
+          # through, and each kind of mismatch must fail evaluation. Evaluating
+          # this check fails if the lockstep check ever stops catching them.
+          builtAgainstCases =
+            let
+              lbPkgs = {
+                "kernel-4.10-armel".outPath = "/nix/store/aaaa-igloo-kernel-4.10-armel";
+                "kernel-6.13-arm64".outPath = "/nix/store/bbbb-igloo-kernel-6.13-arm64";
+                "kernels".outPath = "/nix/store/cccc-igloo-kernels"; # not a cell
+              };
+              header = "Built by igloo_driver's nix path against linux_builder.\n\nlinux_builder: 0123456789abcdef0123456789abcdef01234567\n\n";
+              run =
+                manifest:
+                builtins.tryEval (
+                  import ./nix/check-built-against.nix {
+                    inherit (pkgs) lib;
+                    igloo-driver = "/nix/store/dddd-driver";
+                    linuxBuilderPackages = lbPkgs;
+                    inherit manifest;
+                  }
+                );
+              cases = {
+                match = run (header + "  4.10/armel\t/nix/store/aaaa-igloo-kernel-4.10-armel\n  6.13/arm64\t/nix/store/bbbb-igloo-kernel-6.13-arm64\n");
+                wrongKernel = run (header + "  4.10/armel\t/nix/store/zzzz-igloo-kernel-4.10-armel\n  6.13/arm64\t/nix/store/bbbb-igloo-kernel-6.13-arm64\n");
+                missingModule = run (header + "  4.10/armel\t/nix/store/aaaa-igloo-kernel-4.10-armel\n");
+                extraModule = run (header + "  4.10/armel\t/nix/store/aaaa-igloo-kernel-4.10-armel\n  6.13/arm64\t/nix/store/bbbb-igloo-kernel-6.13-arm64\n  6.13/riscv64\t/nix/store/eeee-igloo-kernel-6.13-riscv64\n");
+                noCells = run "BUILT_AGAINST.txt with no cell lines\n";
+              };
+            in
+            assert cases.match.success && cases.match.value == "/nix/store/dddd-driver";
+            assert !cases.wrongKernel.success;
+            assert !cases.missingModule.success;
+            assert !cases.extraModule.success;
+            assert !cases.noCells.success;
+            "match passes; wrongKernel, missingModule, extraModule, noCells fail";
         in
         {
+          # Evaluating this derivation evaluates the asserts above, and its
+          # build also forces the real check on the pinned pair.
+          built-against-check = pkgs.runCommand "penguin-built-against-check"
+            {
+              cases = builtAgainstCases;
+              pinnedPair = "${iglooDriverChecked}";
+            }
+            ''
+              echo "self-test: $cases" > $out
+              echo "pinned igloo-driver agrees with linux-builder: $pinnedPair" >> $out
+            '';
+
           unit-tests = pkgs.runCommand "penguin-unit-tests"
             {
               nativeBuildInputs = [ testPythonEnv ];
