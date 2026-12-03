@@ -112,3 +112,18 @@ def test_run_on_bind_finishing_does_not_cut_off_a_fetch(tmp_path, manager):
         release.set()
 
     assert ended_after(manager, 5) == 1
+
+
+def test_unload_runs_uninit_once(manager):
+    # unload_all() is reached from several shutdown paths in one run; each
+    # plugin's uninit() must still run only once.
+    calls = []
+
+    class P(plugin_manager.Plugin):
+        def uninit(self):
+            calls.append(self)
+
+    p = P.__new__(P)
+    manager.unload(p)
+    manager.unload(p)
+    assert calls == [p]

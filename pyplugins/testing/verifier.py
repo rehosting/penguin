@@ -268,6 +268,13 @@ class Verifier(Plugin):
     def uninit(self):
         if hasattr(self, "shutdown_event"):
             self.shutdown_event.set()
+        # Write the verdict once. A second call evaluates whatever is left at
+        # the very end of teardown and must not replace the result already
+        # written (a failure overwritten by a vacuous pass is a false green).
+        if getattr(self, "_verdict_written", False):
+            self.logger.debug("Verifier already wrote its result; not re-evaluating")
+            return
+        self._verdict_written = True
         self.logger.info("Running verifier")
         test_cases, results = self.check_test_cases()
 

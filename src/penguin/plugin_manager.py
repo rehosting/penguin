@@ -999,6 +999,8 @@ class IGLOOPluginManager:
         self.plugins: Dict[str, Plugin] = {}
         self._plugin_name_map: Dict[str, Plugin] = {}  # Lowercase name -> instance
         self._work_lock = threading.Lock()
+        # Guards the once-only uninit in unload().
+        self._uninit_lock = threading.Lock()
         self._pending_work: List[PendingWork] = []
         self._shutdown_thread: Optional[threading.Thread] = None
 
@@ -1296,7 +1298,16 @@ class IGLOOPluginManager:
             raise ValueError(
                 f"Unload expects a name of a loaded pyplugin or a Plugin instance. Got {pluginclass} with plugin list: {self.plugins}")
 
-        # Call uninit method if it's present
+        # Call uninit method if it's present, at most once per plugin. A run
+        # reaches unload_all() from several places (the timeout thread or
+        # SIGUSR1 handler, PANDA's pre-shutdown callback, and the run loop's
+        # finally), and plugin uninit() is not written to run twice: the
+        # verifier, for one, re-evaluated with nothing left to check and
+        # overwrote a failing result with a pass.
+        with self._uninit_lock:
+            if getattr(pluginclass, "_penguin_uninit_called", False):
+                return
+            pluginclass._penguin_uninit_called = True
         if callable(getattr(pluginclass, "uninit", None)):
             pluginclass.uninit()
 
