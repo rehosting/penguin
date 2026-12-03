@@ -187,6 +187,16 @@ def _error_for(cfg):
     raise AssertionError("expected ValidationError")
 
 
+def test_periodic_poll_rejects_zero_interval():
+    def cfg(interval):
+        return base_config(pseudofiles={"/dev/hb": {
+            "read": {"model": "zero"},
+            "poll": {"model": "periodic", "interval_ms": interval}}})
+    structure.Main(**cfg(1))
+    err = _error_for(cfg(0))
+    assert "interval_ms" in str(err)
+
+
 def test_friendly_error_bad_literal_lists_allowed_values():
     cfg = base_config(core=dict(version=2, arch="sparc"))
     msg = format_validation_error(_error_for(cfg))

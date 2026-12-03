@@ -1013,6 +1013,9 @@ Poll = _union(
                 ("interval_ms", int, Field(
                     title="Heartbeat interval (guest milliseconds)",
                     default=1000,
+                    # 0 would re-arm the driver timer with no delay: a busy
+                    # loop instead of a heartbeat.
+                    ge=1,
                 )),
             ),
         ),
