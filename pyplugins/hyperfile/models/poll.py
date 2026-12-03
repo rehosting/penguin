@@ -63,6 +63,10 @@ class PollPeriodic:
 
     def __init__(self, *, interval_ms: int = 1000, **kwargs):
         self.POLL_INTERVAL_MS = int(interval_ms)
+        if self.POLL_INTERVAL_MS < 1:
+            # The config schema rejects this too; this covers models built
+            # in code. 0 would make the heartbeat a busy loop.
+            raise ValueError(f"poll: periodic needs interval_ms >= 1, got {interval_ms}")
         super().__init__(**kwargs)
 
     def poll(self, ptregs: PtRegsWrapper, file: FilePtr, poll_table_struct: PollTablePtr):

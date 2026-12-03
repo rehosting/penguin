@@ -167,6 +167,12 @@ def test_dev_node_periodic_poll_defaults_interval(pf):
     assert inst.POLL_INTERVAL_MS == 1000
 
 
+def test_periodic_poll_model_rejects_zero_interval(pf):
+    PollPeriodic = pf._resolve_mixin("poll", {"model": "periodic"})
+    with pytest.raises(ValueError, match="interval_ms"):
+        PollPeriodic(interval_ms=0)
+
+
 def test_proc_node_has_no_dev_only_fallbacks(pf):
     from importlib import import_module
     ProcFile = import_module("hyperfile.models.base").ProcFile
