@@ -9,10 +9,10 @@ from hyper.consts import igloo_hypercall_constants as iconsts
 from hyper.consts import portal_type
 from hyper.portal import PortalCmd
 from wrappers.ptregs_wrap import get_pt_regs_wrapper
+from wrappers.probe_signature import analyze_probe_signature
 import functools
 from collections import defaultdict
 from hyper.consts import HYPER_OP as hop
-import inspect
 
 __all__ = [
     "Kprobes"
@@ -89,104 +89,11 @@ class Kprobes(Plugin):
 
     def _analyze_signature(self, func):
         """
-        Analyze signature to determine argument injection based on "sugar" rules.
-
-        Context Indices:
-        0: is_enter (bool)
-        1: tgid_pid (u64)
-        2: cpu (Any)
-
-        Rules:
-        - Kwargs matching 'is_enter', 'tgid_pid'are explicitly bound.
-        - If **kwargs exists, all context is passed.
-        - Remaining Positional Args logic:
-          - 1 arg:  (is_enter)
-          - 2 args: (is_enter, tgid_pid)
+        Decide which context values (is_enter, tgid_pid) the callback gets
+        after regs. See wrappers.probe_signature for the accepted forms;
+        raises TypeError for a callback that cannot be filled.
         """
-        try:
-            sig = inspect.signature(func)
-            params = list(sig.parameters.values())
-        except Exception:
-            return [], {}
-
-        # Skip 'self' if method
-        if params and params[0].name == 'self':
-            params = params[1:]
-
-        # Skip 'regs' (always first)
-        if params:
-            params = params[1:]
-
-        pos_indices = []
-        kw_indices = {}
-
-        # Context Mapping
-        CTX_ENTER = 0
-        CTX_TGID_PID = 1
-
-        # Temporary list of positionals to assign standard meanings to
-        positional_candidates = []
-        # Pre-identify parameter names to avoid double-injection
-        param_names = {p.name for p in params}
-
-        for p in params:
-            if p.kind == p.VAR_KEYWORD:
-                # ONLY inject if the context names aren't already explicitly handled
-                if 'is_enter' not in param_names:
-                    kw_indices['is_enter'] = CTX_ENTER
-                if 'tgid_pid' not in param_names:
-                    kw_indices['tgid_pid'] = CTX_TGID_PID
-                continue
-
-            if p.kind == p.VAR_POSITIONAL:
-                continue
-
-            # Explicit Name Matching
-            mapped_idx = -1
-            if p.name == 'is_enter':
-                mapped_idx = CTX_ENTER
-            elif p.name == 'tgid_pid':
-                mapped_idx = CTX_TGID_PID
-
-            if mapped_idx != -1:
-                # Explicit match found
-                if p.kind == p.KEYWORD_ONLY:
-                    kw_indices[p.name] = mapped_idx
-                else:
-                    # It's positional-capable, but we treated it by name.
-                    # We add it to positionals list but pre-filled.
-                    # Actually, simplistic approach: explicit names are satisfied.
-                    # We just need to handle the "unnamed" positionals.
-                    pos_indices.append(mapped_idx)
-            else:
-                # Candidate for Sugar assignment
-                if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
-                    # Store index in pos_indices to patch later
-                    positional_candidates.append(len(pos_indices))
-                    pos_indices.append(None)  # Placeholder
-
-        # Apply Sugar Rules to unnamed positionals
-        count = len(positional_candidates)
-
-        if count == 1:
-            # 1 Arg -> is_enter
-            idx = positional_candidates[0]
-            pos_indices[idx] = CTX_ENTER
-        elif count == 2:
-            # 2 Args -> is_enter, tgid_pid
-            idx0 = positional_candidates[0]
-            idx1 = positional_candidates[1]
-            pos_indices[idx0] = CTX_ENTER
-            pos_indices[idx1] = CTX_TGID_PID
-        else:
-            # Fallback: fill with None or maybe assume is_enter, tgid_pid order?
-            # For now, safe default is None to avoid injection errors
-            pass
-
-        # Clean up any None entries (shouldn't happen with valid logic above unless >2 positionals)
-        pos_indices = [x if x is not None else -1 for x in pos_indices]
-
-        return pos_indices, kw_indices
+        return analyze_probe_signature(func)
 
     def _kprobe_event(self, cpu: Any, is_enter: bool) -> Any:
         arg = self.panda.arch.get_arg(cpu, 2, convention="syscall")
@@ -430,6 +337,9 @@ class Kprobes(Plugin):
                 def wrapper(*args, **kwargs):
                     return func(*args, **kwargs)
                 wrapper._original_func = func
+                # Reject a signature that cannot be filled now, where the
+                # caller sees it, rather than calling it with None later.
+                self._analyze_signature(func)
 
                 is_method = hasattr(func, '__self__') or (
                     hasattr(func, '__qualname__')
