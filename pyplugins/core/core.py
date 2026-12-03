@@ -102,6 +102,8 @@ class Core(Plugin):
                 raise ValueError(f"[core] Missing required argument: {arg}")
 
         self.outdir = self.get_arg("outdir")
+        self._graceful_lock = threading.Lock()
+        self._graceful_started = False
         self.pending_procname = None
         self.pending_sin_addr = None
 
@@ -229,6 +231,10 @@ class Core(Plugin):
                               Dumper=common.CoreDumper))
 
         signal.signal(signal.SIGUSR1, self.graceful_shutdown)
+        # A direct SIGTERM (e.g. to the emulation process itself) gets the same
+        # graceful path, so plugin uninit still writes the final result files.
+        signal.signal(signal.SIGTERM, self.graceful_shutdown)
+        self._start_signal_watcher()
 
         # Load the "timeout" plugin which is a misnomer - it's just going
         # to report the number of blocks executed at shutdown.
@@ -306,15 +312,58 @@ class Core(Plugin):
 
         self.panda.end_analysis()
 
+    def _start_signal_watcher(self) -> None:
+        """
+        Act on SIGUSR1 / SIGTERM from a helper thread.
+
+        Python runs signal handlers only on the main thread, between bytecodes.
+        Here the main thread sits inside the emulator's C main loop, so for a
+        guest that triggers no Python callbacks the handler would not run until
+        the emulation ended by other means, and a stop request did nothing.
+        set_wakeup_fd makes the interpreter's C-level handler write the signal
+        number to a pipe straight away; this thread reads it and runs the
+        graceful shutdown (as the timeout thread already does off the main
+        thread).
+        """
+        try:
+            r, w = os.pipe()
+            os.set_blocking(w, False)
+            signal.set_wakeup_fd(w, warn_on_full_buffer=False)
+        except (ValueError, OSError) as e:
+            # Not the main thread, or no pipe: the plain handlers still apply.
+            self.logger.debug(f"Signal watcher not started: {e}")
+            return
+
+        def watch():
+            while True:
+                try:
+                    data = os.read(r, 64)
+                except OSError:
+                    return
+                if not data:
+                    return
+                for signum in data:
+                    if signum in (signal.SIGUSR1, signal.SIGTERM):
+                        self.graceful_shutdown(signum, None)
+
+        threading.Thread(target=watch, name="core-signal-watcher", daemon=True).start()
+
     def graceful_shutdown(self, sig: int, frame) -> None:
         """
-        Handle SIGUSR1 for graceful shutdown.
+        Handle SIGUSR1 / SIGTERM for graceful shutdown.
+
+        Runs at most once: it can be reached both from the signal watcher
+        thread and, later, from the Python-level handler on the main thread.
 
         Args:
             sig (int): Signal number.
             frame: Current stack frame.
         """
-        self.logger.info("Caught SIGUSR1 - gracefully shutdown emulation")
+        with self._graceful_lock:
+            if self._graceful_started:
+                return
+            self._graceful_started = True
+        self.logger.info(f"Caught {signal.Signals(sig).name} - gracefully shutdown emulation")
         open(os.path.join(self.outdir, ".ran"), "w").close()
         plugins.unload_all()
         self.panda.end_analysis()

@@ -236,6 +236,36 @@ class PandaRunner:
             # installable from the main thread, so Ctrl+C escalation is skipped there.
             pass
 
+    def forward_sigterm_as_graceful_stop(self, p: subprocess.Popen) -> None:
+        """
+        Turn a SIGTERM to this process into a graceful stop of the run.
+
+        ``docker stop``, a harness timeout and ``penguin down`` all end a run
+        with SIGTERM to the container's main process -- this one. The emulation
+        child runs in its own session, so it never saw the signal: it was
+        killed later without unloading plugins, and every result file written
+        in a plugin's uninit (health_final.yaml, env_missing.yaml, the final
+        pseudofiles_failures.yaml, ...) was missing. Forward it as SIGUSR1,
+        which the core plugin already handles by unloading plugins and ending
+        the analysis, then let run() finish normally (scoring included).
+
+        :param p: Subprocess to stop.
+        :type p: subprocess.Popen
+        """
+        def handler(signum, frame):
+            if getattr(self, "_sigterm_forwarded", False):
+                self.logger.warning("SIGTERM received again; graceful stop already requested")
+                return
+            self._sigterm_forwarded = True
+            self.logger.warning("SIGTERM received, stopping the run gracefully (plugins unload, results are written)")
+            self._send_sigusr1(p.pid)
+        try:
+            signal.signal(signal.SIGTERM, handler)
+        except ValueError:
+            # Not the main thread (compose workers); the main thread's handler
+            # applies there.
+            pass
+
     def run(
         self,
         conf_yaml: str,
@@ -352,6 +382,7 @@ class PandaRunner:
             # Without stdout argument, the output will be printed to the console - great
             p = subprocess.Popen(cmd, preexec_fn=os.setsid, env=popen_env)
             self.catch_and_forward_sigint(p)
+            self.forward_sigterm_as_graceful_stop(p)
             p.wait(timeout=timeout_s + 10 if timeout_s else None)
         except subprocess.TimeoutExpired:
             self.logger.info(
