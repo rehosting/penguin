@@ -578,6 +578,14 @@ def get_kernel(conf: dict, proj_dir: str) -> str:
     for opt in options:
         kernels = glob(opt)
         if len(kernels) == 1:
+            # The several-kernels branch below honours core.kernel; this one
+            # used to return without looking at it, so a setting that matched
+            # nothing was silently ignored.
+            if kernel is not None and kernel not in kernels[0]:
+                logger.warning(
+                    f"core.kernel '{kernel}' does not match the only kernel "
+                    f"available for {q_config['arch']} ({kernels[0]}); "
+                    f"booting that kernel instead.")
             return kernels[0]
         elif len(kernels) != 0:
             # kernel can be a substring of the version
