@@ -131,7 +131,10 @@ are stored in `nvram.csv`
 This plugin detects and logs network binds by guest processes. The results
 are logged into `netbinds.csv` and include a `time` column indicating how
 many seconds after boot until the bind occurred, plus `state` and `closed_time`
-columns describing each socket's final lifecycle state:
+columns describing each socket's final lifecycle state. The `pid` column is the
+task that called `bind()`: for a daemon that binds from a worker thread this is
+the thread id, not the process id. The `tgid` column holds the process id when
+the guest driver reports it and is empty otherwise.
 
 - `listening` — announced and still bound.
 - `transient` — released within the announce window; not a working service.

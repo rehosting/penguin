@@ -82,6 +82,9 @@ Features
   directory (``netbinds.csv``, ``netbinds_summary.csv``). ``netbinds.csv``
   carries ``state`` and ``closed_time`` columns and is rewritten on unload with
   each socket's final state (including never-announced transient binds).
+  The ``pid`` column is the task that called bind(), which for a threaded
+  daemon is a thread id; ``tgid`` holds the process id when the driver
+  reports it and is empty otherwise.
 - Logs every open/flap/transient/close transition to ``netbind_events.csv`` and
   writes a per-socket lifecycle summary to ``netbinds_lifecycle.csv`` on unload.
 - Publishes 'on_bind' events for other plugins (such as VPN, Nmap, FetchWeb)
@@ -135,11 +138,19 @@ SUMMARY_BINDS_FILE = "netbinds_summary.csv"
 EVENTS_FILE = "netbind_events.csv"
 LIFECYCLE_FILE = "netbinds_lifecycle.csv"
 
-BINDS_HEADER = "procname,ipvn,domain,guest_ip,guest_port,pid,time,state,closed_time\n"
+# ``pid`` is the id of the task that called bind(): for a threaded daemon that
+# is a thread id, not the process id. ``tgid`` is the process (thread group)
+# id when the driver reports it ("port:pid:tgid"), and empty otherwise.
+BINDS_HEADER = "procname,ipvn,domain,guest_ip,guest_port,pid,time,state,closed_time,tgid\n"
 
 DEFAULT_ANNOUNCE_DEBOUNCE_S = 2.0
 DEFAULT_DEBOUNCE_PERIOD = 2.0
 DEFAULT_TRANSIENT_THRESHOLD = 3
+
+
+def _csv_id(value) -> str:
+    """An optional id as a CSV field: empty when unknown."""
+    return "" if value is None else str(value)
 
 
 class NetBinds(Plugin):
@@ -208,7 +219,7 @@ class NetBinds(Plugin):
             f.write("n_procs,n_sockets,bound_www,time\n")
 
         with open(join(self.outdir, EVENTS_FILE), "w") as f:
-            f.write("event,procname,ipvn,domain,guest_ip,guest_port,pid,time\n")
+            f.write("event,procname,ipvn,domain,guest_ip,guest_port,pid,time,tgid\n")
 
         plugins.subscribe(plugins.Events, "igloo_ipv4_bind", self.on_ipv4_bind)
         plugins.subscribe(plugins.Events, "igloo_ipv6_bind", self.on_ipv6_bind)
@@ -317,7 +328,9 @@ class NetBinds(Plugin):
             procname: The name of the process that performed the bind.
             is_ipv4: Boolean indicating if this is an IPv4 bind.
             is_stream: Boolean indicating if this is a stream (TCP) bind.
-            port_pid: "port:pid" string, port in network byte order.
+            port_pid: "port:pid" or "port:pid:tgid" string, port in network
+                byte order. pid is the binding task (a thread id for a
+                threaded daemon); tgid, when present, is its process id.
             sin_addr: The IP address being bound, in network byte order.
         """
         now = time.time()
@@ -327,12 +340,15 @@ class NetBinds(Plugin):
         time_delta = now - self.start_time
 
         try:
-            port_str, pid_str = port_pid.split(":")
+            fields = port_pid.split(":")
+            if len(fields) not in (2, 3):
+                raise ValueError(port_pid)
             # Ensure port is only 16 bits
-            port = int(port_str) & 0xFFFF
-            pid = int(pid_str)
+            port = int(fields[0]) & 0xFFFF
+            pid = int(fields[1])
+            tgid = int(fields[2]) if len(fields) == 3 else None
         except ValueError:
-            raise ValueError(f"Invalid port_pid format: {port_pid}. Expected format 'port:pid'.")
+            raise ValueError(f"Invalid port_pid format: {port_pid}. Expected format 'port:pid[:tgid]'.")
 
         # Convert to little endian if necessary
         if is_le:
@@ -351,7 +367,7 @@ class NetBinds(Plugin):
                     sin_addr = struct.pack("<IIII", *(struct.unpack(">IIII", sin_addr)))
                 ip = f"[{socket.inet_ntop(socket.AF_INET6, sin_addr)}]"
 
-        self.record_open(now, time_delta, procname, ipvn, sock_type, ip, port, pid)
+        self.record_open(now, time_delta, procname, ipvn, sock_type, ip, port, pid, tgid)
 
     @staticmethod
     def _norm_ip(ip) -> str:
@@ -368,7 +384,8 @@ class NetBinds(Plugin):
         with open(join(self.outdir, EVENTS_FILE), "a") as f:
             f.write(
                 f"{event},{rec['procname']},{rec['ipvn']},{rec['sock_type']},"
-                f"{rec['ip']},{rec['port']},{rec['pid']},{time_delta:.3f}\n"
+                f"{rec['ip']},{rec['port']},{rec['pid']},{time_delta:.3f},"
+                f"{_csv_id(rec.get('tgid'))}\n"
             )
 
     def _sweep_pending_closes(self, now) -> None:
@@ -469,10 +486,12 @@ class NetBinds(Plugin):
 
         # Log details to disk
         self.report_bind_info(time_delta, rec["procname"], rec["ipvn"],
-                              rec["sock_type"], rec["ip"], rec["port"], rec["pid"])
+                              rec["sock_type"], rec["ip"], rec["port"], rec["pid"],
+                              rec.get("tgid"))
         self.bind_rows.append({
             "procname": rec["procname"], "ipvn": rec["ipvn"], "sock_type": rec["sock_type"],
-            "ip": rec["ip"], "port": rec["port"], "pid": rec["pid"], "time": time_delta,
+            "ip": rec["ip"], "port": rec["port"], "pid": rec["pid"], "tgid": rec.get("tgid"),
+            "time": time_delta,
             "key": self._socket_key(rec["ipvn"], rec["sock_type"], rec["ip"], rec["port"]),
         })
         return (rec["sock_type"], rec["ipvn"], rec["ip"], rec["port"], rec["procname"])
@@ -493,7 +512,8 @@ class NetBinds(Plugin):
                 self.logger.info("Shutting down emulation due to bind on port 80")
                 self.plugins.request_shutdown(self, "bind on port 80")
 
-    def record_open(self, now, time_delta, procname, ipvn, sock_type, ip, port, pid) -> None:
+    def record_open(self, now, time_delta, procname, ipvn, sock_type, ip, port, pid,
+                    tgid=None) -> None:
         """
         Record a bind (open) in the socket lifecycle. New sockets are held in
         'pending' for the announce debounce; re-binds shortly after a close are
@@ -501,10 +521,11 @@ class NetBinds(Plugin):
         """
         with self._lock:
             announcements = self._record_open_locked(
-                now, time_delta, procname, ipvn, sock_type, ip, port, pid)
+                now, time_delta, procname, ipvn, sock_type, ip, port, pid, tgid)
         self._publish_announcements(announcements)
 
-    def _record_open_locked(self, now, time_delta, procname, ipvn, sock_type, ip, port, pid):
+    def _record_open_locked(self, now, time_delta, procname, ipvn, sock_type, ip, port, pid,
+                            tgid=None):
         """State-machine half of record_open; caller holds _lock. Returns the
         announcement payloads to publish once the lock is released."""
         self._sweep_pending_closes(now)
@@ -516,6 +537,7 @@ class NetBinds(Plugin):
             rec = {
                 "procname": procname,
                 "pid": pid,
+                "tgid": tgid,
                 "ipvn": ipvn,
                 "sock_type": sock_type,
                 "ip": ip,
@@ -545,6 +567,7 @@ class NetBinds(Plugin):
         # Refresh identity from the latest binder.
         rec["procname"] = procname
         rec["pid"] = pid
+        rec["tgid"] = tgid
         rec["ip"] = ip
 
         if rec["pending_close"] is not None:
@@ -648,6 +671,7 @@ class NetBinds(Plugin):
                         "IP": rec["ip"],
                         "Port": rec["port"],
                         "PID": rec["pid"],
+                        "TGID": rec.get("tgid"),
                         "Time": rec["first_open"],
                         "State": "transient" if rec["transient"] else rec["state"],
                         "Flaps": rec["flap_count"],
@@ -729,7 +753,8 @@ class NetBinds(Plugin):
         self._rewrite_binds_file()
         return announcements
 
-    def report_bind_info(self, time_delta, procname, ipvn, sock_type, ip, port, pid) -> None:
+    def report_bind_info(self, time_delta, procname, ipvn, sock_type, ip, port, pid,
+                         tgid=None) -> None:
         """
         Log bind details and summary statistics to disk. Called at announce
         time, so the row is written with state 'listening'; final states are
@@ -742,6 +767,8 @@ class NetBinds(Plugin):
             sock_type: The type of socket (TCP or UDP).
             ip: The IP address being bound.
             port: The port number being bound.
+            pid: The id of the task that bound (a thread id for threaded daemons).
+            tgid: Its process (thread group) id, or None if not reported.
         """
         # Collect summary stats at this time (unique processes, total binds, bound_www, time)
         n_sockets = 0
@@ -750,7 +777,8 @@ class NetBinds(Plugin):
 
         # Report this specific bind
         with open(join(self.outdir, BINDS_FILE), "a") as f:
-            f.write(f"{procname},{ipvn},{sock_type},{ip},{port},{pid},{time_delta:.3f},listening,\n")
+            f.write(f"{procname},{ipvn},{sock_type},{ip},{port},{pid},{time_delta:.3f},listening,,"
+                    f"{_csv_id(tgid)}\n")
 
         # Look through self.seen_binds, count unique procnames, total binds, and bound_www
         for data in self.seen_binds:
@@ -788,7 +816,8 @@ class NetBinds(Plugin):
                     closed_time = f"{rec['last_close']:.3f}"
                 f.write(
                     f"{row['procname']},{row['ipvn']},{row['sock_type']},{row['ip']},"
-                    f"{row['port']},{row['pid']},{row['time']:.3f},{state},{closed_time}\n"
+                    f"{row['port']},{row['pid']},{row['time']:.3f},{state},{closed_time},"
+                    f"{_csv_id(row.get('tgid'))}\n"
                 )
             for rec in self.sockets.values():
                 if rec["announced"]:
@@ -796,7 +825,8 @@ class NetBinds(Plugin):
                 closed_time = "" if rec["last_close"] is None else f"{rec['last_close']:.3f}"
                 f.write(
                     f"{rec['procname']},{rec['ipvn']},{rec['sock_type']},{rec['ip']},"
-                    f"{rec['port']},{rec['pid']},{rec['first_open']:.3f},{rec['state']},{closed_time}\n"
+                    f"{rec['port']},{rec['pid']},{rec['first_open']:.3f},{rec['state']},{closed_time},"
+                    f"{_csv_id(rec.get('tgid'))}\n"
                 )
         os.replace(tmp_path, join(self.outdir, BINDS_FILE))
 
@@ -844,7 +874,7 @@ class NetBinds(Plugin):
             with open(join(self.outdir, LIFECYCLE_FILE), "w") as f:
                 f.write(
                     "procname,ipvn,domain,guest_ip,guest_port,pid,state,transient,"
-                    "open_count,close_count,flap_count,first_open,last_close,total_uptime\n"
+                    "open_count,close_count,flap_count,first_open,last_close,total_uptime,tgid\n"
                 )
                 for rec in self.sockets.values():
                     last_close = "" if rec["last_close"] is None else f"{rec['last_close']:.3f}"
@@ -852,5 +882,6 @@ class NetBinds(Plugin):
                         f"{rec['procname']},{rec['ipvn']},{rec['sock_type']},{rec['ip']},"
                         f"{rec['port']},{rec['pid']},{rec['state']},{rec['transient']},"
                         f"{rec['open_count']},{rec['close_count']},{rec['flap_count']},"
-                        f"{rec['first_open']:.3f},{last_close},{rec['total_uptime']:.3f}\n"
+                        f"{rec['first_open']:.3f},{last_close},{rec['total_uptime']:.3f},"
+                        f"{_csv_id(rec.get('tgid'))}\n"
                     )

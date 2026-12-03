@@ -6,6 +6,7 @@ This is the proof that the harness subsumes the old per-file `sys.modules`
 stubbing: a plugin is loaded where it lives, fed events, and asserted on by the
 file it writes.
 """
+import csv
 import socket
 import textwrap
 from pathlib import Path
@@ -132,7 +133,7 @@ def test_netbinds_writes_bind_row(tmp_path):
     lp.dispatch("igloo_ipv4_bind", None, "80:123", True)   # port:pid, TCP
 
     rows = (tmp_path / "netbinds.csv").read_text().splitlines()
-    assert rows[0] == "procname,ipvn,domain,guest_ip,guest_port,pid,time,state,closed_time"
+    assert rows[0] == "procname,ipvn,domain,guest_ip,guest_port,pid,time,state,closed_time,tgid"
     fields = rows[1].split(",")
     assert fields[:6] == ["httpd", "4", "tcp", "0.0.0.0", "80", "123"]
     # Announced (survived the zero-length window) -> state listening, no close.
@@ -142,6 +143,22 @@ def test_netbinds_writes_bind_row(tmp_path):
     # The plugin published an on_bind event for downstream consumers (VPN/Nmap).
     on_binds = [p for p in lp.published if p[1] == "on_bind"]
     assert on_binds and on_binds[0][2] == ("tcp", 4, "0.0.0.0", 80, "httpd")
+
+
+def test_netbinds_records_tgid_when_reported(tmp_path):
+    # A worker thread (tid 124) of process 123 binds: pid stays the binding
+    # task's id, tgid names the process. Without a tgid field it is empty.
+    lp = _load_netbinds(tmp_path)
+    lp.dispatch("igloo_ipv4_setup", None, "httpd", 0)
+    lp.dispatch("igloo_ipv4_bind", None, "80:124:123", True)
+    lp.dispatch("igloo_ipv4_setup", None, "dnsd", 0)
+    lp.dispatch("igloo_ipv4_bind", None, "53:200", False)
+    lp.finalize()
+    for name in ("netbinds.csv", "netbind_events.csv", "netbinds_lifecycle.csv"):
+        rows = list(csv.DictReader((tmp_path / name).open()))
+        by_proc = {r["procname"]: r for r in rows}
+        assert (by_proc["httpd"]["pid"], by_proc["httpd"]["tgid"]) == ("124", "123"), name
+        assert (by_proc["dnsd"]["pid"], by_proc["dnsd"]["tgid"]) == ("200", ""), name
 
 
 def test_netbinds_dedupes_repeat_binds(tmp_path):
