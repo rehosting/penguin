@@ -30,7 +30,7 @@ def test_dwarffi_exposes_driver_types_not_just_enums(igloo_ko_isf):
     # "fuller": real driver structs resolve too, so type-reading plugins work
     kffi = RealKffi([igloo_ko_isf])
     assert kffi.get_type("portal_devfs_dir_req") is not None
-    assert kffi.get_type("hyperfs") is not None
+    assert kffi.get_type("portal_procfs_create_req") is not None
 
 
 def test_install_real_consts_builds_genuine_hyper_consts(igloo_ko_isf):

@@ -32,8 +32,6 @@ Exposed Enums
 - HYPER_OP
 - portal_type
 - igloo_hypercall_constants
-- hyperfs_ops
-- hyperfs_file_ops
 - value_filter_type
 
 Implementation Details
@@ -53,8 +51,6 @@ enum_names: list[str] = [
     "portal_type",
     "igloo_hypercall_constants",
     "igloo_base_hypercalls",
-    "hyperfs_ops",
-    "hyperfs_file_ops",
     "value_filter_type",
 ]
 
