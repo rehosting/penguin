@@ -535,7 +535,15 @@ class Portal(Plugin):
         HYPER_RESP_READ_OK = hop.HYPER_RESP_READ_OK
         HYPER_RESP_READ_NUM = hop.HYPER_RESP_READ_NUM
         HYPER_RESP_READ_PARTIAL = hop.HYPER_RESP_READ_PARTIAL
+        HYPER_RESP_WRITE_OK = hop.HYPER_RESP_WRITE_OK
+        HYPER_RESP_WRITE_FAIL = hop.HYPER_RESP_WRITE_FAIL
         HYPER_OP_NONE = hop.HYPER_OP_NONE
+        HYPER_OP_WRITE = hop.HYPER_OP_WRITE
+        # Regions whose last command was a HYPER_OP_WRITE. Their next response
+        # is sent into the generator as True (WRITE_OK) or False (WRITE_FAIL),
+        # so mem.write_bytes can tell a refused write from a done one. Other
+        # commands answered with WRITE_OK/FAIL keep receiving None.
+        pending_writes = set()
 
         @functools.wraps(f)
         def wrapper(*args, **kwargs):
@@ -560,10 +568,15 @@ class Portal(Plugin):
                 current_iter = fn_ret
                 in_op = None
                 new_iterator = True
+                pending_writes.discard(cpu_memregion)
             else:
                 op = get_reg(cpu, op_reg)
                 in_op = handle_input_state(cpum, op)
                 new_iterator = False
+                if pending_writes and cpu_memregion in pending_writes:
+                    pending_writes.discard(cpu_memregion)
+                    if op == HYPER_RESP_WRITE_OK or op == HYPER_RESP_WRITE_FAIL:
+                        in_op = (op, op == HYPER_RESP_WRITE_OK)
 
             try:
                 if not in_op:
@@ -573,6 +586,8 @@ class Portal(Plugin):
                 elif in_op[0] == HYPER_RESP_READ_NUM:
                     cmd = current_iter.send(in_op[1])
                 elif in_op[0] == HYPER_RESP_READ_PARTIAL:
+                    cmd = current_iter.send(in_op[1])
+                elif in_op[0] == HYPER_RESP_WRITE_OK or in_op[0] == HYPER_RESP_WRITE_FAIL:
                     cmd = current_iter.send(in_op[1])
                 else:
                     iterators[cpu_memregion] = None
@@ -589,6 +604,8 @@ class Portal(Plugin):
             if cmd.__class__.__name__ == "PortalCmd":
                 if not (new_iterator and cmd.op == HYPER_OP_NONE):
                     write_portalcmd(cpum, cmd)
+                if cmd.op == HYPER_OP_WRITE:
+                    pending_writes.add(cpu_memregion)
             elif isinstance(cmd, Exception):
                 write_portalcmd(cpum, PortalCmd.none())
                 raise cmd
