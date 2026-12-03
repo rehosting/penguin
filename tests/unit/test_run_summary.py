@@ -159,10 +159,12 @@ def test_summary_aggregates_real_netbinds_output(tmp_path):
         assert bind == expected
     assert len(summary["binds"]) == 2
 
-    assert summary["crashes"] == []
+    # No crashes.yaml and no console.log in this dir: neither producer ran, so
+    # both are null rather than a negative finding (schema 2).
+    assert summary["crashes"] is None
     assert summary["unmodeled_pseudofiles"] is None
     assert summary["stalled_threads"] is None
-    assert summary["panic"] is False
+    assert summary["panic"] is None
     assert summary["wallclock_s"] == 41.234
     assert summary["suggest"] == []
 
@@ -239,10 +241,11 @@ def test_missing_optional_artifacts(tmp_path):
     summary = build_run_summary(str(tmp_path), SCORES)
 
     assert summary["binds"] == []
-    assert summary["crashes"] == []
     # Absent producer -> null, distinguishable from "ran and found nothing".
+    assert summary["crashes"] is None
     assert summary["unmodeled_pseudofiles"] is None
     assert summary["stalled_threads"] is None
+    assert summary["panic"] is None
     assert summary["wallclock_s"] is None
 
 
@@ -258,7 +261,43 @@ def test_ranked_pseudofiles_failures_counts_paths(tmp_path):
     assert summary["unmodeled_pseudofiles"] == 2
 
 
+def test_empty_crashes_report_is_empty_list_not_null(tmp_path):
+    # The reporter ran and found nothing: [] -- distinguishable from absent.
+    (tmp_path / "crashes.yaml").write_text("crashes: []\n")
+    summary = build_run_summary(str(tmp_path), SCORES)
+    assert summary["crashes"] == []
+
+
+def test_corrupt_crashes_report_is_empty_list_not_null(tmp_path):
+    # Unparseable but present: the reporter ran, so it is not "didn't run".
+    (tmp_path / "crashes.yaml").write_text("{not valid: yaml: [")
+    summary = build_run_summary(str(tmp_path), SCORES)
+    assert summary["crashes"] == []
+
+
 def test_panic_derived_from_nopanic(tmp_path):
+    # nopanic=0 can only come from a positive match, so it is trusted even
+    # though this dir has no console.log to re-check.
     scores = dict(SCORES, nopanic=0)
     summary = build_run_summary(str(tmp_path), scores)
     assert summary["panic"] is True
+
+
+def test_panic_false_only_when_console_was_read(tmp_path):
+    (tmp_path / "console.log").write_text("Starting kernel ...\nno panic here\n")
+    summary = build_run_summary(str(tmp_path), SCORES)
+    assert summary["panic"] is False
+
+
+def test_panic_null_when_no_console_log(tmp_path):
+    # Nothing to read -> the check did not happen -> null, not False.
+    summary = build_run_summary(str(tmp_path), SCORES)
+    assert summary["panic"] is None
+
+
+def test_panic_null_when_scored_without_console(tmp_path):
+    # core.show_output: true. A stale console.log must not make this look like a
+    # check that ran -- the caller says it did not.
+    (tmp_path / "console.log").write_text("Kernel panic - not syncing: stale\n")
+    summary = build_run_summary(str(tmp_path), SCORES, have_console=False)
+    assert summary["panic"] is None

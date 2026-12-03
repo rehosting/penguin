@@ -142,10 +142,11 @@ def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=Fal
     # report_best_results(run_base, output_dir, os.path.dirname(output_dir))
 
     # But do calculate and report scores. Unlike multi-run mode, we'll write scores right into output dir instead of in parent
+    # One value, used twice: the scorer decides whether to look for a panic, and
+    # the summary needs to know whether that check actually happened.
+    have_console = not config["core"].get("show_output", False)
     try:
-        best_scores = calculate_score(
-            output_dir, have_console=not config["core"].get("show_output", False)
-        )
+        best_scores = calculate_score(output_dir, have_console=have_console)
     except RuntimeError as e:
         logger.error(f"Failed to calculate scores: {e}")
         return
@@ -158,7 +159,10 @@ def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=Fal
         f.write(f"{total_score:.02f}\n")
 
     try:
-        write_run_summary(output_dir, best_scores, wallclock_s=wallclock_s)
+        write_run_summary(
+            output_dir, best_scores, wallclock_s=wallclock_s,
+            have_console=have_console,
+        )
     except Exception as e:
         # Never let a summary failure (I/O or serialization) kill run teardown.
         logger.error(f"Failed to write summary.json: {e}")

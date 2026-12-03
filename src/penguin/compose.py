@@ -591,7 +591,11 @@ def _run_device(
         return {}
     if scores:
         try:
-            write_run_summary(device_out_dir, scores, wallclock_s=wallclock_s)
+            # calculate_score above used its have_console default (True);
+            # compose always writes a per-device console.log, so say so.
+            write_run_summary(
+                device_out_dir, scores, wallclock_s=wallclock_s, have_console=True,
+            )
         except Exception as e:
             logger.warning(f"Device '{device.name}': failed to write summary.json: {e}")
     return scores

@@ -26,6 +26,12 @@ from .common import yaml, CoreLoader
 
 logger = getColoredLogger("penguin.manager.calculate_score")
 
+# The three coverage categories (processes_run, modules_loaded, blocks_covered)
+# come from coverage.csv. Nothing in this version writes it (the coverage
+# plugin is a compat stub), so they are reported only when the file exists:
+# a 0 for a measurement that never happened reads as a real result.
+COVERAGE_CATEGORIES: tuple[str, ...] = ("processes_run", "modules_loaded", "blocks_covered")
+
 SCORE_CATEGORIES: list[str] = [
     "execs",
     "bound_sockets",
@@ -46,7 +52,9 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
 
     This function loads experiment results and computes a score based on
     various health and coverage metrics. It handles missing or corrupt files
-    gracefully by logging warnings and defaulting scores to 0.
+    gracefully by logging warnings and defaulting scores to 0. The coverage
+    categories (:data:`COVERAGE_CATEGORIES`) are left out when ``coverage.csv``
+    was not written, since nothing measured them.
 
     :param result_dir: Directory containing experiment results.
     :param have_console: Whether console output is available.
@@ -66,9 +74,7 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
     health_data = {}
     panic = False
     shell_cov = 0
-    processes_run = 0
-    modules_loaded = 0
-    blocks_covered = 0
+    coverage = None  # (processes_run, modules_loaded, blocks_covered) when measured
     blocked_signals = 0
 
     # Consistently use try/except for all file parsing.
@@ -144,9 +150,7 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
                         module_offset_pairs.add((module, offset))
                     else:
                         logger.warning(f"Skipping malformed row {i+1} in {coverage_csv_path}: {row}")
-            processes_run = len(processes)
-            modules_loaded = len(modules)
-            blocks_covered = len(module_offset_pairs)
+            coverage = (len(processes), len(modules), len(module_offset_pairs))
         except (IOError, csv.Error) as e:
             logger.error(f"Could not read or parse {coverage_csv_path}: {e}")
 
@@ -157,9 +161,7 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
         "execs": health_data.get("nexecs", 0),
         "bound_sockets": health_data.get("nbound_sockets", 0),
         "devices_accessed": health_data.get("nuniquedevs", 0),
-        "processes_run": processes_run,
-        "modules_loaded": modules_loaded,
-        "blocks_covered": blocks_covered,
+        **(dict(zip(COVERAGE_CATEGORIES, coverage)) if coverage is not None else {}),
         "script_lines_covered": shell_cov,
         "nopanic": 1 if not panic else 0,
         "blocked_signals": blocked_signals,  # Negative because we want to minimize!
