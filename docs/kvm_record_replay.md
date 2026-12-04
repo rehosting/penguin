@@ -151,6 +151,7 @@ This builds penguin branch `kvm` with the record/replay QEMU and the armel kerne
       --no-write-lock-file --accept-flake-config -o result-image
     docker load < result-image
 
+- The kernels are x86_64 builds, so on the aarch64 host they need a remote x86_64 builder: see [nix_remote_builder.md](nix_remote_builder.md).
 - When linux_builder changes, every kernel rebuilds. That takes about 2 hours with the remote x86_64 builder.
 - A QEMU or penguin change alone takes about 45 minutes.
 - For quicker QEMU iterations, build only `libqemu-kvm-aarch64.so` inside `nix develop 'git+file:///path/to/qemu_builder?ref=rr_kvm#penguin-qemu'` and mount it with `RR_KVM_LIB`, which takes about a minute.

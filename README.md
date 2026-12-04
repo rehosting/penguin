@@ -143,6 +143,7 @@ For additional help, you can run any of the `penguin` subcommands with a `--help
 * Config file documentation:  [docs/schema_doc.md](docs/schema_doc.md) - describes the configuration file format.
 * Testing pyplugins:          [docs/testing.md](docs/testing.md) - how to test a plugin's host-side logic with no guest boot.
 * Nix build:                  [docs/nix.md](docs/nix.md) - describes building the penguin image reproducibly from the Nix flake.
+* Nix remote builder:         [docs/nix_remote_builder.md](docs/nix_remote_builder.md) - setting up an x86_64 remote builder for building the image on an aarch64 host.
 * KVM record/replay:          [docs/kvm_record_replay.md](docs/kvm_record_replay.md) - how recording on KVM and replaying on TCG works, how to use it, and the changes behind it.
 
 ## Disclaimer

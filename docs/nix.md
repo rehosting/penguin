@@ -21,6 +21,10 @@ with `apt` + `pip` + release downloads.
 A cold build with no cache hits is expensive (it cross-compiles guest helpers
 for ~14 arches and pulls the qemu closure); with Cachix it is mostly downloads.
 
+**On an aarch64 host**, the guest kernels and helpers are `x86_64-linux`
+derivations; whatever isn't in the cache needs an x86_64 remote builder. See
+[nix_remote_builder.md](nix_remote_builder.md).
+
 **Check your setup in one shot** — verifies nix + flakes, cache reachability
 (with the exact fix if not), a container engine, disk headroom, and `/dev/kvm`:
 
