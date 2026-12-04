@@ -19,6 +19,8 @@ The aarch64 parts, such as QEMU and penguin's Python environment, still build lo
 
 - **An x86_64 Linux machine with Nix** (multi-user install, with the `nix-daemon` service), reachable over SSH from the aarch64 host. More cores make kernel builds faster; each kernel build is large, so allow tens of GB of disk.
 - **An account on it** for the builds. Below it is `<user>@<builder>`.
+
+For reference, this was set up with a builder running Ubuntu 24.04 and Nix 2.35, with 96 cores and 251 GB of RAM. Its `nix.conf` has nothing beyond step 1 and the installer's defaults.
 - **sudo on the aarch64 host.** The builds are started by the local Nix daemon, which runs as root, so the SSH key and known-hosts entry are root's.
 
 ## Setup
@@ -38,11 +40,13 @@ then restart its daemon:
     sudo ssh-keygen -t ed25519 -N '' -f /root/.ssh/nix-builder -C nix-builder
     sudo cat /root/.ssh/nix-builder.pub
 
-Add the public key to `~<user>/.ssh/authorized_keys` on the builder. Then connect once as root, to accept the builder's host key into root's `known_hosts` and check that the key works:
+Add the public key to `~<user>/.ssh/authorized_keys` on the builder, as a plain line with no options in front of it. Then connect once as root, to accept the builder's host key into root's `known_hosts` and check that the key works:
 
     sudo ssh -i /root/.ssh/nix-builder <user>@<builder> /nix/var/nix/profiles/default/bin/nix --version
 
 The full path matters. A non-interactive SSH session doesn't read the shell profile that puts Nix on `PATH`, so `nix` and `nix-daemon` aren't found by name.
+
+Root needs no SSH config file: the key is named in the `builders` line below, and the host key is checked against root's `known_hosts`.
 
 ### 3. On the aarch64 host: point Nix at the builder
 
@@ -84,7 +88,7 @@ Build a tiny derivation that can only build on x86_64. The nonce makes it new ea
 
 It should print `copying path '/nix/store/...-builder-check' from 'ssh-ng://<user>@<builder>'` and then the output path. To test only the connection, as root:
 
-    sudo /nix/var/nix/profiles/default/bin/nix store ping \
+    sudo /nix/var/nix/profiles/default/bin/nix store info \
       --store 'ssh-ng://<user>@<builder>?remote-program=/nix/var/nix/profiles/default/bin/nix-daemon&ssh-key=/root/.ssh/nix-builder'
 
 `sudo nix` needs the full path because sudo's `secure_path` doesn't include the Nix profile.

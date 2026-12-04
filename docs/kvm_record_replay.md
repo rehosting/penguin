@@ -271,7 +271,6 @@ A recorded boot runs about 27G instructions in its first 2 minutes. To study wha
   - `uImage.armel`;
   - `4065d6a`: `clrex` instead of a dummy `strex` on exception return.
 - **Tools**: `tools/rr/` in this repository: `rr-helper.py`, `penguin-record.sh`, `penguin-replay.sh`, `snapshot-timing.sh` with `snapshot-timing.patch`, and the calibration suite `calib/`.
-- **Experiments and the detailed lab notes**: the separate `kvm-rr` repository (`NOTES.md`).
 
 ### 3.2 Making TCG behave like the A57
 
