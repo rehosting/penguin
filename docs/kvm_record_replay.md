@@ -19,7 +19,7 @@ Contents:
 
 - **A Cortex-A57 host with KVM.** Other CPUs will need the calibration suite rerun (section 4).
 - **An image with the record/replay QEMU**, such as the one built in section 1.8 (locally tagged `rehosting/penguin:rr32-snap`). It has the recorder, `core.rr_record`/`core.rr_prepare`, the snapshot work, and the armel kernel with its `uImage.armel`.
-- **The exit forwarder, running as root on the host** while recording: `sudo python3 rr-helper.py`. It needs bcc. It and the scripts mentioned below live in the `kvm-rr` repository (`tools/`).
+- **The exit forwarder, running as root on the host** while recording: `sudo python3 tools/rr/rr-helper.py`. It needs bcc. It and the scripts mentioned below are in `tools/rr/` in this repository; the commands below run from the repository's top directory.
 - **For replay**, a `qemu-system-aarch64` built from the same QEMU fork (qemu_builder branch `rr_kvm`). The image has the replayer only inside its TCG library, and penguin has no replay command.
 - **A config with `execution_mode: kvm`.** For ac88u that's `config.yaml` (arm64 kernel) or `config_kvm32.yaml` (armel kernel).
 
@@ -27,7 +27,7 @@ Contents:
 
 1. Start the forwarder in a terminal on the host and leave it running:
 
-       sudo python3 kvm-rr/tools/rr-helper.py
+       sudo python3 tools/rr/rr-helper.py
 
 2. Add `core.rr_record: true` to the config, for instance with a settings file listed in the config's `patches`. Don't name it `patch_*.yaml`: penguin applies those to every run of the project.
 
@@ -44,10 +44,10 @@ Contents:
 
 4. The recording is `results/<n>/rr.log` (plus `.ram` and `.idregs`). QEMU's stderr ends with a summary: `rr-record: .../rr.log: 5025683217 instructions, 329724 exits, ...`.
 
-`kvm-rr/tools/penguin-record.sh` does steps 2 and 3. It writes `CONFIG_rr.yaml` from your config plus `rr_record.yaml`, reserves the results directory, and runs penguin with `--rr` and tap networking on 192.168.64.0/24:
+`tools/rr/penguin-record.sh` does steps 2 and 3. It writes `CONFIG_rr.yaml` from your config plus `rr_record.yaml`, reserves the results directory, and runs penguin with `--rr` and tap networking on 192.168.64.0/24:
 
-    tools/penguin-record.sh -i rehosting/penguin:rr32-snap -n -t 150 ~/penguin/projects/ac88u                       # arm64 kernel
-    tools/penguin-record.sh -i rehosting/penguin:rr32-snap -n -c config_kvm32.yaml -t 150 ~/penguin/projects/ac88u  # armel kernel
+    tools/rr/penguin-record.sh -i rehosting/penguin:rr32-snap -n -t 150 projects/ac88u                       # arm64 kernel
+    tools/rr/penguin-record.sh -i rehosting/penguin:rr32-snap -n -c config_kvm32.yaml -t 150 projects/ac88u  # armel kernel
 
 `-n` runs the image as built. Without it the script uses `--dev`, which runs your live penguin source, with the kernel directories given by `-s` (default `~/kvm-kernels` and `~/kvm-kernels-mailbox`; `-s none` for the image's). `RR_KVM_LIB=<libqemu-kvm-aarch64.so>` mounts a QEMU library built outside the image in place of the image's.
 
@@ -63,7 +63,7 @@ On the host:
 - `cntfrq` is the `# cntfrq=` line of `rr.log.idregs`.
 - `aarch64=off` is needed for a recording of the armel kernel.
 
-`kvm-rr/tools/penguin-replay.sh results/<n>` fills these in from the results directory's `core_config.yaml`.
+`tools/rr/penguin-replay.sh results/<n>` fills these in from the results directory's `core_config.yaml`. It runs `$QEMU` if set, else `~/qemu-dev-rr/build/qemu-system-aarch64` if it exists, else `qemu-system-aarch64` from `PATH`.
 
 A replay prints its progress every 30 s (`RR_REPLAY_PROGRESS=<seconds>` to change it, 0 for never), and ends with either:
 
@@ -99,7 +99,7 @@ Replays run at 55–85M instructions/s for the arm64 kernel and about 33M/s for 
 
 2. **Record from the snapshot**: the same config with `core.rr_record: true` and `core.snapshot.boot_from: boot`, or:
 
-       tools/penguin-record.sh -i rehosting/penguin:rr32-snap -n -b boot [-c config_kvm32.yaml] -t 150 ~/penguin/projects/ac88u
+       tools/rr/penguin-record.sh -i rehosting/penguin:rr32-snap -n -b boot [-c config_kvm32.yaml] -t 150 projects/ac88u
 
    The recording run must use the same kernel files as the run that saved the snapshot. Otherwise the snapshot's fingerprint no longer matches, and penguin refuses to load it. For the `--dev` form of `penguin-record.sh`, `-s none` uses the image's kernels.
 
@@ -132,7 +132,7 @@ On a divergence, the replay writes the differing RAM pages to `rr.log.diff/`.
 
 ### 1.6 Measuring snapshot load times
 
-`kvm-rr/tools/snapshot-timing.sh` saves ac88u through RemoteCtrl a minute after its web UI comes up. It then boots from the snapshot N times and times each boot to the first web reply. With a QEMU library built with `tools/snapshot-timing.patch` (passed as `RR_KVM_LIB`), it also prints how long the savevm and the loadvm themselves took.
+`tools/rr/snapshot-timing.sh` saves ac88u through RemoteCtrl a minute after its web UI comes up. It then boots from the snapshot N times and times each boot to the first web reply. With a QEMU library built with `tools/rr/snapshot-timing.patch` (passed as `RR_KVM_LIB`), it also prints how long the savevm and the loadvm themselves took.
 
 ### 1.7 Things to watch for
 
@@ -269,7 +269,8 @@ A recorded boot runs about 27G instructions in its first 2 minutes. To study wha
   - the armel 4.10 kernel for AArch32 KVM;
   - `uImage.armel`;
   - `4065d6a`: `clrex` instead of a dummy `strex` on exception return.
-- **Tools, experiments and the detailed lab notes**: the `kvm-rr` repository (`NOTES.md`). It holds `rr-helper.py`, `penguin-record.sh`, `penguin-replay.sh`, `profile-run.sh`, `snapshot-timing.sh`, and the calibration suite `calib/`.
+- **Tools**: `tools/rr/` in this repository: `rr-helper.py`, `penguin-record.sh`, `penguin-replay.sh`, `snapshot-timing.sh` with `snapshot-timing.patch`, and the calibration suite `calib/`.
+- **Experiments and the detailed lab notes**: the separate `kvm-rr` repository (`NOTES.md`).
 
 ### 3.2 Making TCG behave like the A57
 
@@ -357,7 +358,7 @@ What remains: container start (~2.8 s), the two processes' imports (~1.4 s each)
 - **One vCPU only.** The recording ends at the first VM stop; guest reset and resuming after a pause aren't handled.
 - **Not supported:** 9p, and timer reads in kernel modules loaded after the recording starts.
 - **Untested:** Thumb-2 32-bit kernels.
-- **Other hosts:** the counting rules, phantom failures and exception-entry behaviour were measured on the A57. Another CPU needs the calibration suite (`kvm-rr/calib`) rerun.
+- **Other hosts:** the counting rules, phantom failures and exception-entry behaviour were measured on the A57. Another CPU needs the calibration suite (`tools/rr/calib`) rerun.
 - **Open questions:**
   - Why the A57 fails store-exclusives right after guest page faults. It doesn't affect correctness, because each failure now produces an exit.
   - Where the rare double exits per KVM_RUN come from. They are handled correctly.

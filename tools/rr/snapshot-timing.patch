@@ -1,0 +1,35 @@
+diff --git a/system/penguin.c b/system/penguin.c
+index 0b21892..b514a80 100644
+--- a/system/penguin.c
++++ b/system/penguin.c
+@@ -299,12 +299,15 @@ typedef struct PenguinSnapshotReq {
+ static void penguin_snapshot_bh(void *opaque)
+ {
+     PenguinSnapshotReq *req = opaque;
++    int64_t t0 = g_get_monotonic_time();
+ 
+     if (req->load) {
+         penguin_load_snapshot(req->name);
+     } else {
+         penguin_save_snapshot(req->name);
+     }
++    info_report("TIMING %svm '%s': %.3f s", req->load ? "load" : "save",
++                req->name, (g_get_monotonic_time() - t0) / 1e6);
+     g_free(req->name);
+     g_free(req);
+ }
+diff --git a/system/vl.c b/system/vl.c
+index 67ad72c..8e3dc4c 100644
+--- a/system/vl.c
++++ b/system/vl.c
+@@ -2870,7 +2870,10 @@ void qmp_x_exit_preconfig(Error **errp)
+ 
+     if (loadvm) {
+         RunState state = autostart ? RUN_STATE_RUNNING : runstate_get();
++        int64_t t0 = g_get_monotonic_time();
+         load_snapshot(loadvm, NULL, false, NULL, &error_fatal);
++        info_report("TIMING -loadvm '%s': %.3f s", loadvm,
++                    (g_get_monotonic_time() - t0) / 1e6);
+         load_snapshot_resume(state);
+     }
+     if (replay_mode != REPLAY_MODE_NONE) {

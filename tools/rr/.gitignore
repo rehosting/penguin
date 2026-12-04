@@ -1,0 +1,3 @@
+# Output of rr-helper.py (helper.log) and of the calibration suite
+build/
+calib/kvmrun
