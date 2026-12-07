@@ -1,6 +1,7 @@
 from penguin import Plugin, plugins
 from hyper.portal import (PortalCmd, PortalOpError, portal_errno,
-                          portal_errno_name, portal_result_kind)
+                          portal_errno_name, portal_result_kind,
+                          pseudofile_abi_fields)
 from hyper.consts import HYPER_OP as hop
 from typing import List, Dict, Generator, Optional, Tuple
 from hyperfile.models.base import SysFile
@@ -92,6 +93,11 @@ class Sysfs(Plugin):
             self._pending_sysfs.append((fname, sysfs_file, mode))
         self._sysfs[fname] = sysfs_file
 
+    def _abi_fields(self) -> dict:
+        """host_abi for this driver's request struct (see pseudofile_abi_fields)."""
+        return pseudofile_abi_fields(
+            plugins.kffi, "struct portal_sysfs_create_req", self.logger)
+
     def _get_or_create_sysfs_dir(self, dir_path: str) -> Generator[int, None, int]:
         parts = [p for p in dir_path.strip("/").split("/") if p]
         if not parts:
@@ -110,7 +116,8 @@ class Sysfs(Plugin):
                     "parent_id": parent_id,
                     "replace": 0,
                     "mode": 0o755,
-                    "path": part.encode("latin-1", errors="ignore")
+                    "path": part.encode("latin-1", errors="ignore"),
+                    **self._abi_fields(),
                 }
 
                 req = kffi.new("struct portal_sysfs_create_req", init_data)
@@ -231,7 +238,8 @@ class Sysfs(Plugin):
             "ops": ops,
             "parent_id": parent_id,
             "replace": 1,
-            "mode": mode
+            "mode": mode,
+            **self._abi_fields(),
         }
 
         req = kffi.new("struct portal_sysfs_create_req", init_data)

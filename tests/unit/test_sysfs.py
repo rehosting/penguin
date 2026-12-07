@@ -33,8 +33,44 @@ class _FakeSysFile:
 class _KFFI(RealKffi):
     REQ = b"\x00\x01\x02\x03"
 
+    def __init__(self, isf_paths):
+        super().__init__(isf_paths)
+        self.requests = []
+
     def new(self, type_name, init_data):
+        self.requests.append((type_name, dict(init_data)))
         return self.REQ
+
+
+class _HostAbiType:
+    """portal_sysfs_create_req as a driver with the errno contract has it."""
+
+    def __init__(self, real):
+        self.members = dict(getattr(real, "members", None) or {})
+        self.members["host_abi"] = object()
+
+
+class _AbiFFI:
+    def __init__(self, ffi):
+        self._ffi = ffi
+
+    def get_type(self, name):
+        t = self._ffi.get_type(name)
+        if name == "struct portal_sysfs_create_req":
+            return _HostAbiType(t)
+        return t
+
+    def __getattr__(self, name):
+        return getattr(self._ffi, name)
+
+
+class _AbiKFFI(_KFFI):
+    """The driver this Penguin pins once M1 lands: requests carry host_abi.
+    (The ISF fixture is the currently pinned release, which predates it.)"""
+
+    def __init__(self, isf_paths):
+        super().__init__(isf_paths)
+        self.ffi = _AbiFFI(self.ffi)
 
 
 class _Portal:
@@ -213,12 +249,13 @@ class _Netdevs:
         return False
 
 
-def _load_ev(tmp_path, isf, portal=None, netdevs=None):
-    doubles = {"kffi": _KFFI([isf]), "portal": portal or _EventPortal()}
+def _load_ev(tmp_path, isf, portal=None, netdevs=None, kffi_cls=None):
+    doubles = {"kffi": (kffi_cls or _AbiKFFI)([isf]), "portal": portal or _EventPortal()}
     if netdevs is not None:
         doubles["netdevs"] = netdevs
     lp = load_pyplugin(SYSFS, outdir=tmp_path, real_isf=isf, doubles=doubles)
     lp.plugin.logger = _RecLogger()
+    lp.kffi = doubles["kffi"]
     return lp
 
 
@@ -397,3 +434,36 @@ def test_uninit_lists_entries_still_deferred(tmp_path, igloo_ko_isf):
     drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[1, 2, _u64(-EAGAIN)])
     lp.plugin.uninit()
     assert any("class/net/br9/x" in m for m in lp.plugin.logger.at("warning"))
+
+
+# --- host_abi handshake ----------------------------------------------------- #
+def test_requests_carry_host_abi_when_the_driver_has_the_field(tmp_path, igloo_ko_isf):
+    from hyper.portal import PORTAL_PSEUDOFILE_ABI
+    lp = _load_ev(tmp_path, igloo_ko_isf)
+    drive(lp.plugin._register_sysfs([("kernel/ok/a", _FakeSysFile("kernel/ok/a"), 0o644)]),
+          responses=[4, 5, 6])
+    kffi = lp.kffi
+    reqs = [d for t, d in kffi.requests if t == "struct portal_sysfs_create_req"]
+    assert len(reqs) == 3
+    assert all(d.get("host_abi") == PORTAL_PSEUDOFILE_ABI for d in reqs)
+    assert lp.plugin.logger.at("error") == []
+
+
+def test_old_driver_without_host_abi_is_named_once_and_still_works(tmp_path, igloo_ko_isf):
+    lp = _load_ev(tmp_path, igloo_ko_isf, kffi_cls=_KFFI)
+    batch = [(f"kernel/ok/{n}", _FakeSysFile(f"kernel/ok/{n}"), 0o644) for n in "ab"]
+    drive(lp.plugin._register_sysfs(batch), responses=[4, 5, 6, 7])
+    kffi = lp.kffi
+    assert all("host_abi" not in d for _t, d in kffi.requests)
+    errs = lp.plugin.logger.at("error")
+    assert len(errs) == 1 and "host_abi" in errs[0] and "older" in errs[0]
+    assert lp.plugin._sysfs_dirs == {"kernel": 4, "kernel/ok": 5}
+
+
+def test_out_of_range_result_is_never_cached_as_a_dir_id(tmp_path, igloo_ko_isf):
+    lp = _load_ev(tmp_path, igloo_ko_isf)
+    # Not an errno, not a C int: garbage (e.g. a mis-decoded reply).
+    drive(lp.plugin._register_sysfs([("kernel/x/a", _FakeSysFile("kernel/x/a"), 0o644)]),
+          responses=[1 << 40])
+    assert "kernel" not in lp.plugin._sysfs_dirs
+    assert any("kernel" in m for m in lp.plugin.logger.at("error"))
