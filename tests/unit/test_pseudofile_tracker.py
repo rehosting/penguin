@@ -371,3 +371,75 @@ def test_ioctl_hooks_split_around_the_tty_range(tmp_path, igloo_ko_isf):
     for cmd in (0x5400, 0x5401, 0x54FF):
         assert _kernel_dispatch(lp, "sys_ioctl", -25, 4, cmd, 0) == 0, hex(cmd)
     assert _kernel_dispatch(lp, "sys_ioctl", -22, 4, 0x6700, 0) == 0  # not -ENOTTY
+
+
+# --- in-kernel path filtering ------------------------------------------------ #
+
+@pytest.fixture
+def isf_with_not_startswith(igloo_ko_isf, tmp_path):
+    """The pinned ISF plus the STR_NOT_STARTSWITH enum value a newer driver has."""
+    import json
+    import lzma
+    opener = lzma.open if str(igloo_ko_isf).endswith(".xz") else open
+    with opener(igloo_ko_isf, "rt") as f:
+        isf = json.load(f)
+    consts = isf["enums"]["value_filter_type"]["constants"]
+    consts.setdefault("SYSCALLS_HC_FILTER_STR_NOT_STARTSWITH", max(consts.values()) + 1)
+    out = tmp_path / "igloo.ko.newer.json"
+    out.write_text(json.dumps(isf))
+    return str(out)
+
+
+# (path as passed by the guest, dfd's path for openat, path the tracker records)
+PATH_CASES = [
+    ("/dev/watchdog", None, "/dev/watchdog"),
+    ("/proc/1234/net/foo", None, "/proc/PID/net/foo"),
+    ("/sys/class/gpio/export", None, "/sys/class/gpio/export"),
+    ("/tmp/lc/nx1", None, None),
+    ("/etc/config/x", None, None),
+    ("/devices/x", None, None),          # prefix without the slash
+    ("//dev/null2", None, None),         # not normalized, as before
+    ("/dev/pipe:[3]", None, None),       # path_interesting() still drops it
+    ("tty0", "/dev", "/dev/tty0"),       # relative: resolved on the host
+    ("nx", "/tmp", None),
+    ("", None, None),
+]
+
+
+def _hooks_per_syscall(lp, name):
+    return sum(1 for h in lp.manager.syscall_hooks if h["name"] == name)
+
+
+def test_path_hooks_fall_back_to_unfiltered_on_an_older_driver(tmp_path, igloo_ko_isf):
+    lp = _load(tmp_path, igloo_ko_isf)
+    assert _hooks_per_syscall(lp, "stat64") == 1
+    assert _hooks_per_syscall(lp, "openat") == 1
+
+
+def test_kernel_path_filter_can_be_turned_off(tmp_path, isf_with_not_startswith):
+    lp = _load(tmp_path, isf_with_not_startswith, args={"kernel_path_filter": False})
+    assert _hooks_per_syscall(lp, "stat64") == 1
+
+
+@pytest.mark.parametrize("path,dfd_path,recorded", PATH_CASES)
+def test_kernel_path_filter_delivers_what_the_tracker_records(
+        tmp_path, isf_with_not_startswith, path, dfd_path, recorded):
+    """With the in-kernel filters each -ENOENT reaches at most one hook; every
+    path the tracker records still arrives, and the result file is the same as
+    with one unfiltered hook."""
+    results = {}
+    for name, args in (("filtered", {}), ("unfiltered", {"kernel_path_filter": False})):
+        d = tmp_path / name
+        d.mkdir()
+        lp = _load(d, isf_with_not_startswith, args=args, mem=_Mem(path),
+                   osi=_Osi(fd_name=dfd_path))
+        assert _hooks_per_syscall(lp, "stat64") == (4 if name == "filtered" else 1)
+        n0 = _kernel_dispatch(lp, "sys_stat64", -2, 0xBEEF, 0, string=path)
+        n1 = _kernel_dispatch(lp, "sys_openat", -2, 3, 0xBEEF, 0, string=path)
+        assert n0 <= 1 and n1 <= 1
+        if recorded:
+            assert n0 == n1 == 1
+        lp.finalize()
+        results[name] = _failures(lp)[1]
+    assert results["filtered"] == results["unfiltered"]
+    assert list(results["filtered"]) == ([recorded] if recorded else [])
