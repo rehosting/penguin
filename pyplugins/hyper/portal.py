@@ -147,6 +147,17 @@ PORTAL_EOPNOTSUPP = 95
 # Refused by design: warn once and skip, it will never work for this path.
 PORTAL_REFUSAL_ERRNOS = frozenset({PORTAL_EOPNOTSUPP, PORTAL_ENOTDIR, PORTAL_EEXIST})
 _PORTAL_MAX_ERRNO = 4095
+# Ids are positive C ints (atomic_inc_return in the driver). Anything else that
+# is not an errno is garbage, never an id to cache.
+_PORTAL_MAX_ID = (1 << 31) - 1
+
+# Version handshake (igloo_driver portal_internal.h PORTAL_PSEUDOFILE_ABI).
+# Requests of a driver that speaks the errno contract carry an `int host_abi`
+# field; the host sets it to this value to say "I decode errnos". A driver
+# without the field predates the contract (see pseudofile_abi_fields()). A
+# driver that has the field but gets 0 (an older Penguin) answers failures with
+# WRITE_FAIL instead of an errno and logs the mismatch in the guest.
+PORTAL_PSEUDOFILE_ABI = 1
 
 # Bits in the guest's portal interrupt word (igloo_driver portal_internal.h).
 PORTAL_INTERRUPT_PENDING = 0x1
@@ -199,7 +210,10 @@ def portal_result_kind(result: Any) -> str:
     """
     err = portal_errno(result)
     if err is None:
-        return "ok" if isinstance(result, int) and result > 0 else "error"
+        if (isinstance(result, int) and not isinstance(result, bool)
+                and 0 < result <= _PORTAL_MAX_ID):
+            return "ok"
+        return "error"
     if err in PORTAL_REFUSAL_ERRNOS:
         return "refused"
     if err == PORTAL_EAGAIN:
@@ -207,6 +221,43 @@ def portal_result_kind(result: Any) -> str:
     if err == PORTAL_ENOENT:
         return "gone"
     return "error"
+
+
+_abi_checked: dict = {}
+
+
+def pseudofile_abi_fields(kffi: Any, struct_name: str, logger: Any) -> dict:
+    """
+    Fields to add to a pseudofile request so the driver knows this host
+    decodes errnos: ``{"host_abi": PORTAL_PSEUDOFILE_ABI}`` when the driver's
+    ``struct_name`` has the field, else ``{}``.
+
+    A driver without the field predates the errno contract. That pairing still
+    works (failures arrive as None and are logged as errors), but it is not
+    the driver this Penguin was built for, so say so once, loudly.
+    """
+    key = (id(kffi), struct_name)
+    cached = _abi_checked.get(key)
+    if cached is not None:
+        return dict(cached)
+    members = {}
+    try:
+        t = kffi.ffi.get_type(struct_name)
+        members = getattr(t, "members", None) or {}
+    except Exception as e:  # unknown type, no ISF: treat as an old driver
+        logger.debug(f"Could not read {struct_name} from the driver ISF: {e}")
+    if "host_abi" in members:
+        fields = {"host_abi": PORTAL_PSEUDOFILE_ABI}
+    else:
+        fields = {}
+        logger.error(
+            f"The igloo driver's {struct_name} has no host_abi field: the driver "
+            f"is older than this Penguin (pseudofile ABI {PORTAL_PSEUDOFILE_ABI}). "
+            f"Refusals arrive as plain failures, nothing is deferred, and paths "
+            f"under namespaced kernel dirs (e.g. /sys/class/net/<missing>) can "
+            f"crash the guest kernel. Use the driver this Penguin pins.")
+    _abi_checked[key] = fields
+    return dict(fields)
 
 
 class PortalOpError(RuntimeError):

@@ -100,6 +100,10 @@ def test_ids_pointers_and_non_ints_are_not_errnos(portal_mod, value):
     (_u64(-2), "gone"),        # ENOENT
     (_u64(-12), "error"),      # ENOMEM
     (_u64(-5), "error"),       # EIO
+    ((1 << 31) - 1, "ok"),     # largest id a C int can carry
+    (1 << 31, "error"),        # not an id, not an errno: never cache it
+    (_u64(-4096), "error"),    # just outside the errno window
+    (True, "error"),
 ])
 def test_result_kind(portal_mod, value, kind):
     assert portal_mod.portal_result_kind(value) == kind
@@ -234,3 +238,56 @@ def test_set_interrupt_keeps_guest_event_bits(tmp_path, igloo_ko_isf):
     mem.word = 0
     lp.plugin._portal_set_interrupt()
     assert mem.word == 0x1
+
+
+# --- host_abi handshake ------------------------------------------------------ #
+class _Rec:
+    def __init__(self):
+        self.errors = []
+
+    def error(self, msg, *a, **k):
+        self.errors.append(msg)
+
+    def debug(self, *a, **k):
+        pass
+
+
+class _FakeType:
+    def __init__(self, members):
+        self.members = {m: None for m in members}
+
+
+class _FakeFFI:
+    def __init__(self, types):
+        self.types = types
+
+    def get_type(self, name):
+        return self.types.get(name)
+
+
+class _FakeKffi:
+    def __init__(self, types):
+        self.ffi = _FakeFFI(types)
+
+
+def test_abi_fields_new_driver(portal_mod):
+    log = _Rec()
+    k = _FakeKffi({"struct r": _FakeType(["path", "host_abi"])})
+    assert portal_mod.pseudofile_abi_fields(k, "struct r", log) == {
+        "host_abi": portal_mod.PORTAL_PSEUDOFILE_ABI}
+    assert log.errors == []
+
+
+def test_abi_fields_old_driver_logs_once(portal_mod):
+    log = _Rec()
+    k = _FakeKffi({"struct r": _FakeType(["path"])})
+    for _ in range(3):
+        assert portal_mod.pseudofile_abi_fields(k, "struct r", log) == {}
+    assert len(log.errors) == 1 and "older than this Penguin" in log.errors[0]
+
+
+def test_abi_fields_unknown_struct_is_an_old_driver(portal_mod):
+    log = _Rec()
+    k = _FakeKffi({})
+    assert portal_mod.pseudofile_abi_fields(k, "struct missing", log) == {}
+    assert len(log.errors) == 1
