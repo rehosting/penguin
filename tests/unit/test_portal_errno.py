@@ -6,7 +6,8 @@
   must never be confused, and old drivers' WRITE_FAIL (``None``) stays an error.
 - ``_portal_interrupt``: one plugin's exception must not drop the rest of the
   batch; the failing plugin is re-queued a bounded number of times; a guest
-  netdev event (PORTAL_INTERRUPT_NETDEV in the interrupt word) wakes subscribers.
+  netdev event (PORTAL_EVENT_NETDEV in the window's hypercall argument) wakes
+  subscribers; the host is the only writer of the interrupt word.
 """
 import struct
 from pathlib import Path
@@ -202,15 +203,36 @@ def test_success_resets_failure_count(tmp_path, igloo_ko_isf):
     assert p._handler_failures == {"flaky": 1}
 
 
+class _Arch:
+    """panda.arch double: hypercall argument 2 carries the guest event bits."""
+
+    def __init__(self, events=0):
+        self.events = events
+
+    def get_arg(self, cpu, idx, convention=None):
+        assert idx == 2 and convention == "syscall"
+        return self.events
+
+
+def _with_events(p, events):
+    arch = _Arch(events)
+    p.panda.arch = arch
+    return arch
+
+
+CPU = object()
+
+
 def test_netdev_event_wakes_subscribers_and_bumps_seq(tmp_path, igloo_ko_isf):
-    mem = _Mem(word=0x2)  # PORTAL_INTERRUPT_NETDEV set by the guest
+    mem = _Mem(word=0x1)
     lp = _load_portal(tmp_path, igloo_ko_isf, mem)
     p = lp.plugin
+    _with_events(p, 0x2)  # PORTAL_EVENT_NETDEV from the guest
     calls = []
     p.register_interrupt_handler("sysfs", _handler(calls, "sysfs"))
     p.register_interrupt_handler("other", _handler(calls, "other"))
     p.subscribe_netdev_events("sysfs")
-    drive(p._portal_interrupt(None))
+    drive(p._portal_interrupt(CPU))
     assert calls == ["sysfs"] and p.netdev_event_seq == 1
     assert mem.word == 0  # cleared
 
@@ -219,25 +241,60 @@ def test_no_netdev_bit_no_wakeup(tmp_path, igloo_ko_isf):
     mem = _Mem(word=0x1)
     lp = _load_portal(tmp_path, igloo_ko_isf, mem)
     p = lp.plugin
+    arch = _with_events(p, 0)
     calls = []
     p.register_interrupt_handler("sysfs", _handler(calls, "sysfs"))
     p.subscribe_netdev_events("sysfs")
-    drive(p._portal_interrupt(None))
+    drive(p._portal_interrupt(CPU))
     assert calls == [] and p.netdev_event_seq == 0
     p.unsubscribe_netdev_events("sysfs")
-    mem.word = 0x2
-    drive(p._portal_interrupt(None))
+    arch.events = 0x2
+    drive(p._portal_interrupt(CPU))
     assert calls == [] and p.netdev_event_seq == 1
 
 
-def test_set_interrupt_keeps_guest_event_bits(tmp_path, igloo_ko_isf):
+def test_event_bits_in_the_word_are_ignored(tmp_path, igloo_ko_isf):
+    """The word is host-only: a stray 0x2 there is not a guest event."""
     mem = _Mem(word=0x2)
     lp = _load_portal(tmp_path, igloo_ko_isf, mem)
+    p = lp.plugin
+    _with_events(p, 0)
+    p.subscribe_netdev_events("sysfs")
+    p.register_interrupt_handler("sysfs", _handler([], "sysfs"))
+    drive(p._portal_interrupt(CPU))
+    assert p.netdev_event_seq == 0
+
+
+def test_set_interrupt_never_reads_the_word(tmp_path, igloo_ko_isf):
+    class _WriteOnly(_Mem):
+        def read_bytes_panda(self, cpu, addr, size):
+            raise AssertionError("the host must not read-modify-write the word")
+
+    mem = _WriteOnly(word=0)
+    lp = _load_portal(tmp_path, igloo_ko_isf, mem)
     lp.plugin._portal_set_interrupt()
-    assert mem.word == 0x2 and mem.writes == []
-    mem.word = 0
     lp.plugin._portal_set_interrupt()
-    assert mem.word == 0x1
+    assert mem.writes == [0x1, 0x1]
+
+
+def test_clear_happens_before_the_pending_snapshot(tmp_path, igloo_ko_isf):
+    """Work queued by a handler during the window must leave the word set."""
+    mem = _Mem(word=0x1)
+    lp = _load_portal(tmp_path, igloo_ko_isf, mem)
+    p = lp.plugin
+    _with_events(p, 0)
+
+    def requeue():
+        p.queue_interrupt("b")
+        return False
+        yield  # pragma: no cover
+
+    p.register_interrupt_handler("a", requeue)
+    p.register_interrupt_handler("b", _handler([], "b"))
+    p._pending_interrupts = {"a"}
+    drive(p._portal_interrupt(CPU))
+    assert p._pending_interrupts == {"b"}
+    assert mem.word == 0x1  # queued during the window: the next one is asked for
 
 
 # --- host_abi handshake ------------------------------------------------------ #

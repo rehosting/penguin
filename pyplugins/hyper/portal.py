@@ -159,9 +159,14 @@ _PORTAL_MAX_ID = (1 << 31) - 1
 # WRITE_FAIL instead of an errno and logs the mismatch in the guest.
 PORTAL_PSEUDOFILE_ABI = 1
 
-# Bits in the guest's portal interrupt word (igloo_driver portal_internal.h).
+# The portal interrupt word is written only by the host (PENDING asks for a
+# window, 0 when it opens). Guest events travel the other way, without a
+# shared read-modify-write: the driver sets bits in a word of its own with
+# atomic ops, takes them with xchg() when it opens the window, and passes them
+# as the IGLOO_HYPER_PORTAL_INTERRUPT hypercall's second argument
+# (igloo_driver portal.c / portal_internal.h PORTAL_EVENT_*_BIT).
 PORTAL_INTERRUPT_PENDING = 0x1
-PORTAL_INTERRUPT_NETDEV = 0x2
+PORTAL_EVENT_NETDEV = 0x2  # a netdev was registered or renamed in init_net
 
 # A handler that raises is re-queued this many times in a row before the
 # portal stops re-queueing it (so a persistent bug can't cost a window per
@@ -434,7 +439,7 @@ class Portal(Plugin):
         self._interrupt_handlers = {}  # plugin_name -> handler_function
         self._pending_interrupts = set()  # Set of plugin names with pending work
         # Guest events: plugins that want a window after the guest registers a
-        # netdev (driver ORs PORTAL_INTERRUPT_NETDEV into the interrupt word).
+        # netdev (the driver passes PORTAL_EVENT_NETDEV with the window).
         self._netdev_event_subscribers = set()
         self.netdev_event_seq = 0
         self._handler_failures = {}  # plugin_name -> consecutive failures
@@ -483,12 +488,17 @@ class Portal(Plugin):
 
         **Yields:** None
         """
+        # Guest event bits ride in the hypercall's second argument (0 from
+        # drivers without events, and in the driver's init-time window).
+        events = self._portal_event_bits(cpu)
+        # Clear the word BEFORE taking the pending set: work queued after the
+        # snapshot writes PENDING again and gets the next window; clearing
+        # after the snapshot could erase that write and strand the work.
+        self._portal_clear_interrupt()
         # Process one item from each plugin that has pending interrupts
         interrupts = self._pending_interrupts.copy()
         self._pending_interrupts.clear()
-        word = self._portal_read_interrupt_value()
-        self._portal_clear_interrupt()
-        if word & PORTAL_INTERRUPT_NETDEV:
+        if events & PORTAL_EVENT_NETDEV:
             self.netdev_event_seq += 1
             self.logger.debug("Guest netdev event; waking %s",
                               sorted(self._netdev_event_subscribers))
@@ -532,7 +542,7 @@ class Portal(Plugin):
         Run ``plugin_name``'s interrupt handler in the window after the guest
         registers or renames a network interface (in init_net).
 
-        Needs a driver that raises PORTAL_INTERRUPT_NETDEV; with older drivers
+        Needs a driver that raises PORTAL_EVENT_NETDEV; with older drivers
         the subscription is simply never triggered. Handlers can compare
         ``netdev_event_seq`` to tell an event window from other windows.
         """
@@ -609,18 +619,17 @@ class Portal(Plugin):
         self._pending_interrupts = set()
         self._netdev_event_subscribers = set()
 
-    def _portal_read_interrupt_value(self) -> int:
+    def _portal_event_bits(self, cpu: Any) -> int:
         """
-        Read the guest's portal interrupt word (0 if unknown or unreadable).
+        The guest event bits passed with this interrupt window (hypercall
+        argument 2), or 0 if they can't be read.
         """
-        if not self.portal_interrupt:
+        if cpu is None:
             return 0
         try:
-            buf = plugins.mem.read_bytes_panda(
-                self._get_cpu(), self.portal_interrupt, 8)
-            return struct.unpack(f"{self.endian_format}Q", buf)[0]
-        except (ValueError, struct.error) as e:
-            self.logger.debug(f"Failed to read portal interrupt: {e}")
+            return int(self.panda.arch.get_arg(cpu, 2, convention="syscall")) & self.mask
+        except Exception as e:
+            self.logger.debug(f"Failed to read portal event bits: {e}")
             return 0
 
     def _portal_set_interrupt_value(self, value: int) -> None:
@@ -646,14 +655,11 @@ class Portal(Plugin):
         """
         Set the portal interrupt to signal an event.
 
-        Leaves a word the guest already made non-zero alone: any non-zero
-        value takes a window, and overwriting it would lose event bits the
-        driver set (PORTAL_INTERRUPT_NETDEV).
+        The host is the only writer of this word (guest events travel in the
+        hypercall argument), so a plain write loses nothing.
 
         **Returns:** None
         """
-        if self._portal_read_interrupt_value():
-            return
         self._portal_set_interrupt_value(PORTAL_INTERRUPT_PENDING)
 
     def _portal_clear_interrupt(self) -> None:
