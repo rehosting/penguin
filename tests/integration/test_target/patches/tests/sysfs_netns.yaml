@@ -12,6 +12,11 @@ plugins:
         type: file_contains
         file: console.log
         string: "/tests/sysfs_netns.sh PASS"
+      # TODO(console-crash-scanner): these strings miss real crashes (ARM
+      # "Internal error:", 4.10 x86 "general protection fault", MIPS "Kernel
+      # bug detected", "BUG: scheduling while atomic", ...). Switch these
+      # checks to a shared console crash scanner once one exists, instead of
+      # adding more strings per yaml.
       # Shared kernel-health checks for the portal-parents tests (identical in
       # every sysfs_* patch, so merging them is a no-op). One condition per
       # string: file_not_contains with `strings` passes if ANY is absent.

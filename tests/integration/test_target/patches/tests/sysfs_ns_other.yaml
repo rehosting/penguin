@@ -1,9 +1,11 @@
 # tests/integration/test_target/patches/tests/sysfs_ns_other.yaml
-# S1 for non-net users of child_ns_type. 6.13 ONLY in substance: there
-# /sys/fs/nfs and /sys/kernel/sunrpc/rpc-clients are net-namespaced, so a
-# missing child is deferred (never created) and the boot must not Oops. On 4.10
-# those dirs don't exist, the portal creates plain dirs and the files appear;
-# the script accepts either outcome. All kernels/arches; meaningful on 6.13.
+# S1 for non-net users of child_ns_type. On 6.x (with NFS built in, as in
+# every shipped config) /sys/fs/nfs and /sys/kernel/sunrpc/rpc-clients are
+# net-namespaced kernel dirs: a missing child there is deferred, never
+# created (it would squat the name of the per-netns kobject), and the boot
+# must not Oops. On 4.10 those dirs don't exist, so the portal creates plain
+# dirs and the files must appear with their values. The script checks the
+# outcome that matches the running kernel and fails on the other one.
 plugins:
   verifier:
     conditions:
@@ -11,6 +13,11 @@ plugins:
         type: file_contains
         file: console.log
         string: "/tests/sysfs_ns_other.sh PASS"
+      # TODO(console-crash-scanner): these strings miss real crashes (ARM
+      # "Internal error:", 4.10 x86 "general protection fault", MIPS "Kernel
+      # bug detected", "BUG: scheduling while atomic", ...). Switch these
+      # checks to a shared console crash scanner once one exists, instead of
+      # adding more strings per yaml.
       # Shared kernel-health checks for the portal-parents tests (identical in
       # every sysfs_* patch, so merging them is a no-op). One condition per
       # string: file_not_contains with `strings` passes if ANY is absent.
@@ -71,13 +78,25 @@ static_files:
         [ "$v" = "$2" ] || fail "$1 = '$v', want '$2'"
       }
 
-      for p in /sys/fs/nfs/portal_n/x /sys/kernel/sunrpc/rpc-clients/portal_r/x; do
-        if [ -e $p ]; then
-          echo "$p present (non-namespaced kernel)"
-        else
-          echo "$p refused/deferred"
-        fi
-      done
-      $bb ls /sys/fs /sys/kernel || fail "sysfs unreadable"
+      major=$($bb uname -r | $bb cut -d. -f1)
+      nfs=0; $bb grep -qw nfs /proc/filesystems && nfs=1
+      echo "kernel major=$major nfs=$nfs"
+      if [ "$major" -ge 6 ] && [ "$nfs" = 1 ]; then
+        # 6.x: both parents are the kernel's namespaced dirs.
+        for d in /sys/fs/nfs /sys/kernel/sunrpc/rpc-clients; do
+          [ -d $d ] || fail "$d missing (expected from the kernel on 6.x with NFS)"
+          $bb ls $d >/dev/null || fail "$d unreadable"
+        done
+        [ -e /sys/fs/nfs/portal_n ] && fail "portal_n created in namespaced /sys/fs/nfs"
+        [ -e /sys/kernel/sunrpc/rpc-clients/portal_r ] && \
+          fail "portal_r created in namespaced /sys/kernel/sunrpc/rpc-clients"
+        echo "namespaced parents: both children deferred, not created"
+      else
+        # 4.x (or no NFS): plain dirs, created by the portal.
+        expect /sys/fs/nfs/portal_n/x n
+        expect /sys/kernel/sunrpc/rpc-clients/portal_r/x r
+        echo "plain parents: both files present"
+      fi
+      $bb ls /sys/fs /sys/kernel >/dev/null || fail "sysfs unreadable"
       echo "/tests/sysfs_ns_other.sh PASS"
     mode: 73
