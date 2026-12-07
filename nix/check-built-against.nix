@@ -31,11 +31,34 @@
   # the `kernels` tree is assembled from.
   linuxBuilderPackages,
   # Overridable for the self-test in flake.nix (checks.*.built-against-check);
-  # normal callers leave it alone.
-  manifest ? builtins.readFile "${igloo-driver}/BUILT_AGAINST.txt",
+  # normal callers leave it alone and the driver's own manifest is read.
+  manifest ? null,
 }:
 
 let
+  manifestPath = "${igloo-driver}/BUILT_AGAINST.txt";
+
+  # A driver tree without the manifest cannot be checked, so it fails closed,
+  # with a message instead of readFile's bare "path does not exist".
+  manifestText =
+    if manifest != null then
+      manifest
+    else if builtins.pathExists manifestPath then
+      builtins.readFile manifestPath
+    else
+      throw ''
+        igloo_driver has no BUILT_AGAINST.txt at its top level, so this flake
+        cannot check that igloo.ko was built against the kernels it stages.
+
+        Expected: ${manifestPath}
+
+        Either the release no longer ships the manifest, or the tarball's layout
+        changed (the nix fetcher strips the top-level directory only when there is
+        exactly one, so a second top-level entry leaves everything one level
+        deeper). Pin a release that ships kernels/BUILT_AGAINST.txt, or update
+        nix/check-built-against.nix to the new layout; do not silence this check.
+      '';
+
   # "  4.10/armel<TAB>/nix/store/<hash>-igloo-kernel-4.10-armel"
   parseCell =
     line:
@@ -50,7 +73,7 @@ let
         value = builtins.elemAt m 2;
       };
 
-  lines = lib.splitString "\n" manifest;
+  lines = lib.splitString "\n" manifestText;
 
   # cell name -> kernel store path the driver's module was compiled against
   recorded = builtins.listToAttrs (builtins.filter (e: e != null) (map parseCell lines));
