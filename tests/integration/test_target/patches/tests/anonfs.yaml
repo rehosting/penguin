@@ -21,6 +21,19 @@ plugins:
         type: file_contains
         file: console.log
         string: "/tests/anonfs_sock_ops.sh PASS"
+      # poll goes to the model's poll(), unknown ioctls fall through to
+      # dev_ioctl (SIOCGIFFLAGS works) and isatty() gives ENOTTY, as on a real
+      # socket.
+      anonfs_sock_poll_ioctl:
+        type: file_contains
+        file: console.log
+        string: "/tests/anonfs_sock_py.py PASS"
+      # The socket tests above only see return values; an oops in close or
+      # release after the last call would still let them pass.
+      anonfs_no_kernel_oops:
+        type: file_not_contains
+        file: console.log
+        string: "Oops"
 
 static_files:
   /tests/anonfs_test.sh:
@@ -72,9 +85,9 @@ static_files:
 
       # NOTE: use raw os.open() rather than the buffered open() builtin. CPython's
       # io stack issues an isatty()/ioctl() on the fd when wrapping it; on the
-      # sockfs-injected /tmp/anon_sock that ioctl reaches a mock socket whose ops
-      # table has no ->ioctl handler, which oopses the guest kernel. os.open
-      # gives a bare fd and never performs that ioctl.
+      # sockfs-injected /tmp/anon_sock, igloo_driver builds before the
+      # proto_ops fix had no ->ioctl handler there and oopsed. os.open gives a
+      # bare fd and never performs that ioctl (anonfs_sock_py.py tests it).
 
       # Test Socket (MUST report as a true socket object)
       fd_sock = os.open("/tmp/anon_sock", os.O_WRONLY)
@@ -107,7 +120,7 @@ static_files:
       BB=/igloo/utils/busybox
       SC=/igloo/utils/send_syscall
       case $($BB uname -m) in
-        armv*l)  getsockname=0x16f getpeername=0x170 setsockopt=0x126 getsockopt=0x127 listen=0x11c shutdown=0x125 accept=0x11d ;;
+        armv*l)  getsockname=0x11e getpeername=0x11f setsockopt=0x126 getsockopt=0x127 listen=0x11c shutdown=0x125 accept=0x11d ;;
         aarch64) getsockname=0xcc getpeername=0xcd setsockopt=0xd0 getsockopt=0xd1 listen=0xc9 shutdown=0xd2 accept=0xca ;;
         x86_64)  getsockname=0x33 getpeername=0x34 setsockopt=0x36 getsockopt=0x37 listen=0x32 shutdown=0x30 accept=0x2b ;;
         mips|mips64) # o32 numbers (test_target's mips userland is o32)
@@ -144,4 +157,78 @@ static_files:
       fi
       echo "anonfs_sock_ops: all unsupported ops returned errors"
       exit 0
+    mode: 73
+
+  /tests/anonfs_sock_py.py:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/python3
+      # poll, an interface ioctl and isatty() on the Python-backed socket.
+      # MockSocket models poll() as "writable, not readable"; the driver's
+      # fallback for a socket without a model poll is "always readable and
+      # writable", so POLLIN here means the model's poll was not wired.
+      import errno
+      import fcntl
+      import os
+      import select
+      import struct
+      import sys
+
+      SIOCGIFFLAGS = 0x8913
+      IFF_LOOPBACK = 0x8
+      try:
+          import termios
+          TCGETS = termios.TCGETS
+      except (ImportError, AttributeError):
+          TCGETS = 0x5401
+
+      fails = []
+      fd = os.open("/tmp/anon_sock", os.O_RDWR)
+
+      # 1. poll reaches the model
+      po = select.poll()
+      po.register(fd, select.POLLIN | select.POLLOUT)
+      ev = po.poll(0)
+      mask = ev[0][1] if ev else 0
+      print("poll mask: 0x%x" % mask)
+      if not (mask & select.POLLOUT) or (mask & select.POLLIN):
+          fails.append("poll: expected POLLOUT without POLLIN, got 0x%x" % mask)
+
+      # 2. isatty(): TCGETS on a socket must fail with ENOTTY, as on a real one
+      if os.isatty(fd):
+          fails.append("isatty: returned True")
+      try:
+          fcntl.ioctl(fd, TCGETS, b"\0" * 64)
+          fails.append("TCGETS: succeeded")
+      except OSError as e:
+          print("TCGETS errno: %d" % e.errno)
+          if e.errno != errno.ENOTTY:
+              fails.append("TCGETS: errno %d, expected ENOTTY (%d)" % (e.errno, errno.ENOTTY))
+
+      # 3. an interface ioctl falls through to dev_ioctl like on any socket
+      ifreq = struct.pack("16s24x", b"lo")
+      try:
+          res = fcntl.ioctl(fd, SIOCGIFFLAGS, ifreq)
+          flags = struct.unpack_from("=H", res, 16)[0]
+          print("SIOCGIFFLAGS lo: 0x%x" % flags)
+          if not flags & IFF_LOOPBACK:
+              fails.append("SIOCGIFFLAGS: lo flags 0x%x lack IFF_LOOPBACK" % flags)
+          try:
+              import socket
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              ref = struct.unpack_from("=H", fcntl.ioctl(s.fileno(), SIOCGIFFLAGS, ifreq), 16)[0]
+              s.close()
+              if ref != flags:
+                  fails.append("SIOCGIFFLAGS: 0x%x, AF_INET socket says 0x%x" % (flags, ref))
+          except ImportError:
+              pass
+      except OSError as e:
+          fails.append("SIOCGIFFLAGS: errno %d" % e.errno)
+
+      os.close(fd)
+      for f in fails:
+          print("anonfs_sock_py: " + f)
+      if fails:
+          sys.exit(1)
+      print("anonfs_sock_py: all checks passed")
     mode: 73
