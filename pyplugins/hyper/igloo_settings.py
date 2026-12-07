@@ -38,8 +38,19 @@ Every query resolves to exactly one of four outcomes, which the kernel maps to
   this Penguin disagree about the setting namespace. Logged as an error,
   because it is a version-skew bug rather than a configuration choice.
 - **absent** -- not produced here. The kernel pre-seeds its status word with a
-  sentinel, so a Penguin too old to implement this hypercall leaves it
-  untouched and the kernel infers ``-ENODEV`` on its own.
+  sentinel, so a Penguin too old to implement this hypercall (or a project that
+  does not load this plugin) leaves it untouched and the kernel infers
+  ``-ENODEV`` on its own. The kernel retries that a few times, then keeps its
+  default for the rest of the boot.
+
+Values are checked at load: a setting with ``choices`` takes one of the
+choice names or the integer it stands for, nothing else. YAML 1.1 reads an
+unquoted ``off`` as ``False``; that is accepted as ``off``. ``on``/``yes``/
+``true`` are rejected rather than guessed at.
+
+A configured setting that the kernel never asks for is logged as a warning at
+the end of the run: usually it means the kernel predates the settings op, so
+the setting had no effect.
 
 Settings are immutable for the run: the kernel memoises a resolved answer, so
 changing one mid-run is not possible by design.
@@ -94,16 +105,43 @@ class Setting:
     choices: Dict[str, int] = field(default_factory=dict)
 
     def encode(self, value: Any) -> int:
-        """Convert a config value to the integer the kernel receives."""
+        """Convert a config value to the integer the kernel receives.
+
+        Settings with ``choices`` accept only a choice name or one of the
+        choice values: the kernel side compares modes numerically, so an
+        out-of-range integer would otherwise silently select some mode (or,
+        if negative, fail to encode mid-boot).
+        """
+        if self.choices:
+            return self._encode_choice(value)
         if isinstance(value, bool):
             return 1 if value else 0
         if isinstance(value, int):
+            if not 0 <= value < 2 ** 64:
+                raise ValueError(f"{value} does not fit in an unsigned 64-bit value")
             return value
+        raise ValueError(f"unsupported value type {type(value).__name__}")
+
+    def _encode_choice(self, value: Any) -> int:
+        names = sorted(self.choices, key=self.choices.__getitem__)
+        if isinstance(value, bool):
+            # YAML 1.1 turns an unquoted `off` into False. Accept that one
+            # spelling; True (from on/yes/true) has no obvious meaning.
+            if value is False and "off" in self.choices:
+                return self.choices["off"]
+            raise ValueError(
+                f"got the boolean {value!r} (YAML reads unquoted on/yes/true "
+                f"that way); use one of {names}")
         if isinstance(value, str):
             if value in self.choices:
                 return self.choices[value]
+            raise ValueError(f"expected one of {names}, got {value!r}")
+        if isinstance(value, int):
+            if value in self.choices.values():
+                return value
             raise ValueError(
-                f"expected one of {sorted(self.choices)} or an integer, got {value!r}")
+                f"{value} is not one of the values "
+                f"{sorted(self.choices.values())} ({names})")
         raise ValueError(f"unsupported value type {type(value).__name__}")
 
 
@@ -117,11 +155,12 @@ SETTINGS: Dict[str, Setting] = {
         choices={"off": 0, "unblock": 1, "deterministic": 2},
         doc=(
             "How the guest kernel handles randomness. 'off' is stock behaviour. "
-            "'unblock' makes waits for CRNG seeding return immediately, so a "
-            "daemon calling blocking getrandom() or reading /dev/random cannot "
-            "wedge (penguin#918). 'deterministic' additionally replaces "
-            "guest-visible random output with a reproducible stream. In-kernel "
-            "randomness is never substituted."
+            "'unblock' stops waits for CRNG seeding from waiting, so a daemon "
+            "calling blocking getrandom() or reading /dev/random cannot wedge "
+            "(penguin#918); its output may come from a not-yet-seeded CRNG. "
+            "'deterministic' additionally replaces guest-visible random output "
+            "with a fixed keystream shared by all readers. In-kernel random "
+            "output is never substituted."
         ),
     ),
 }
@@ -169,6 +208,18 @@ class IglooSettings(Plugin):
             self.logger.info(f"setting {key} = {value}")
 
         plugins.hypercall.hypercall(self._hypercall_nr())(self._get_setting)
+
+    def _warn_unqueried(self) -> None:
+        """A configured setting the kernel never asked for had no effect."""
+        unqueried = sorted(set(self.resolved) - set(self.queries))
+        if not unqueried:
+            return
+        self.logger.warning(
+            "configured setting(s) never queried by the guest kernel, so they "
+            "had no effect: " + ", ".join(unqueried) + ". " +
+            ("The kernel made no setting queries at all; it probably predates "
+             "the igloobase settings op." if not self.queries else
+             "The kernel did query other settings."))
 
     def _hypercall_nr(self) -> int:
         """Prefer the kernel's own enumerator; fall back to the literal."""
@@ -224,7 +275,8 @@ class IglooSettings(Plugin):
         self.logger.debug(f"{key} -> value={value} status={status:#x}")
 
     def uninit(self) -> None:
-        """Write the resolved settings and observed queries to the outdir."""
+        """Warn about unused settings, then write the report to the outdir."""
+        self._warn_unqueried()
         if not self.outdir:
             return
         path = os.path.join(self.outdir, "igloo_settings.yaml")

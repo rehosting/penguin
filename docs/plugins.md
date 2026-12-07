@@ -81,14 +81,26 @@ configured values and every query the kernel made.
 The first setting is `random.mode`:
 - `off`: stock kernel behaviour.
 - `unblock` (the default for new projects): waits for the kernel's random
-  number generator to be seeded return at once, so blocking `getrandom()`,
+  number generator to be seeded stop waiting, so blocking `getrandom()`,
   `/dev/random` reads and `poll()` on `/dev/random` cannot hang the guest.
-  `entropy_avail` and `RNDGETENTCNT` report a full pool. Output is still
-  real (non-reproducible) randomness.
-- `deterministic`: as `unblock`, and guest-visible random output becomes a
-  reproducible stream. Every run gets the same bytes, so keys and tokens
-  generated in the guest are the same across runs and across projects.
-  In-kernel randomness (ports, hash seeds, UUIDs) is never substituted.
+  On 6.13 the kernel still makes its own one jitter-seeding attempt first
+  (as a `/dev/urandom` read does). `entropy_avail` and `RNDGETENTCNT` report
+  a full pool. Output comes from the kernel's CRNG, which may not be seeded
+  yet: it differs between runs but is not guaranteed unpredictable. On 6.13,
+  in-kernel waiters such as `get_random_bytes_wait()` stop waiting too.
+- `deterministic`: as `unblock`, and reads of `/dev/random`, `/dev/urandom`
+  and `getrandom()` are served from a fixed keystream instead. The keystream
+  is the same every boot, but all readers share it, so which process gets
+  which bytes depends on the order of reads, and that varies with emulation
+  timing and with more than one CPU. Do not rely on a given key or token
+  repeating across runs. `AT_RANDOM` (stack canaries), ASLR, `boot_id` and
+  `uuid`, and all in-kernel random output (ports, hash seeds) stay random.
+
+Mode values are checked when the plugin loads: anything other than the three
+names (or 0, 1, 2) is a config error. An unquoted `off` is fine; `on`/`yes`
+are rejected. If the kernel never asks for a configured setting, a warning at
+the end of the run says so: the kernel predates the settings op and the
+setting did nothing.
 
 ```yaml
 plugins:
@@ -99,8 +111,9 @@ plugins:
 ```
 
 Projects created before this default existed do not have the plugin; add the
-block above by hand. Kernels without the igloobase settings op never query the
-plugin, so it does nothing there.
+block above by hand. Without the plugin the kernel's query goes unanswered; it
+asks a few times, then keeps `off` for the rest of the boot. Kernels without
+the igloobase settings op never query the plugin, so it does nothing there.
 
 ## Interfaces
 Track network interfaces referenced in executed commands. Results are

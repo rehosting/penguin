@@ -97,9 +97,9 @@ default_plugins: dict[str, dict] = {
     # Unblock guest randomness: without it, a daemon calling blocking
     # getrandom() or reading /dev/random can wait forever on a 4.10 guest,
     # because nothing under emulation credits the kernel's entropy pool
-    # (#918). "unblock" keeps real (non-reproducible) random output;
-    # "deterministic" is opt-in, since as a default it would give every
-    # rehost the same keys and tokens. Needs a kernel with the igloobase
+    # (#918). "unblock" keeps the kernel's own (possibly not yet seeded)
+    # CRNG output; "deterministic" is opt-in, since it replaces guest-visible
+    # random output with one fixed keystream. Needs a kernel with the igloobase
     # settings op; on older kernels the plugin is never queried.
     "igloo_settings": {
         "settings": {
