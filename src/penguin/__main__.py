@@ -18,7 +18,7 @@ from penguin import VERSION, getColoredLogger, yaml
 
 from .common import get_inits_from_proj
 from .gen_config import fakeroot_gen_config, fakeroot_refresh
-from .manager import PandaRunner, calculate_score
+from .manager import GRACEFUL_STOP, PandaRunner, calculate_score
 from .run_summary import write_run_summary
 from penguin.penguin_config import load_config
 
@@ -734,6 +734,9 @@ def run(ctx, project_dir, config, output, force, timeout, auto, from_snapshot,
 
     PROJECT_DIR is the path to project directory. For backwards compatability, a path to a config file within a project directory is also accepted.
     """
+    # Before any preparation: a SIGTERM now exits at once, and once the
+    # emulation runs it becomes a graceful stop.
+    GRACEFUL_STOP.install()
     _startup_checks(ctx.obj['VERBOSE'])
 
     project_dir, config = _resolve_project_and_config(project_dir, config)

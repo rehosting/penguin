@@ -22,18 +22,122 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 WRAPPER = REPO_ROOT / "penguin"
 
 
-def test_sigterm_is_forwarded_once_as_sigusr1(monkeypatch):
-    handlers = {}
+def _stop(monkeypatch):
     sent = []
-    monkeypatch.setattr(manager.signal, "signal", lambda sig, h: handlers.__setitem__(sig, h))
     monkeypatch.setattr(manager.os, "getpgid", lambda pid: pid + 1000)
     monkeypatch.setattr(manager.os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
+    return manager.GracefulStop(), sent
 
-    runner = manager.PandaRunner()
-    runner.forward_sigterm_as_graceful_stop(SimpleNamespace(pid=42))
-    handlers[signal.SIGTERM](signal.SIGTERM, None)
-    handlers[signal.SIGTERM](signal.SIGTERM, None)   # a second TERM does not escalate
-    assert sent == [(1042, signal.SIGUSR1)]
+
+def test_sigterm_is_forwarded_once_to_every_running_emulation(monkeypatch):
+    # compose runs one emulation per device, from worker threads
+    stop, sent = _stop(monkeypatch)
+    stop.register(SimpleNamespace(pid=42))
+    stop.register(SimpleNamespace(pid=43))
+    stop._handler(signal.SIGTERM, None)
+    stop._handler(signal.SIGTERM, None)   # a second TERM does not escalate
+    assert sorted(sent) == [(1042, signal.SIGUSR1), (1043, signal.SIGUSR1)]
+
+
+def test_sigterm_before_any_emulation_exits_at_once(monkeypatch):
+    # config checks / image generation: nothing to save, so do not make
+    # `penguin down` wait out its grace period
+    stop, sent = _stop(monkeypatch)
+    with pytest.raises(SystemExit) as e:
+        stop._handler(signal.SIGTERM, None)
+    assert e.value.code == 143 and sent == []
+
+
+def test_sigterm_after_the_emulation_lets_scoring_finish(monkeypatch):
+    stop, sent = _stop(monkeypatch)
+    p = SimpleNamespace(pid=42)
+    stop.register(p)
+    stop.unregister(p)
+    stop._handler(signal.SIGTERM, None)
+    assert sent == []
+
+
+def test_after_a_stop_request_no_emulation_starts(monkeypatch):
+    stop, sent = _stop(monkeypatch)
+    stop.register(SimpleNamespace(pid=42))
+    stop._handler(signal.SIGTERM, None)
+    with pytest.raises(RuntimeError):
+        stop.check_not_stopped()
+    # one spawned in the window between the check and the request still stops
+    stop.register(SimpleNamespace(pid=50))
+    assert (1050, signal.SIGUSR1) in sent
+
+
+GRACEFUL_CHILD = r"""
+import os, signal, subprocess, sys, threading, time
+from penguin.manager import GRACEFUL_STOP
+out, mode = sys.argv[1], sys.argv[2]
+GRACEFUL_STOP.install()
+open(os.path.join(out, "ready"), "w").close()
+if mode == "prep":
+    time.sleep(60)
+    sys.exit(0)
+# a stand-in emulation per device: on SIGUSR1 it writes its final file
+emu = ("import signal, sys, time\n"
+       "def h(s, f):\n"
+       "    open(sys.argv[1], 'w').write('done')\n"
+       "    sys.exit(0)\n"
+       "signal.signal(signal.SIGUSR1, h)\n"
+       "open(sys.argv[1] + '.up', 'w').close()\n"
+       "time.sleep(60)\n")
+def device(i):
+    GRACEFUL_STOP.check_not_stopped()
+    p = subprocess.Popen([sys.executable, "-c", emu, os.path.join(out, f"final{i}")],
+                         preexec_fn=os.setsid)
+    GRACEFUL_STOP.register(p)
+    p.wait()
+    GRACEFUL_STOP.unregister(p)
+threads = [threading.Thread(target=device, args=(i,)) for i in range(2)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+open(os.path.join(out, "summary"), "w").close()
+"""
+
+
+def _wait_for(path, seconds=20):
+    import time
+    deadline = time.monotonic() + seconds
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return path.exists()
+
+
+def _graceful_child(tmp_path, mode):
+    import sys
+    env = dict(os.environ, PYTHONPATH=str(REPO_ROOT / "src") + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    return subprocess.Popen([sys.executable, "-c", GRACEFUL_CHILD, str(tmp_path), mode], env=env)
+
+
+def test_sigterm_stops_compose_style_workers_gracefully(tmp_path):
+    """Real signals: emulations started from worker threads (compose) each get
+    the graceful stop and the main process still writes its summary."""
+    proc = _graceful_child(tmp_path, "devices")
+    try:
+        assert _wait_for(tmp_path / "final0.up") and _wait_for(tmp_path / "final1.up")
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=20) == 0
+    finally:
+        proc.kill()
+    assert (tmp_path / "final0").read_text() == "done"
+    assert (tmp_path / "final1").read_text() == "done"
+    assert (tmp_path / "summary").exists()
+
+
+def test_sigterm_during_preparation_exits_promptly(tmp_path):
+    proc = _graceful_child(tmp_path, "prep")
+    try:
+        assert _wait_for(tmp_path / "ready")
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=10) == 143
+    finally:
+        proc.kill()
 
 
 def test_no_timeout_warns(caplog, monkeypatch):
