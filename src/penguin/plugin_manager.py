@@ -190,6 +190,11 @@ class Plugin:
     # Opt-in argument schema. None means "legacy" (accept any args, no defaults).
     Args: Optional[Type[PluginArgs]] = None
 
+    # Set True on a plugin whose uninit() reads what other plugins write in
+    # their own uninit() (the verifier). unload_all() then unloads it after
+    # every plugin without the flag, whatever the load order.
+    unload_last: bool = False
+
     @classmethod
     def declares_args(cls) -> bool:
         """True if this class declares its own ``Args`` schema (not inherited)."""
@@ -1301,9 +1306,9 @@ class IGLOOPluginManager:
         # Call uninit method if it's present, at most once per plugin. A run
         # reaches unload_all() from several places (the timeout thread or
         # SIGUSR1 handler, PANDA's pre-shutdown callback, and the run loop's
-        # finally), and plugin uninit() is not written to run twice: the
-        # verifier, for one, re-evaluated with nothing left to check and
-        # overwrote a failing result with a pass.
+        # finally), and plugin uninit() is not written to run twice. Because
+        # only the first call counts, unload_all() orders plugins that read
+        # other plugins' final output (unload_last) after everything else.
         with self._uninit_lock:
             if getattr(pluginclass, "_penguin_uninit_called", False):
                 return
@@ -1313,17 +1318,20 @@ class IGLOOPluginManager:
 
     def unload_all(self) -> None:
         """
-        Unload all loaded plugins in reverse order of load time.
+        Unload all loaded plugins in reverse order of load time, except that
+        plugins with ``unload_last`` set go after all the others.
+
+        Each plugin's uninit() runs only on the first call (see unload()), so
+        that call must already have every other plugin's final files in place
+        when the verifier evaluates: health_final.yaml, the final
+        pseudofiles_failures.yaml, netbinds_lifecycle.csv and the db logger's
+        last flush are all written in uninit().
         """
-        # unload in reverse order of load time
-        plugin_list = {
-            k: v for k,
-            v in sorted(
-                self.plugins.items(),
-                key=lambda x: x[1].load_time)}
-        while plugin_list:
-            name, cls = plugin_list.popitem()
-            self.unload(cls)
+        by_load = sorted(self.plugins.values(), key=lambda p: p.load_time, reverse=True)
+        ordered = ([p for p in by_load if not getattr(type(p), "unload_last", False)]
+                   + [p for p in by_load if getattr(type(p), "unload_last", False)])
+        for plugin in ordered:
+            self.unload(plugin)
 
     def begin_work(self, description: str) -> PendingWork:
         """Register work a shutdown request waits for. Call ``done()`` on the handle when it ends."""
