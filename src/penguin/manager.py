@@ -20,6 +20,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from penguin import getColoredLogger
 from .common import yaml, CoreLoader
@@ -176,6 +177,101 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
     return score
 
 
+def _sigusr1_group(pid: int) -> bool:
+    """Send SIGUSR1 (the core plugin's graceful stop) to ``pid``'s process group."""
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGUSR1)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+class GracefulStop:
+    """
+    Process-wide SIGTERM handling for ``penguin run`` and ``penguin compose``.
+
+    ``docker stop`` / ``penguin down`` send SIGTERM to the container's main
+    process, which is this one (PID 1, so without a handler the signal is
+    ignored and the container is killed when the grace period ends). The
+    handler must be installed from the main thread, before any preparation
+    starts, and must cover every emulation child the process runs: compose
+    starts one per device from worker threads.
+
+    - Emulation children running: each gets SIGUSR1, which the core plugin
+      handles by unloading plugins (writing the final result files) and
+      ending the analysis. The process then finishes normally.
+    - No emulation started yet (config checks, image generation): there are
+      no results to keep, so the process exits at once (SystemExit 143)
+      instead of waiting out the grace period.
+    - Emulations already finished (scoring, summary): the process finishes.
+
+    Children registered after the stop request get SIGUSR1 straight away, and
+    :meth:`check_not_stopped` keeps new ones from starting. A repeated
+    SIGTERM does not escalate.
+    """
+
+    def __init__(self) -> None:
+        self.logger = getColoredLogger("penguin.run_manager")
+        # Re-entrant: the handler runs on the main thread, possibly while that
+        # thread is inside register()/unregister().
+        self._lock = threading.RLock()
+        self._children: set = set()
+        self.requested = False
+        self._started = False
+        self.installed = False
+
+    def install(self) -> bool:
+        """Install the SIGTERM handler. Must be called from the main thread."""
+        try:
+            signal.signal(signal.SIGTERM, self._handler)
+        except ValueError:
+            return self.installed
+        self.installed = True
+        return True
+
+    def _handler(self, signum, frame) -> None:
+        if self.requested:
+            self.logger.warning("SIGTERM received again; graceful stop already requested")
+            return
+        self.requested = True
+        with self._lock:
+            children = list(self._children)
+            started = self._started
+        if children:
+            self.logger.warning(
+                f"SIGTERM received, stopping {len(children)} emulation(s) gracefully "
+                "(plugins unload, results are written)")
+            for pid in children:
+                _sigusr1_group(pid)
+        elif not started:
+            self.logger.warning("SIGTERM received before the emulation started; exiting")
+            raise SystemExit(128 + signal.SIGTERM)
+        else:
+            self.logger.warning("SIGTERM received after the emulation ended; finishing up")
+
+    def check_not_stopped(self) -> None:
+        """Raise if a stop was requested, so no new emulation starts."""
+        if self.requested:
+            raise RuntimeError("Stop requested (SIGTERM) before this emulation started; not starting it")
+
+    def register(self, p: subprocess.Popen) -> None:
+        with self._lock:
+            self._children.add(p.pid)
+            self._started = True
+        if self.requested:
+            # The request came between check_not_stopped() and the spawn.
+            _sigusr1_group(p.pid)
+
+    def unregister(self, p: subprocess.Popen) -> None:
+        with self._lock:
+            self._children.discard(p.pid)
+
+
+#: The one instance per process. ``penguin run`` and ``penguin compose``
+#: install it on the main thread before preparing anything.
+GRACEFUL_STOP = GracefulStop()
+
+
 class PandaRunner:
     """
     Wrapper class for running penguin_run in a subprocess.
@@ -234,36 +330,6 @@ class PandaRunner:
         except ValueError:
             # compose runs each device in a worker thread; SIGINT forwarding is only
             # installable from the main thread, so Ctrl+C escalation is skipped there.
-            pass
-
-    def forward_sigterm_as_graceful_stop(self, p: subprocess.Popen) -> None:
-        """
-        Turn a SIGTERM to this process into a graceful stop of the run.
-
-        ``docker stop``, a harness timeout and ``penguin down`` all end a run
-        with SIGTERM to the container's main process -- this one. The emulation
-        child runs in its own session, so it never saw the signal: it was
-        killed later without unloading plugins, and every result file written
-        in a plugin's uninit (health_final.yaml, env_missing.yaml, the final
-        pseudofiles_failures.yaml, ...) was missing. Forward it as SIGUSR1,
-        which the core plugin already handles by unloading plugins and ending
-        the analysis, then let run() finish normally (scoring included).
-
-        :param p: Subprocess to stop.
-        :type p: subprocess.Popen
-        """
-        def handler(signum, frame):
-            if getattr(self, "_sigterm_forwarded", False):
-                self.logger.warning("SIGTERM received again; graceful stop already requested")
-                return
-            self._sigterm_forwarded = True
-            self.logger.warning("SIGTERM received, stopping the run gracefully (plugins unload, results are written)")
-            self._send_sigusr1(p.pid)
-        try:
-            signal.signal(signal.SIGTERM, handler)
-        except ValueError:
-            # Not the main thread (compose workers); the main thread's handler
-            # applies there.
             pass
 
     def run(
@@ -378,11 +444,21 @@ class PandaRunner:
         if extra_env:
             popen_env = os.environ.copy()
             popen_env.update({k: str(v) for k, v in extra_env.items()})
+        # A SIGTERM (docker stop, penguin down, a harness timeout) becomes a
+        # graceful stop of the emulation child, which runs in its own session
+        # and would otherwise be killed later without unloading plugins: every
+        # result file written in a plugin's uninit (health_final.yaml,
+        # env_missing.yaml, the final pseudofiles_failures.yaml, ...) would be
+        # lost. The CLI installs the handler before preparation starts; this
+        # covers other callers that run on the main thread.
+        GRACEFUL_STOP.install()
+        GRACEFUL_STOP.check_not_stopped()
+        p = None
         try:
             # Without stdout argument, the output will be printed to the console - great
             p = subprocess.Popen(cmd, preexec_fn=os.setsid, env=popen_env)
+            GRACEFUL_STOP.register(p)
             self.catch_and_forward_sigint(p)
-            self.forward_sigterm_as_graceful_stop(p)
             p.wait(timeout=timeout_s + 10 if timeout_s else None)
         except subprocess.TimeoutExpired:
             self.logger.info(
@@ -394,6 +470,9 @@ class PandaRunner:
                 p.kill()
         except subprocess.CalledProcessError as e:
             self.logger.error(f"Error running {conf_yaml}: {e}")
+        finally:
+            if p is not None:
+                GRACEFUL_STOP.unregister(p)
 
         elapsed = time.time() - start
         self.logger.info(f"Emulation finishes after {elapsed:.02f} seconds with return code {p.returncode if p else 'N/A'} for {conf_yaml}")
