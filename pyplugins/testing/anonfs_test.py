@@ -1,7 +1,7 @@
 from penguin import Plugin, plugins
 from os.path import join
 from wrappers.ptregs_wrap import PtRegsWrapper
-from hyperfile.models.base import AnonFile, SocketFile, FilePtr, CharPtr, SizeT, LoffTPtr, SocketPtr, MsgHdrPtr
+from hyperfile.models.base import AnonFile, SocketFile, FilePtr, CharPtr, SizeT, LoffTPtr, SocketPtr, MsgHdrPtr, PollTablePtr
 from apis.syscalls import ValueFilter
 from dwarffi import Ptr, BoundTypeInstance
 
@@ -86,6 +86,12 @@ class MockSocket(SocketFile):
             f.write(f"MOCK_SOCKET_RECEIVED:{int(total_len)}\n")
 
         ptregs.retval = int(total_len)
+
+    def poll(self, ptregs: PtRegsWrapper, file: FilePtr, sock: SocketPtr, poll_table: PollTablePtr):
+        # Writable but never readable. The driver's fallback for a socket
+        # without a model poll is readable and writable, so the guest's
+        # anonfs_sock_py.py can tell whether this handler was called.
+        ptregs.retval = 0x4  # POLLOUT
 
 
 class AnonfsTest(Plugin):
