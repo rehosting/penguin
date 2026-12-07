@@ -26,6 +26,12 @@ plugins:
         type: file_contains
         file: syscall_strfilter.txt
         string: "strfilter long endswith: passed"
+      # string-filter hooks unregistered and re-registered while a second
+      # process keeps running syscalls they match; the guest must survive
+      strfilter_churn:
+        type: file_contains
+        file: syscall_strfilter.txt
+        string: "strfilter churn: passed"
       strfilter_no_false_match:
         type: file_not_contains
         file: syscall_strfilter.txt
@@ -44,6 +50,19 @@ static_files:
       $BB cat /tmp/sf_long_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > /dev/null 2>&1
       # must not match
       $BB cat /tmp/sf_exac /tmp/sf_neg /tmp/x.sf_nsfx.no /tmp/sf_long_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx > /dev/null 2>&1
+      # churn: one process keeps opening the matching path while this one
+      # makes the host unregister and re-register its hooks 40 times
+      ( i=0; while [ $i -lt 150 ]; do
+          $BB cat /tmp/sf_churn_hit /tmp/sf_churn_hit /tmp/sf_churn_hit /tmp/sf_churn_hit > /dev/null 2>&1
+          i=$((i+1)); done ) &
+      hit_pid=$!
+      i=0
+      while [ $i -lt 40 ]; do
+        $BB cat /tmp/sf_churn_flip_$i /tmp/sf_churn_hit > /dev/null 2>&1
+        i=$((i+1))
+      done
+      wait $hit_pid
+      $BB cat /tmp/sf_churn_done > /dev/null 2>&1
       echo "syscall_strfilter: done"
       exit 0
     mode: 73
