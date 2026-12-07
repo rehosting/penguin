@@ -27,6 +27,11 @@ class Verifier(Plugin):
     Verifies the results of a system run against a set of named test conditions.
     """
 
+    # Conditions read files other plugins finish in their uninit()
+    # (health_final.yaml, pseudofiles_failures.yaml, plugins.db, ...), so
+    # evaluate after all of them.
+    unload_last = True
+
     class Args(PluginArgs):
         conditions: Optional[Dict[str, dict]] = Field(
             default=None, description="Mapping of test-case name to its test definition (each must have a 'type')."
@@ -268,9 +273,9 @@ class Verifier(Plugin):
     def uninit(self):
         if hasattr(self, "shutdown_event"):
             self.shutdown_event.set()
-        # Write the verdict once. A second call evaluates whatever is left at
-        # the very end of teardown and must not replace the result already
-        # written (a failure overwritten by a vacuous pass is a false green).
+        # Write the verdict once. The plugin manager runs this after every
+        # other plugin's uninit (unload_last), so the first evaluation already
+        # sees every final file; a direct second call does not rewrite it.
         if getattr(self, "_verdict_written", False):
             self.logger.debug("Verifier already wrote its result; not re-evaluating")
             return
