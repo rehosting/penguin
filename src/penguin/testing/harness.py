@@ -188,8 +188,11 @@ class _SyscallRegistry:
                 on_return=None, **kwargs) -> Callable:
         def decorator(func):
             name, oe, orr = _parse_syscall_pattern(name_or_pattern, on_enter, on_return)
+            # kwargs keeps arg_filters/retval_filter/...: dispatch_syscall does
+            # not apply them (that's the kernel's job), but a test can.
             self._hooks.append({"name": name, "on_enter": oe, "on_return": orr,
-                                "handler": func, "pattern": name_or_pattern})
+                                "handler": func, "pattern": name_or_pattern,
+                                "kwargs": dict(kwargs)})
             return func
         return decorator
 
