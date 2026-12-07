@@ -661,10 +661,10 @@ none
 
 |||
 |-|-|
-|__Type__|`"qcow_ext4"` or `"jffs2"` or null|
+|__Type__|`"qcow_ext4"` or `"jffs2"` or `"initramfs"` or null|
 |__Default__|`null`|
 
-Format penguin writes the assembled rootfs (firmware + igloo overlay + preinit) into. Unset/'qcow_ext4' (default) = today's ext4-in-qcow on /dev/vda, unchanged. 'jffs2' repacks the SAME assembled tree into a JFFS2 image (mkfs.jffs2) for a NAND board to mount as its own rootfs -- preinit and the whole penguin userspace ride along. Board picks the image up via core.qemu_env (e.g. AT91_NAND_IMAGE). Extensible to ubifs/squashfs.
+Format penguin writes the assembled rootfs (firmware + igloo overlay + preinit) into. Unset/'qcow_ext4' (default) = today's ext4-in-qcow on /dev/vda, unchanged. 'jffs2' repacks the SAME assembled tree into a JFFS2 image (mkfs.jffs2) for a NAND board to mount as its own rootfs -- preinit and the whole penguin userspace ride along. Board picks the image up via core.qemu_env (e.g. AT91_NAND_IMAGE). 'initramfs' packs it as an xz newc cpio and passes it as -initrd, for a kernel with no block device penguin can attach (set core.kernel_cmdline with rdinit=/igloo/boot/preinit). Extensible to ubifs/squashfs.
 
 ```yaml
 qcow_ext4
@@ -672,6 +672,10 @@ qcow_ext4
 
 ```yaml
 jffs2
+```
+
+```yaml
+initramfs
 ```
 
 ### `core.rootfs_format_opts` Root filesystem repack options
