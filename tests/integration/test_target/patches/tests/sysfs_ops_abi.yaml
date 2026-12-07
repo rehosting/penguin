@@ -1,9 +1,12 @@
 # tests/integration/test_target/patches/tests/sysfs_ops_abi.yaml
 # S7: a kobj_attribute under a kobject whose sysfs_ops call show(obj, buf)
-# (bus, driver) or swap arguments (module) would get a stale register as its
-# buffer. The driver refuses those dirs' files (-EOPNOTSUPP). Placement in
-# dirs with compatible ops (device, class, plain kobjects) is covered by the
-# other tests. All kernels/arches.
+# (bus, driver) would get a stale register as its buffer. The driver refuses
+# those dirs' files (-EOPNOTSUPP). module_sysfs_ops swaps the first two
+# arguments but keeps buf/count in place, so files under /sys/module/<m>/ (and
+# its parameters/ group) are allowed, as on main; a dir under a built-in
+# module's kobject is allowed too (it is never released). Placement in dirs
+# with compatible ops (device, class, plain kobjects) is covered by the other
+# tests. All kernels/arches.
 plugins:
   verifier:
     conditions:
@@ -11,6 +14,11 @@ plugins:
         type: file_contains
         file: console.log
         string: "/tests/sysfs_ops_abi.sh PASS"
+      # TODO(console-crash-scanner): these strings miss real crashes (ARM
+      # "Internal error:", 4.10 x86 "general protection fault", MIPS "Kernel
+      # bug detected", "BUG: scheduling while atomic", ...). Switch these
+      # checks to a shared console crash scanner once one exists, instead of
+      # adding more strings per yaml.
       # Shared kernel-health checks for the portal-parents tests (identical in
       # every sysfs_* patch, so merging them is a no-op). One condition per
       # string: file_not_contains with `strings` passes if ANY is absent.
@@ -56,6 +64,18 @@ pseudofiles:
       val: "m"
     write:
       model: discard
+  /sys/module/printk/parameters/portal_mp:
+    read:
+      model: const_buf
+      val: "mp"
+    write:
+      model: discard
+  /sys/module/printk/portal_md/x:
+    read:
+      model: const_buf
+      val: "md"
+    write:
+      model: discard
 
 static_files:
   /tests/sysfs_ops_abi.sh:
@@ -72,7 +92,12 @@ static_files:
       }
 
       [ -e /sys/bus/platform/portal_b ] && fail "file attached to the bus kobject (bus_sysfs_ops)"
-      [ -e /sys/module/printk/portal_m ] && fail "file attached to the module kobject (module_sysfs_ops)"
+      # module_sysfs_ops: allowed (buf/count in the kobj_attribute slots)
+      expect /sys/module/printk/portal_m m
+      expect /sys/module/printk/parameters/portal_mp mp
+      expect /sys/module/printk/portal_md/x md
+      echo x > /sys/module/printk/portal_m || fail "store through module_attr_store"
+      expect /sys/module/printk/portal_m m
       $bb cat /sys/bus/platform/drivers_autoprobe || fail "bus attrs broken"
       $bb ls /sys/module/printk/parameters || fail "module params broken"
       echo "/tests/sysfs_ops_abi.sh PASS"
