@@ -80,3 +80,36 @@ def test_start_candidates_are_the_fallback(tmp_path):
     _file(fs, "/etc/rc.start")
     _file(fs, "/bin/start")
     assert _finder(fs).inits == ["/bin/start", "/etc/rc.start"]
+
+
+def test_directory_symlinks_resolve_inside_the_firmware_root(tmp_path):
+    # bin -> /usr/bin is absolute: on the host it would reach the host's
+    # /usr/bin/sh. The firmware has no sh at all.
+    fs = tmp_path / "fs"
+    (fs / "usr" / "bin").mkdir(parents=True)
+    os.symlink("/usr/bin", fs / "bin")
+    (fs / "sbin").mkdir()
+    os.symlink("/bin/sh", fs / "sbin" / "init")
+    assert _finder(fs).inits == []
+
+    # Once the firmware has it, the same links resolve to it.
+    _file(fs, "/usr/bin/sh")
+    assert _finder(fs).inits == ["/sbin/init"]
+
+
+def test_relative_links_climbing_above_the_root_stop_at_the_root(tmp_path):
+    # The kernel clamps ".." at "/", so ../../bin/sh from /sbin is
+    # /bin/sh in the guest.
+    fs = tmp_path / "fs"
+    _file(fs, "/bin/sh")
+    (fs / "sbin").mkdir()
+    os.symlink("../../bin/sh", fs / "sbin" / "init")
+    assert _finder(fs).inits == ["/sbin/init"]
+
+
+def test_symlink_loop_is_not_a_candidate(tmp_path):
+    fs = tmp_path / "fs"
+    (fs / "sbin").mkdir(parents=True)
+    os.symlink("/sbin/a", fs / "sbin" / "init")
+    os.symlink("/sbin/init", fs / "sbin" / "a")
+    assert _finder(fs).inits == []
