@@ -215,3 +215,106 @@ def test_core_acts_on_sigusr1_without_the_main_thread(tmp_path, monkeypatch):
         signal.signal(signal.SIGUSR1, old_handler)
     assert ended == [True] and unloads == [True]
     assert (tmp_path / ".ran").exists()
+
+
+# A container engine with state: containers and the networks attached to
+# them, network labels, and a log of every call.
+STATEFUL_ENGINE = r'''import json, sys
+state_path = sys.argv[0] + ".json"
+st = json.load(open(state_path))
+a = sys.argv[1:]
+st["log"].append(" ".join(a))
+out, rc = "", 0
+def save():
+    json.dump(st, open(state_path, "w"))
+def attached(nw):
+    return [c for c, nets in st["containers"].items() if nw in nets]
+def opt(name):
+    return a[a.index(name) + 1] if name in a else None
+if a[:1] == ["ps"]:
+    out = ""
+elif a[:1] == ["inspect"]:
+    name = a[-1]
+    if name in st["containers"]:
+        out = "".join(n + "\n" for n in st["containers"][name])
+    else:
+        rc = 1
+elif a[:2] == ["network", "ls"]:
+    f = opt("--filter")
+    for nw, labels in st["networks"].items():
+        if f is None:
+            out += nw + "\n"
+        else:
+            k, _, v = f[len("label="):].partition("=")
+            if k in labels and (not v or labels[k] == v):
+                out += nw + "\n"
+elif a[:2] == ["network", "inspect"]:
+    if a[2] in st["networks"]:
+        out = f"{len(attached(a[2]))}\n"
+    else:
+        rc = 1
+elif a[:2] == ["network", "rm"]:
+    for nw in a[2:]:
+        if nw in st["networks"] and not attached(nw):
+            del st["networks"][nw]
+        else:
+            rc = 1
+elif a[:1] in (["stop"], ["rm"]):
+    rc = 0 if st["containers"].pop(a[-1], None) is not None else 1
+save()
+sys.stdout.write(out)
+sys.exit(rc)
+'''
+
+
+def _down(tmp_path, state, *args):
+    import json
+    engine = tmp_path / "bin" / "fake-engine"
+    engine.parent.mkdir(exist_ok=True)
+    import sys
+    # this interpreter, not /usr/bin/env (absent in the nix check sandbox)
+    engine.write_text(f"#!{sys.executable}\n" + STATEFUL_ENGINE)
+    engine.chmod(0o755)
+    state.setdefault("log", [])
+    (tmp_path / "bin" / "fake-engine.json").write_text(json.dumps(state))
+    env = dict(os.environ, PENGUIN_CONTAINER_ENGINE=str(engine),
+               PATH=f"{engine.parent}:{os.environ['PATH']}", PENGUIN_STOP_TIMEOUT="1")
+    proc = subprocess.run(["bash", str(WRAPPER), *args], cwd=tmp_path, env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads((tmp_path / "bin" / "fake-engine.json").read_text()), proc.stdout
+
+
+OWNED = {"penguin.network": "1"}
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_removes_only_this_runs_networks(tmp_path):
+    state = {
+        "containers": {"proj-ctr": ["nw_1"], "other-ctr": ["nw_2"]},
+        "networks": {
+            "nw_1": dict(OWNED, **{"penguin.container": "proj-ctr"}),    # attached
+            "nw_9": dict(OWNED, **{"penguin.container": "proj-ctr"}),    # leaked by an earlier run
+            "nw_2": dict(OWNED, **{"penguin.container": "other-ctr"}),   # another run, attached
+            "nw_3": dict(OWNED, **{"penguin.container": "starting-ctr"}),  # another run, not attached yet
+            "nw_4": dict(OWNED),                                          # unlabelled, dangling
+        },
+    }
+    after, out = _down(tmp_path, state, "--name", "proj-ctr", "down")
+    assert sorted(after["networks"]) == ["nw_2", "nw_3", "nw_4"]
+    assert list(after["containers"]) == ["other-ctr"]
+    assert "Removed network: nw_1" in out and "Removed network: nw_9" in out
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_all_dangling_is_the_explicit_sweep(tmp_path):
+    state = {
+        "containers": {"other-ctr": ["nw_2"]},
+        "networks": {"nw_2": dict(OWNED), "nw_3": dict(OWNED), "nw_4": {}},
+    }
+    after, out = _down(tmp_path, state, "--name", "gone-ctr", "down", "--all-dangling")
+    # nw_4 has no label but the legacy nw_ prefix, so it is swept too
+    assert sorted(after["networks"]) == ["nw_2"]
+    assert "Reaped 2 dangling penguin network(s)." in out
