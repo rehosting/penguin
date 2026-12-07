@@ -327,10 +327,18 @@ class PseudofileTracker(Plugin):
         # ---------------------------------------------------------
         # Only "sys_ioctl" is needed because the C proxy's normalize_syscall_name
         # transparently folds "compat_sys_ioctl" into the same hash bucket!
-        syscalls.syscall(
-            "sys_ioctl", on_return=True,
-            retval_filter=ValueFilter.exact(-25)  # -ENOTTY
-        )(self._handle_ioctl_enotty)
+        # TTY ioctls (0x5400-0x54ff) are dropped by ignore_cmd() anyway, and
+        # they are most of the -ENOTTYs: libc's isatty() (TCGETS) on every
+        # stdio stream that isn't a tty. Keep them in the guest: one hook
+        # below the range, one above. (The kernel compares the command as a
+        # signed long, so a 32-bit command with the top bit set lands in the
+        # "below" hook: still delivered, never dropped.)
+        for cmd_filter in (ValueFilter.less(0x5400), ValueFilter.greater(0x54FF)):
+            syscalls.syscall(
+                "sys_ioctl", on_return=True,
+                arg_filters=[None, cmd_filter],
+                retval_filter=ValueFilter.exact(-25)  # -ENOTTY
+            )(self._handle_ioctl_enotty)
 
     # --- Handlers ---
 

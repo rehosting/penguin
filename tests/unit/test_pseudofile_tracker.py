@@ -20,6 +20,7 @@ import pytest
 import yaml
 
 from penguin.testing import load_module, load_pyplugin
+from penguin.testing.harness import drive
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TRACKER = str(REPO_ROOT / "pyplugins" / "hyperfile" / "pseudofile_tracker.py")
@@ -61,6 +62,47 @@ def _load(tmp_path, isf, mem=None, osi=None, args=None):
     # The handlers normalize raw retvals via panda; tests pass signed values.
     lp.panda.from_unsigned_guest = lambda v: v
     return lp
+
+
+def _filter_matches(vft, f, value, string):
+    """The kernel's value_matches_filter() for the filter types the tracker
+    uses. `string` stands in for the guest string at a pointer argument."""
+    if f is None:
+        return True
+    t = f.filter_type
+    pat = (f.pattern or b"").rstrip(b"\x00").decode()
+    if t == vft.SYSCALLS_HC_FILTER_EXACT:
+        return value == f.value
+    if t == vft.SYSCALLS_HC_FILTER_LESS:
+        return value < f.value
+    if t == vft.SYSCALLS_HC_FILTER_GREATER:
+        return value > f.value
+    if t == vft.SYSCALLS_HC_FILTER_STR_STARTSWITH:
+        return string.startswith(pat)
+    if t == getattr(vft, "SYSCALLS_HC_FILTER_STR_NOT_STARTSWITH", None):
+        return not string.startswith(pat)
+    raise AssertionError(f"filter type {t} not modelled here")
+
+
+def _kernel_dispatch(lp, name, retval, *sysargs, string=""):
+    """Deliver one syscall return the way the driver does: only to the hooks
+    whose retval and argument filters match. Returns how many hooks fired."""
+    vft = type(lp.plugin).__init__.__globals__["ValueFilter"].__init__.__globals__["vft"]
+    clean = name[4:] if name.startswith("sys_") else name
+    fired = 0
+    for h in lp.manager.syscall_hooks:
+        if h["name"] != clean or not h["on_return"]:
+            continue
+        kw = h.get("kwargs", {})
+        if not _filter_matches(vft, kw.get("retval_filter"), retval, None):
+            continue
+        afs = kw.get("arg_filters") or []
+        if not all(_filter_matches(vft, f, sysargs[i] if i < len(sysargs) else 0, string)
+                   for i, f in enumerate(afs)):
+            continue
+        drive(lp._bind(h["handler"])(None, _proto(name), _syscall(retval), *sysargs))
+        fired += 1
+    return fired
 
 
 def _syscall(retval=-2):
@@ -236,8 +278,7 @@ def test_flush_is_eager_not_only_at_uninit(tmp_path, igloo_ko_isf):
 def test_ioctl_enotty_recorded_with_suggestion(tmp_path, igloo_ko_isf):
     lp = _load(tmp_path, igloo_ko_isf,
                osi=_Osi("wdog", 5, fd_name="/dev/watchdog"))
-    lp.dispatch_syscall("sys_ioctl", None, _proto("sys_ioctl"), _syscall(-25),
-                        4, 0x6700, 0, on_return=True)
+    assert _kernel_dispatch(lp, "sys_ioctl", -25, 4, 0x6700, 0) == 1
     lp.finalize()
     _, data = _failures(lp)
     entry = data["/dev/watchdog"]
@@ -248,11 +289,10 @@ def test_ioctl_enotty_recorded_with_suggestion(tmp_path, igloo_ko_isf):
 
 def test_ioctl_tty_cmds_and_proc_paths_ignored(tmp_path, igloo_ko_isf):
     lp = _load(tmp_path, igloo_ko_isf, osi=_Osi(fd_name="/dev/ttyS0"))
-    lp.dispatch_syscall("sys_ioctl", None, _proto("sys_ioctl"), _syscall(-25),
-                        4, 0x5401, 0, on_return=True)  # TCGETS: TTY range
+    # TCGETS (TTY range): dropped by the hooks' own filters now
+    assert _kernel_dispatch(lp, "sys_ioctl", -25, 4, 0x5401, 0) == 0
     lp2 = _load(tmp_path, igloo_ko_isf, osi=_Osi(fd_name="/proc/sys/foo"))
-    lp2.dispatch_syscall("sys_ioctl", None, _proto("sys_ioctl"), _syscall(-25),
-                         4, 0x6700, 0, on_return=True)
+    assert _kernel_dispatch(lp2, "sys_ioctl", -25, 4, 0x6700, 0) == 1
     for plugin in (lp, lp2):
         plugin.finalize()
         _, data = _failures(plugin)
@@ -320,3 +360,14 @@ def test_ranking_by_impact_with_crash_join(tmp_path, igloo_ko_isf):
     assert data["/dev/mtd"]["impact"]["crashing_callers"] == 0
     assert "callers" not in data["/sys/foo/missing"]
     assert "# TODO" in text
+
+
+def test_ioctl_hooks_split_around_the_tty_range(tmp_path, igloo_ko_isf):
+    """Every -ENOTTY command outside 0x5400-0x54ff reaches exactly one hook,
+    and the TTY range (which ignore_cmd() would drop) reaches none."""
+    lp = _load(tmp_path, igloo_ko_isf, osi=_Osi(fd_name="/dev/watchdog"))
+    for cmd in (0, 0x53FF, 0x6700, 0x80045430 - (1 << 32), 0x80045430):
+        assert _kernel_dispatch(lp, "sys_ioctl", -25, 4, cmd, 0) == 1, hex(cmd)
+    for cmd in (0x5400, 0x5401, 0x54FF):
+        assert _kernel_dispatch(lp, "sys_ioctl", -25, 4, cmd, 0) == 0, hex(cmd)
+    assert _kernel_dispatch(lp, "sys_ioctl", -22, 4, 0x6700, 0) == 0  # not -ENOTTY
