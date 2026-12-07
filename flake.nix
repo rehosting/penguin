@@ -741,6 +741,15 @@
                 missingModule = run (header + "  4.10/armel\t/nix/store/aaaa-igloo-kernel-4.10-armel\n");
                 extraModule = run (header + "  4.10/armel\t/nix/store/aaaa-igloo-kernel-4.10-armel\n  6.13/arm64\t/nix/store/bbbb-igloo-kernel-6.13-arm64\n  6.13/riscv64\t/nix/store/eeee-igloo-kernel-6.13-riscv64\n");
                 noCells = run "BUILT_AGAINST.txt with no cell lines\n";
+                # A driver tree with no BUILT_AGAINST.txt (here: this repo's
+                # nix/ directory) must fail with the explanatory throw.
+                noManifest = builtins.tryEval (
+                  import ./nix/check-built-against.nix {
+                    inherit (pkgs) lib;
+                    igloo-driver = ./nix;
+                    linuxBuilderPackages = lbPkgs;
+                  }
+                );
               };
             in
             assert cases.match.success && cases.match.value == "/nix/store/dddd-driver";
@@ -748,7 +757,8 @@
             assert !cases.missingModule.success;
             assert !cases.extraModule.success;
             assert !cases.noCells.success;
-            "match passes; wrongKernel, missingModule, extraModule, noCells fail";
+            assert !cases.noManifest.success;
+            "match passes; wrongKernel, missingModule, extraModule, noCells, noManifest fail";
         in
         {
           # Evaluating this derivation evaluates the asserts above, and its
