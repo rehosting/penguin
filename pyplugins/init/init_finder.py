@@ -20,6 +20,12 @@ _START_WORD = re.compile(r"(^|[\W_])start([\W_]|$)")
 _START_HELPERS = ("start-stop-daemon",)
 
 
+def _start_only(rel: str) -> bool:
+    """True if a candidate's name matched only through the word "start"."""
+    name = rel.split("/")[-1]
+    return "init" not in name and "rcS" not in name
+
+
 def _resolve_in_root(fsroot: str, rel: str) -> str | None:
     """
     Resolve ``rel`` (a path inside the extracted filesystem) to a host path,
@@ -98,6 +104,13 @@ class InitFinder(InitPlugin):
             only_fs_inits.sort(key=lambda x: len(x))
             inits = common_inits + only_fs_inits
         '''
+
+        # Names that matched only through the word "start" (rc.start, start.sh,
+        # /bin/start) are a fallback: a short start helper must not outrank a
+        # real init such as /usr/sbin/sysinit, so they go after every
+        # init/rcS-named candidate (the sort is stable, so each group stays
+        # shortest first).
+        inits.sort(key=_start_only)
 
         # Now rank our init options, using the same ranking as Firmadyne/Firmae where
         # a few specific inits are prioritized, then fallback to others
