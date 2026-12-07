@@ -135,18 +135,60 @@ def test_mixed_known_and_unknown(tmp_path):
     assert cases == {"good": False, "bogus": True}
 
 
-# ------------------------------------------------------------ runs only once
+# ------------------------------------------- evaluated after every other uninit
 
-def test_second_uninit_does_not_overwrite_a_failure(tmp_path):
-    _condition_file(tmp_path, "console.log", "hello world\n")
+def _writer_and_verifier(tmp_path, verifier_loaded_last=True):
+    """A manager holding a plugin that writes its final file in uninit() (as
+    health, pseudofiles, netbinds and the db logger do) and the real verifier
+    with a condition on that file."""
+    import datetime
+
+    from penguin.plugin_manager import IGLOOPluginManager, Plugin
+
+    class Writer(Plugin):
+        def uninit(self):
+            _condition_file(tmp_path, "health_final.yaml", "ok: true\n")
+
     lp = _load(tmp_path, conditions={
-        "absent": {"type": "file_contains", "file": "console.log", "string": "nope"},
+        "health": {"type": "file_contains", "file": "health_final.yaml", "string": "ok: true"},
     })
-    lp.plugin.uninit()
-    # Teardown continues and the file changes; a late re-evaluation would pass.
-    _condition_file(tmp_path, "console.log", "nope\n")
-    lp.plugin.uninit()
+    writer = Writer.__new__(Writer)
+    verifier = lp.plugin
+    early, late = datetime.datetime(2026, 1, 1, 0, 0, 1), datetime.datetime(2026, 1, 1, 0, 0, 2)
+    writer.load_time, verifier.load_time = (early, late) if verifier_loaded_last else (late, early)
+
+    mgr = IGLOOPluginManager()
+    mgr.initialize(None, {})
+    mgr.plugins = {"Writer": writer, "Verifier": verifier}
+    return mgr
+
+
+def test_verifier_reads_files_written_by_later_unloading_plugins(tmp_path):
+    # unload_all() runs in reverse load order, so a verifier loaded after a
+    # writer (e.g. added by a patch) used to run first and freeze a failure
+    # before the writer's final file existed. The shutdown paths call
+    # unload_all() up to three times; the verdict must be the informed one.
+    mgr = _writer_and_verifier(tmp_path, verifier_loaded_last=True)
+    mgr.unload_all()
+    mgr.unload_all()
+    mgr.unload_all()
 
     tests, failures, cases = _suite(tmp_path)
-    assert (tests, failures) == (1, 1)
-    assert cases == {"absent": True}
+    assert (tests, failures) == (1, 0)
+    assert cases == {"health": False}
+
+
+def test_verifier_loaded_first_still_runs_last(tmp_path):
+    mgr = _writer_and_verifier(tmp_path, verifier_loaded_last=False)
+    mgr.unload_all()
+
+    tests, failures, cases = _suite(tmp_path)
+    assert (tests, failures) == (1, 0)
+
+
+def test_verifier_evaluates_once(tmp_path):
+    mgr = _writer_and_verifier(tmp_path)
+    mgr.unload_all()
+    (tmp_path / "verifier.xml").unlink()
+    mgr.unload_all()
+    assert not (tmp_path / "verifier.xml").exists()

@@ -127,3 +127,27 @@ def test_unload_runs_uninit_once(manager):
     manager.unload(p)
     manager.unload(p)
     assert calls == [p]
+
+
+def test_unload_all_runs_unload_last_plugins_after_the_rest(manager):
+    # Reverse load order, except unload_last plugins go after every other one.
+    import datetime
+    order = []
+
+    class Normal(plugin_manager.Plugin):
+        def uninit(self):
+            order.append(self.tag)
+
+    class Late(Normal):
+        unload_last = True
+
+    plugins = {}
+    for i, (cls, tag) in enumerate([(Normal, "a"), (Late, "late"), (Normal, "b")]):
+        p = cls.__new__(cls)
+        p.tag = tag
+        p.load_time = datetime.datetime(2026, 1, 1, 0, 0, i)
+        plugins[tag] = p
+    manager.plugins = plugins
+    manager.unload_all()
+    manager.unload_all()
+    assert order == ["b", "a", "late"]
