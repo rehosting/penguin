@@ -331,6 +331,24 @@ class ValueFilter:
         return cls(filter_type=vft.SYSCALLS_HC_FILTER_STR_ENDSWITH,
                    pattern=cls._encode_pattern(pattern))
 
+    @classmethod
+    def string_not_startswith_supported(cls) -> bool:
+        """
+        Whether the loaded igloo driver has the STR_NOT_STARTSWITH filter
+        (it is read from the driver's ISF, so older drivers lack it).
+        """
+        return hasattr(vft, "SYSCALLS_HC_FILTER_STR_NOT_STARTSWITH")
+
+    @classmethod
+    def string_not_startswith(cls, pattern: str) -> "ValueFilter":
+        """
+        Create a filter matching a non-NULL string that does not start with
+        `pattern`. A string the kernel cannot read also matches. Needs a driver
+        with STR_NOT_STARTSWITH; check string_not_startswith_supported().
+        """
+        return cls(filter_type=vft.SYSCALLS_HC_FILTER_STR_NOT_STARTSWITH,
+                   pattern=cls._encode_pattern(pattern))
+
 
 class SyscallPrototype:
     """
