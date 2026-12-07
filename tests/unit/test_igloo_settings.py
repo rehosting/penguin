@@ -167,9 +167,10 @@ def test_status_encoding_matches_the_kernel_contract():
 @pytest.mark.parametrize("raw,expected", [
     ("off", 0), ("unblock", 1), ("deterministic", 2),
     (0, 0), (1, 1), (2, 2),
-    (True, 1), (False, 0),
+    # YAML 1.1 reads an unquoted `mode: off` as False.
+    (False, 0),
 ])
-def test_encode_accepts_symbolic_ints_and_bools(raw, expected):
+def test_encode_accepts_symbolic_names_choice_values_and_yaml_off(raw, expected):
     from pyplugins.hyper.igloo_settings import SETTINGS
     assert SETTINGS["random.mode"].encode(raw) == expected
 
@@ -181,6 +182,40 @@ def test_encode_rejects_an_unknown_symbolic_name():
     # The message has to list the alternatives; that is the whole point of
     # failing at startup rather than ignoring the value.
     assert "deterministic" in str(exc.value)
+
+
+@pytest.mark.parametrize("raw", [
+    -1,         # used to load, then crash write_long on the first query
+    3, 7,       # used to load and mean deterministic (kernel tests >= 2)
+    2 ** 64,
+    True,       # YAML on/yes/true: no obvious mode
+])
+def test_encode_rejects_values_outside_the_choices(raw):
+    from pyplugins.hyper.igloo_settings import SETTINGS
+    with pytest.raises(ValueError) as exc:
+        SETTINGS["random.mode"].encode(raw)
+    assert "deterministic" in str(exc.value)
+
+
+@pytest.mark.parametrize("text,ok", [
+    ("mode: off", True), ("mode: 'off'", True), ("mode: unblock", True),
+    ("mode: on", False), ("mode: yes", False), ("mode: -1", False),
+])
+def test_encode_of_yaml_spellings(text, ok):
+    from pyplugins.hyper.igloo_settings import SETTINGS
+    raw = yaml.safe_load(text)["mode"]
+    if ok:
+        SETTINGS["random.mode"].encode(raw)
+    else:
+        with pytest.raises(ValueError):
+            SETTINGS["random.mode"].encode(raw)
+
+
+@pytest.mark.parametrize("raw", [-1, 2 ** 64])
+def test_encode_without_choices_must_fit_a_u64(raw):
+    from pyplugins.hyper.igloo_settings import Setting
+    with pytest.raises(ValueError):
+        Setting(default=0, doc="x").encode(raw)
 
 
 @pytest.mark.parametrize("raw", [1.5, None, ["off"], {"mode": "off"}])
@@ -238,6 +273,13 @@ def test_symbolic_value_resolves(tmp_path):
 def test_integer_value_resolves(tmp_path):
     lp = _load(tmp_path, {"random": {"mode": 1}})
     assert lp.plugin.resolved == {"random.mode": 1}
+
+
+@pytest.mark.parametrize("bad", [-1, 7, True])
+def test_out_of_range_value_is_a_startup_error(tmp_path, bad):
+    with pytest.raises(ValueError) as exc:
+        _load(tmp_path, {"random": {"mode": bad}})
+    assert "random.mode" in str(exc.value)
 
 
 def test_unknown_key_is_a_startup_error(tmp_path):
@@ -431,3 +473,40 @@ def test_unwritable_outdir_warns_rather_than_raising(tmp_path):
     lp = _load(tmp_path)
     lp.plugin.outdir = str(tmp_path / "does" / "not" / "exist")
     lp.plugin.uninit()          # must not raise
+
+
+# --- configured but never queried --------------------------------------------- #
+
+class _Log:
+    def __init__(self):
+        self.records = []
+
+    def __getattr__(self, level):
+        return lambda msg, *a, **k: self.records.append((level, msg))
+
+
+def test_configured_setting_never_queried_warns(tmp_path):
+    """A kernel without the settings op never asks; the user must hear that
+    their random.mode did nothing."""
+    lp = _load(tmp_path, {"random": {"mode": "unblock"}})
+    lp.plugin.logger = log = _Log()
+    lp.plugin.uninit()
+    warnings = [m for lvl, m in log.records if lvl == "warning"]
+    assert len(warnings) == 1
+    assert "random.mode" in warnings[0] and "predates" in warnings[0]
+
+
+def test_queried_setting_does_not_warn(tmp_path):
+    mem = _Mem()
+    lp = _load(tmp_path, {"random": {"mode": "unblock"}}, mem=mem)
+    _query(lp, "random.mode", mem)
+    lp.plugin.logger = log = _Log()
+    lp.plugin.uninit()
+    assert not [m for lvl, m in log.records if lvl == "warning"]
+
+
+def test_nothing_configured_does_not_warn(tmp_path):
+    lp = _load(tmp_path)
+    lp.plugin.logger = log = _Log()
+    lp.plugin.uninit()
+    assert not [m for lvl, m in log.records if lvl == "warning"]
