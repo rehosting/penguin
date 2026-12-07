@@ -28,24 +28,39 @@ def _start_only(rel: str) -> bool:
 
 def _resolve_in_root(fsroot: str, rel: str) -> str | None:
     """
-    Resolve ``rel`` (a path inside the extracted filesystem) to a host path,
-    following symlinks *inside* ``fsroot``. An absolute link target is taken
-    relative to the firmware root, not the host's. Returns None for a dangling
-    link or a symlink loop.
+    Resolve ``rel`` (a path inside the extracted filesystem) to a host path the
+    way the guest kernel would, with ``fsroot`` as "/". Every component is
+    resolved here, so a symlink anywhere on the path (a directory link such as
+    ``bin -> /usr/bin`` included) is followed inside ``fsroot``, never on the
+    host: an absolute target starts again at ``fsroot``, and ".." stops at
+    ``fsroot`` as it stops at "/" in the guest. The returned path contains no
+    symlinks. Returns None for a missing path or a symlink loop.
     """
-    path = rel.lstrip("/")
-    for _ in range(40):
-        full = os.path.join(fsroot, path)
-        if not os.path.islink(full):
-            return full if os.path.exists(full) else None
-        target = os.readlink(full)
-        if os.path.isabs(target):
-            path = target.lstrip("/")
-        else:
-            path = os.path.normpath(os.path.join(os.path.dirname(path), target))
-        if path.startswith(".."):
+    resolved: list[str] = []
+    todo = [c for c in rel.split("/") if c]
+    links = 0
+    while todo:
+        comp = todo.pop(0)
+        if comp == ".":
+            continue
+        if comp == "..":
+            if resolved:
+                resolved.pop()
+            continue
+        full = os.path.join(fsroot, *resolved, comp)
+        if os.path.islink(full):
+            links += 1
+            if links > 40:          # the kernel's limit (ELOOP)
+                return None
+            target = os.readlink(full)
+            if target.startswith("/"):
+                resolved = []
+            todo = [c for c in target.split("/") if c] + todo
+            continue
+        if not os.path.lexists(full):
             return None
-    return None
+        resolved.append(comp)
+    return os.path.join(fsroot, *resolved)
 
 
 def _is_executable_in_root(fsroot: str, rel: str) -> bool:
@@ -164,16 +179,12 @@ class InitFinder(InitPlugin):
             if "start" in name and (not _START_WORD.search(name) or name in _START_HELPERS):
                 return False
 
-            # Handle symlinks: make sure the link target exists.
+            # Handle symlinks: make sure the link target exists, resolving
+            # inside the firmware root (not on the host).
             if os.path.islink(filepath):
-                link_target = os.readlink(filepath)
-                if os.path.isabs(link_target):
-                    result = os.path.join(fsroot, "./"+link_target)
-                else:
-                    result = os.path.join(os.path.dirname(filepath), link_target)
-                if not os.path.exists(result):
+                if _resolve_in_root(fsroot, os.path.relpath(filepath, fsroot)) is None:
                     logger.warning(
-                        f"Potential init '{filepath}' is a symlink to '{link_target}' which does not exist in the filesystem"
+                        f"Potential init '{filepath}' is a symlink to '{os.readlink(filepath)}' which does not exist in the filesystem"
                     )
                     return False
 
