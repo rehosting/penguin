@@ -189,6 +189,43 @@ def test_read_str_success_is_identical_in_both_modes(tmp_path, igloo_ko_isf):
                   [b"/bin/sh\x00rest"]) == "/bin/sh"
 
 
+def _count_reads(gen, responses):
+    """Like _drive, but also returns how many portal commands were yielded."""
+    it = iter(responses)
+    n = 0
+    try:
+        gen.send(None)
+        n += 1
+        while True:
+            gen.send(next(it, None))
+            n += 1
+    except StopIteration as e:
+        return e.value, n
+
+
+def test_read_str_short_portal_reply_is_the_whole_string(tmp_path, igloo_ko_isf):
+    """The guest's READ_STR sends the string without its NUL. A reply shorter
+    than the request is therefore complete: one round trip, not a second one
+    that comes back empty (that was 2 of the 3 hypercalls per failed stat the
+    pseudofile tracker cost on armel)."""
+    m = _load(tmp_path, igloo_ko_isf)
+    out, n = _count_reads(m.read_str(0x1000), [b"/dev/watchdog"])
+    assert (out, n) == ("/dev/watchdog", 1)
+    out, n = _count_reads(m.read_str(0x1000, required=True), [b"/dev/watchdog"])
+    assert (out, n) == ("/dev/watchdog", 1)
+
+
+def test_read_str_full_or_kernel_length_reply_still_continues(tmp_path, igloo_ko_isf):
+    """A reply that fills the request (user string, no NUL in it) or fills it
+    less one byte (kernel string cut by the guest) may go on: read on."""
+    m = _load(tmp_path, igloo_ko_isf)
+    to_read = 0x1000 - 0x0F00  # 256 bytes left in the page at 0x1F00
+    for first_len in (to_read, to_read - 1):
+        first = b"C" * first_len
+        out, n = _count_reads(m.read_str(0x1F00), [first, b"tail\x00"])
+        assert (out, n) == ("C" * first_len + "tail", 2)
+
+
 def test_read_str_of_a_null_pointer(tmp_path, igloo_ko_isf):
     m = _load(tmp_path, igloo_ko_isf)
     assert _drive(m.read_str(0), []) == ""

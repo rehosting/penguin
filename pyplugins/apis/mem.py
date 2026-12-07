@@ -461,6 +461,7 @@ class Mem(Plugin):
                 to_read = min(bytes_left_in_page, PORTAL_CHUNK_SIZE, SAFE_MAX - total_read)
 
                 chunk = None
+                from_portal = False
 
                 # 3. Attempt PANDA direct read first
                 if self.try_panda:
@@ -477,6 +478,7 @@ class Mem(Plugin):
                     # We pass `to_read` to ensure we don't request across a page boundary
                     # even via the portal, although the portal handles its own safety.
                     chunk = yield PortalCmd(hop.HYPER_OP_READ_STR, curr_addr, to_read, pid)
+                    from_portal = True
 
                 if not chunk:
                     # Both methods failed or returned empty. Note this is a
@@ -493,6 +495,17 @@ class Mem(Plugin):
                 if null_idx != -1:
                     # Found terminator: append valid part and stop
                     result.extend(chunk[:null_idx])
+                    terminated = True
+                    break
+                elif from_portal and len(chunk) < min(to_read, PORTAL_CHUNK_SIZE - 1) - 1:
+                    # The guest's READ_STR stops at the NUL and does not send
+                    # it, so a reply this much shorter than asked for is the
+                    # whole string. (A user string with no NUL fills the
+                    # request, a kernel one fills it less one byte, and the
+                    # guest clamps a request to one byte under the region.)
+                    # Without this, every portal-read string cost a second
+                    # round trip that came back empty.
+                    result.extend(chunk)
                     terminated = True
                     break
                 else:
