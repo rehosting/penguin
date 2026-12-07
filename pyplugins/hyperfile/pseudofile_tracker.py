@@ -93,6 +93,11 @@ syscalls = plugins.syscalls
 osi = plugins.osi
 
 
+# path_interesting() keeps absolute paths only under these prefixes, so the
+# kernel can drop every other absolute path before it reaches the host.
+KERNEL_PATH_PREFIXES = ("/dev/", "/proc/", "/sys/")
+
+
 def path_interesting(path: str) -> bool:
     """Determines if a path is likely to be a good candidate for pseudofiles."""
     if "/pipe:[" in path:
@@ -242,6 +247,15 @@ class PseudofileTracker(Plugin):
             default=None,
             description="Which telemetry to log: 'all', 'missing', and/or 'modeled'. Defaults to 'all' when unset.",
         )
+        kernel_path_filter: bool = Field(
+            default=True,
+            description=(
+                "Filter -ENOENT path syscalls in the kernel: only paths under /dev/, /proc/ or "
+                "/sys/, and relative paths (resolved here), reach the host. The output is the "
+                "same as without it. Needs an igloo driver with the STR_NOT_STARTSWITH filter; "
+                "with an older driver every -ENOENT goes to the host as before."
+            ),
+        )
 
     def __init__(self):
         self.outdir = self.get_arg("outdir")
@@ -289,10 +303,29 @@ class PseudofileTracker(Plugin):
 
         return filename
 
+    def _path_filters(self) -> list:
+        """
+        Filters for the path argument, one per hook to register on each path
+        syscall (None: one unfiltered hook).
+
+        An absolute path reaches path_interesting() unchanged, so the kernel
+        can drop absolute paths outside KERNEL_PATH_PREFIXES. A relative path
+        must be resolved against its dfd here first, so every path that does
+        not start with "/" is sent as well. The filters are disjoint, so each
+        -ENOENT reaches at most one hook, and every one the tracker would
+        record still arrives.
+        """
+        if not self.get_arg_bool("kernel_path_filter", default=True):
+            return [None]
+        if not ValueFilter.string_not_startswith_supported():
+            self.logger.debug("igloo driver has no STR_NOT_STARTSWITH filter: "
+                              "every -ENOENT goes to the host")
+            return [None]
+        return ([ValueFilter.string_startswith(p) for p in KERNEL_PATH_PREFIXES]
+                + [ValueFilter.string_not_startswith("/")])
+
     def _register_syscall_handlers(self):
-        # By not defining string_filters here, we capture ALL -ENOENTs,
-        # allowing our Python handlers to cleanly resolve relative paths
-        # before running them against path_interesting().
+        path_filters = self._path_filters()
 
         # ---------------------------------------------------------
         # 1. Path at Arg 0 (e.g. sys_open, sys_stat)
@@ -303,10 +336,12 @@ class PseudofileTracker(Plugin):
             "sys_readlink", "sys_old_stat", "sys_old_lstat", "sys_creat"
         ]
         for sc in arg0_syscalls:
-            syscalls.syscall(
-                sc, on_return=True,
-                retval_filter=ValueFilter.exact(-self.ENOENT)
-            )(self._handle_enoent_arg0)
+            for path_filter in path_filters:
+                syscalls.syscall(
+                    sc, on_return=True,
+                    arg_filters=[path_filter] if path_filter else None,
+                    retval_filter=ValueFilter.exact(-self.ENOENT)
+                )(self._handle_enoent_arg0)
 
         # ---------------------------------------------------------
         # 2. Path at Arg 1 (e.g. sys_openat, sys_statx)
@@ -317,10 +352,12 @@ class PseudofileTracker(Plugin):
             "sys_fstatat64", "sys_fstatat"
         ]
         for sc in arg1_syscalls:
-            syscalls.syscall(
-                sc, on_return=True,
-                retval_filter=ValueFilter.exact(-self.ENOENT)
-            )(self._handle_enoent_arg1)
+            for path_filter in path_filters:
+                syscalls.syscall(
+                    sc, on_return=True,
+                    arg_filters=[None, path_filter] if path_filter else None,
+                    retval_filter=ValueFilter.exact(-self.ENOENT)
+                )(self._handle_enoent_arg1)
 
         # ---------------------------------------------------------
         # 3. sys_ioctl
