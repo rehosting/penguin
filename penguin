@@ -130,8 +130,28 @@ create_subnet_network() {
     local subnet="$1"
     local gateway="${subnet%.*}.1"
     network_name=$(generate_network_name)
+    # penguin.container names the run that owns the network, so `down` can
+    # remove it even after that container is gone (see the down command).
+    local owner_label=()
+    [ -n "$container_name" ] && owner_label=(--label "penguin.container=$container_name")
     "$ENGINE" network create -d bridge --subnet="$subnet" --gateway="$gateway" \
-        --label penguin.network=1 "$network_name" >/dev/null 2>&1
+        --label penguin.network=1 "${owner_label[@]}" "$network_name" >/dev/null 2>&1
+}
+
+# Remove one network once no container is attached any more. After a stop or
+# rm the daemon detaches the endpoint asynchronously, so an immediate
+# `network rm` can fail and leak the network; wait up to ~10 s for it.
+remove_network_when_detached() {
+    local nw="$1" i cnt
+    for ((i=0; i<20; i++)); do
+        cnt=$("$ENGINE" network inspect "$nw" --format '{{len .Containers}}' 2>/dev/null) || return 0
+        if [ "$cnt" = "0" ]; then
+            "$ENGINE" network rm "$nw" >/dev/null 2>&1 && return 0
+        fi
+        sleep 0.5
+    done
+    echo "Network $nw still has attached containers; left in place." >&2
+    return 1
 }
 
 # Wait until a container name is free. A force-remove (`rm -f`) returns before
@@ -245,11 +265,13 @@ penguin_run() {
                 echo ""
                 echo "Wrapper-handled commands:"
                 echo "  down (aka clean/teardown): Stop this project's container (gracefully first, so the run writes its final"
-                echo "       result files; PENGUIN_STOP_TIMEOUT seconds, default 60), remove it and its docker network, and reap"
-                echo "       any dangling penguin networks (zero attached containers). Resolves the container via --name or the"
-                echo "       penguin.root label of the current directory. Idempotent. Use --name to target a specific container."
-                echo "       Containers started by the wrapper also get PENGUIN_STOP_TIMEOUT as their stop timeout, so a plain"
-                echo "       \`docker stop\` allows the same grace period."
+                echo "       result files; PENGUIN_STOP_TIMEOUT seconds, default 60), then remove it and its own docker networks"
+                echo "       (those attached to it or created for it). Other runs' networks are never touched. Resolves the"
+                echo "       container via --name or the penguin.root label of the current directory. Idempotent."
+                echo "       down --all-dangling: also remove every penguin network with no attached container (a network"
+                echo "       another run has just created and not yet attached counts as dangling)."
+                echo "       Run containers started by the wrapper also get PENGUIN_STOP_TIMEOUT as their stop timeout, so a"
+                echo "       plain \`docker stop\` allows the same grace period."
                 echo ""
                 echo "All other arguments will be passed through to the main PENGUIN command in the container."
                 echo "For example try:"
@@ -928,13 +950,21 @@ penguin_run() {
 
     # Teardown command: explicitly release a run's resources. The container uses
     # `docker run --rm` and the network is removed by an EXIT trap, but both leak
-    # on an unclean exit (SIGKILL can't be trapped). `down` reaps them and any
-    # dangling penguin networks. Scope is strictly the resolved name/label plus
-    # penguin-owned (labelled / nw_*-named) networks -- never a global sweep.
+    # on an unclean exit (SIGKILL can't be trapped). `down` removes the resolved
+    # container and only the networks that belong to it: those attached to it,
+    # and those labelled penguin.container=<its name> (left over if the
+    # container is already gone). Other runs' networks are not touched: one
+    # that a concurrent run has created but not yet attached has no
+    # containers, so a sweep of "dangling" networks would remove it. That
+    # sweep is only done on request (--all-dangling).
     if [[ ${#cmd[@]} -gt 0 && ( "${cmd[0]}" == "down" || "${cmd[0]}" == "clean" || "${cmd[0]}" == "teardown" ) ]]; then
         local down_name="$container_name"
         local stop_timeout
         stop_timeout=$(penguin_stop_timeout) || exit 2
+        local all_dangling=false
+        for ((i=1; i<${#cmd[@]}; i++)); do
+            [ "${cmd[$i]}" = "--all-dangling" ] && all_dangling=true
+        done
 
         # If no --name, resolve via the penguin.root label of the target dir.
         # Target dir is a path arg if given, else cwd. Include stopped containers
@@ -956,14 +986,15 @@ penguin_run() {
             fi
         fi
 
-        # Remove the resolved container and the networks it is attached to.
-        # Capture the networks before removing the container (afterwards they are
-        # no longer discoverable from it).
         if [ -n "$down_name" ]; then
+            # This run's networks. Capture the attached ones before removing
+            # the container (afterwards they are no longer discoverable from it).
             local down_nets
-            down_nets=$("$ENGINE" inspect "$down_name" \
-                --format '{{range $k,$v := .NetworkSettings.Networks}}{{println $k}}{{end}}' \
-                2>/dev/null | grep '^nw_' || true)
+            down_nets=$( { "$ENGINE" inspect --type container "$down_name" \
+                               --format '{{range $k,$v := .NetworkSettings.Networks}}{{println $k}}{{end}}' \
+                               2>/dev/null | grep '^nw_';
+                           "$ENGINE" network ls --filter "label=penguin.container=$down_name" \
+                               --format '{{.Name}}' 2>/dev/null; } | sort -u )
             # Stop gracefully first: SIGTERM lets the run unload its plugins,
             # which is when several result files (health_final.yaml,
             # env_missing.yaml, ...) are written. rm -f alone kills it and
@@ -979,27 +1010,29 @@ penguin_run() {
             else
                 echo "No container named $down_name."
             fi
-            if [ -n "$down_nets" ]; then
-                # shellcheck disable=SC2086
-                "$ENGINE" network rm $down_nets >/dev/null 2>&1 || true
-            fi
+            local nw
+            for nw in $down_nets; do
+                remove_network_when_detached "$nw" && echo "Removed network: $nw"
+            done
         else
             echo "No penguin container found to remove."
         fi
 
-        # Reap dangling penguin networks (zero attached containers). Only consider
-        # networks that are ours: the penguin.network label, plus the nw_* name
-        # prefix for legacy networks created before the label existed.
-        local nw reaped=0
-        for nw in $( { "$ENGINE" network ls --filter label=penguin.network --format '{{.Name}}';
-                       "$ENGINE" network ls --format '{{.Name}}' | grep '^nw_'; } 2>/dev/null | sort -u ); do
-            local cnt
-            cnt=$("$ENGINE" network inspect "$nw" --format '{{len .Containers}}' 2>/dev/null)
-            if [ "$cnt" = "0" ]; then
-                "$ENGINE" network rm "$nw" >/dev/null 2>&1 && reaped=$((reaped + 1))
-            fi
-        done
-        [ "$reaped" -gt 0 ] && echo "Reaped $reaped dangling penguin network(s)."
+        if $all_dangling; then
+            # Every penguin network with zero attached containers: the
+            # penguin.network label, plus the nw_* name prefix for legacy
+            # networks created before the label existed.
+            local nw reaped=0
+            for nw in $( { "$ENGINE" network ls --filter label=penguin.network --format '{{.Name}}';
+                           "$ENGINE" network ls --format '{{.Name}}' | grep '^nw_'; } 2>/dev/null | sort -u ); do
+                local cnt
+                cnt=$("$ENGINE" network inspect "$nw" --format '{{len .Containers}}' 2>/dev/null)
+                if [ "$cnt" = "0" ]; then
+                    "$ENGINE" network rm "$nw" >/dev/null 2>&1 && reaped=$((reaped + 1))
+                fi
+            done
+            [ "$reaped" -gt 0 ] && echo "Reaped $reaped dangling penguin network(s)."
+        fi
         exit 0
     fi
 
