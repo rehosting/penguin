@@ -62,3 +62,21 @@ def test_preferred_inits_rank_first(tmp_path):
     _file(fs, "/etc/rc.start")
     _file(fs, "/sbin/init")
     assert _finder(fs).inits == ["/sbin/init", "/etc/rc.start"]
+
+
+def test_start_helpers_rank_after_every_init_named_candidate(tmp_path):
+    # No preinit/init/rcS here, so ranking is by length alone; a short
+    # "start" helper must still not outrank the real init.
+    fs = tmp_path / "fs"
+    for rel in ("/usr/sbin/sysinit", "/etc/rc.d/rc.sysinit", "/bin/start",
+                "/usr/bin/start_httpd.sh"):
+        _file(fs, rel)
+    assert _finder(fs).inits == ["/usr/sbin/sysinit", "/etc/rc.d/rc.sysinit",
+                                 "/bin/start", "/usr/bin/start_httpd.sh"]
+
+
+def test_start_candidates_are_the_fallback(tmp_path):
+    fs = tmp_path / "fs"
+    _file(fs, "/etc/rc.start")
+    _file(fs, "/bin/start")
+    assert _finder(fs).inits == ["/bin/start", "/etc/rc.start"]
