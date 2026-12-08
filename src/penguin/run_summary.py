@@ -26,7 +26,9 @@ Schema (``schema_version`` 2)
   Only ``listening``/``closed`` sockets are included — ``pending``/
   ``transient`` binds are not working services and are excluded.
 - ``crashes`` (list|null): entries from ``crashes.yaml``; ``[]`` if the crash
-  reporter ran and found none, ``null`` if it did not run (no ``crashes.yaml``).
+  reporter ran and found none, ``null`` if it did not run (no ``crashes.yaml``)
+  or its report is empty, truncated or unparseable (e.g. the run was killed
+  while the reporter rewrote it at the end).
   The reporter is off in most runs, so ``[]`` must not be read as "nothing
   crashed" without first establishing that something was watching.
 - ``unmodeled_pseudofiles`` (int|null): number of distinct paths in
@@ -136,25 +138,35 @@ def _load_binds(result_dir: str) -> list[dict]:
     return binds
 
 
-def _load_crashes(result_dir: str):
-    """Read crash records from crashes.yaml (crash reporter) when present.
+def load_crash_records(result_dir: str):
+    """Read crash records from crashes.yaml (crash reporter).
 
-    Returns None when the reporter didn't run, so consumers can tell that apart
-    from "ran and found no crashes" (``[]``). The distinction is not academic:
-    the reporter is off in most runs, so an unconditional ``[]`` reports
-    "nothing crashed" for runs where nothing was watching.
+    Returns the list of records (``[]`` when the reporter ran and found
+    none), or None when there is no usable report: the reporter didn't run
+    (no ``crashes.yaml``), or the file is empty, truncated or not a crash
+    report. The reporter rewrites the file in its uninit(), so a run killed
+    during that rewrite leaves one behind; "could not read the report" is
+    not "nothing crashed". The reporter is also off in most runs, so an
+    unconditional ``[]`` would report "nothing crashed" where nothing was
+    watching. :func:`penguin.manager.calculate_score` reads it through this
+    function too, so the score and the summary agree.
     """
     path = os.path.join(result_dir, "crashes.yaml")
-    if not os.path.isfile(path):
+    try:
+        with open(path) as f:
+            data = yaml.safe_load(f)
+    except FileNotFoundError:
         return None
-    data = _load_yaml(path)
-    if data is None:
-        # Present but empty or unparseable: the reporter ran, so [] not null.
-        return []
+    except (OSError, yaml.YAMLError) as e:
+        logger.warning(f"Could not read or parse {path}: {e}")
+        return None
     # Written as {"crashes": [...]}; tolerate a bare list too.
     if isinstance(data, dict):
-        data = data.get("crashes", [])
-    return data if isinstance(data, list) else []
+        data = data.get("crashes")
+    if not isinstance(data, list):
+        logger.warning(f"{path} is empty or not a crash report; crashes unknown")
+        return None
+    return data
 
 
 def console_panic(result_dir: str, have_console: bool | None = True):
@@ -244,7 +256,7 @@ def build_run_summary(
         "score": float(sum(scores.values())),
         "scores": scores,
         "binds": _load_binds(result_dir),
-        "crashes": _load_crashes(result_dir),
+        "crashes": load_crash_records(result_dir),
         "unmodeled_pseudofiles": _count_unmodeled_pseudofiles(result_dir),
         "stalled_threads": _count_stalled_threads(result_dir),
         "panic": _panic_state(result_dir, scores, have_console),

@@ -57,7 +57,12 @@ def test_crashes_score_counts_deduped_records(result_dir):
     assert score["crashes"] == -2
 
 
-def test_crashes_score_corrupt_file(result_dir):
-    (result_dir / "crashes.yaml").write_text("{not valid: yaml: [")
+@pytest.mark.parametrize("text", ["{not valid: yaml: [", "", "crashes:\n- proc: httpd\n  pc: [0x40"],
+                         ids=["unparseable", "empty", "truncated"])
+def test_crashes_score_left_out_when_report_unusable(result_dir, text):
+    # Review found an unusable report scored 0 ("no crashes"). Like the
+    # coverage categories, a category nothing could measure is left out.
+    (result_dir / "crashes.yaml").write_text(text)
     score = calculate_score(str(result_dir), have_console=False)
-    assert score["crashes"] == 0
+    assert "crashes" not in score
+    assert set(score) == set(SCORE_CATEGORIES) - set(COVERAGE_CATEGORIES) - {"crashes"}
