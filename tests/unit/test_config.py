@@ -193,8 +193,10 @@ def test_periodic_poll_rejects_zero_interval():
             "read": {"model": "zero"},
             "poll": {"model": "periodic", "interval_ms": interval}}})
     structure.Main(**cfg(1))
-    err = _error_for(cfg(0))
-    assert "interval_ms" in str(err)
+    structure.Main(**cfg(2**31 - 1))
+    for bad in (0, 2**31):
+        err = _error_for(cfg(bad))
+        assert "interval_ms" in str(err)
 
 
 def test_friendly_error_bad_literal_lists_allowed_values():

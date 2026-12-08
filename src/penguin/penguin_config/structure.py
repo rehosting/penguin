@@ -1013,9 +1013,11 @@ Poll = _union(
                 ("interval_ms", int, Field(
                     title="Heartbeat interval (guest milliseconds)",
                     default=1000,
-                    # 0 would re-arm the driver timer with no delay: a busy
-                    # loop instead of a heartbeat.
+                    # The driver arms its timer only for a positive
+                    # interval: 0 means no heartbeat, so the node never
+                    # becomes readable. Its field is a signed 32-bit int.
                     ge=1,
+                    le=2**31 - 1,
                 )),
             ),
         ),
