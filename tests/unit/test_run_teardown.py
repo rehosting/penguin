@@ -301,3 +301,67 @@ def test_run_spawns_and_registers_inside_the_guard(tmp_path, monkeypatch):
     conf.write_text("")
     manager.PandaRunner().run(str(conf), str(tmp_path), str(tmp_path))
     assert sent == [(1042, signal.SIGUSR1)]
+
+
+# The graceful stop is a SIGUSR1 to the emulation's whole process group
+# (penguin run's forwarder, and coreutils timeout, which signals its group).
+# Review found that the helpers the emulation spawns took SIGUSR1's default
+# action and died before plugin uninit(), so the VPN's pcap/log could not
+# flush. They now start with SIGUSR1 ignored and are stopped by their owners.
+
+def _alive_after_sigusr1(proc):
+    import time
+    os.kill(proc.pid, signal.SIGUSR1)
+    time.sleep(0.3)
+    return proc.poll() is None
+
+
+def test_helper_wrapper_ignores_the_graceful_stop_signal():
+    from penguin.common import ignoring_graceful_stop
+    plain = subprocess.Popen(["sleep", "30"])
+    wrapped = subprocess.Popen(ignoring_graceful_stop(["sleep", "30"]))
+    try:
+        assert not _alive_after_sigusr1(plain)   # what the helpers did before
+        assert _alive_after_sigusr1(wrapped)
+        wrapped.terminate()                      # their owners still stop them
+        assert wrapped.wait(timeout=5) == -signal.SIGTERM
+    finally:
+        for p in (plain, wrapped):
+            p.kill()
+            p.wait()
+
+
+def test_vpn_helpers_start_ignoring_the_graceful_stop(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    import types
+
+    from penguin.common import ignoring_graceful_stop
+    sys.modules.setdefault("jc", types.ModuleType("jc"))
+    spec = importlib.util.spec_from_file_location(
+        "vpn_plugin_teardown", str(REPO_ROOT / "pyplugins" / "actuation" / "vpn.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    launched = []
+    monkeypatch.setattr(mod.subprocess, "Popen",
+                        lambda cmd, **kw: launched.append(cmd) or SimpleNamespace(pid=0))
+    monkeypatch.setattr(mod, "running_vpns", [])
+    vpn = mod.VPN.__new__(mod.VPN)
+    vpn.outdir = str(tmp_path)
+    vpn.logger = logging.getLogger("test-vpn")
+    vpn.launch_host_vpn(3, str(tmp_path / "vsock"), str(tmp_path / "uds"), log=True, pcap=True)
+    prefix = ignoring_graceful_stop([])
+    assert len(launched) == 2
+    assert all(cmd[:len(prefix)] == prefix for cmd in launched)
+
+
+def test_gateway_survives_the_graceful_stop(tmp_path):
+    from penguin.penguin_run import _launch_gateway, _terminate_gateway
+    gateway = tmp_path / "gateway.py"
+    gateway.write_text("import time\ntime.sleep(30)\n")
+    proc = _launch_gateway("telnet", str(gateway), 0, str(tmp_path / "uds"), 1, out_dir=str(tmp_path))
+    try:
+        assert proc is not None
+        assert _alive_after_sigusr1(proc)
+    finally:
+        _terminate_gateway(proc)

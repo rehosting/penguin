@@ -380,3 +380,19 @@ def frozenset_to_dict(fs):
         return [frozenset_to_dict(item) for item in fs]
     else:
         return fs
+
+
+def ignoring_graceful_stop(cmd):
+    """Return ``cmd`` wrapped so the program starts with SIGUSR1 ignored.
+
+    For helper processes the emulation spawns (vsock bridge, host VPN, the
+    shell/telnet gateways). They share the emulation's process group, and the
+    graceful stop is a SIGUSR1 to that group (from ``penguin run`` and from
+    ``timeout -s SIGUSR1``, which signals its whole group). With the default
+    action the helpers died at once, before plugin uninit(), so the VPN's
+    pcap/log could not flush. An ignored disposition survives exec, so the
+    helper keeps running until its owner stops it; a group SIGKILL (e.g.
+    ``timeout -k``) still reaches it. ``sh`` rather than a ``preexec_fn``:
+    the emulation process is multi-threaded.
+    """
+    return ["sh", "-c", 'trap "" USR1; exec "$@"', "sh", *cmd]
