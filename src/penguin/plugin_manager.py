@@ -62,7 +62,9 @@ PluginManagerType = TypeVar('PluginManagerType', bound='IGLOOPluginManager')
 SHUTDOWN_WAIT = 120.0
 
 # Longest unload() waits for another thread to finish a plugin's uninit().
-UNINIT_WAIT = 120.0
+# Kept well under docker's default 60 s stop grace period, so a stuck
+# uninit() leaves time for the rest of teardown before the container is killed.
+UNINIT_WAIT = 30.0
 
 
 class PendingWork:
