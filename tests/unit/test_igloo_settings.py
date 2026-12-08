@@ -338,16 +338,21 @@ def test_registered_but_unconfigured_key_returns_unset(tmp_path):
     assert lp.plugin.queries == {"random.mode": "unset"}
 
 
-def test_unknown_key_returns_unknown_and_is_logged(tmp_path, caplog):
+def test_unknown_key_returns_unknown_and_is_logged(tmp_path):
     """A key the kernel consults but Penguin has never heard of is version
-    skew, so it is an error-level log rather than a silent default."""
+    skew, so it is an error-level log rather than a silent default.
+
+    Records through _Log: the plugin's logger does not propagate to the root
+    handler, so caplog only sees it when no earlier test configured logging.
+    """
     mem = _Mem()
     lp = _load(tmp_path, mem=mem)
-    with caplog.at_level("ERROR"):
-        value, status = _query(lp, "future.knob", mem)
+    lp.plugin.logger = log = _Log()
+    value, status = _query(lp, "future.knob", mem)
     assert (value, status) == (0, 0x102)   # UNKNOWN | CACHEABLE
     assert lp.plugin.queries == {"future.knob": "unknown"}
-    assert any("future.knob" in r.getMessage() for r in caplog.records)
+    errors = [m for lvl, m in log.records if lvl == "error"]
+    assert any("future.knob" in m for m in errors)
 
 
 def test_value_is_written_before_status(tmp_path):
