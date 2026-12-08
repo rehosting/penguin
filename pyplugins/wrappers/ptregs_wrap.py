@@ -100,6 +100,31 @@ def _make_array_setter(attr, idx):
     return lambda obj, val: getattr(obj, attr).__setitem__(idx, val)
 
 
+def param_type_is_64bit(param_type: Any, ffi: Any) -> bool:
+    """Whether a function-parameter type (a dwarffi type dict, or an object with
+    ``type_info``) is a 64-bit integer, which a 32-bit ABI passes as two words.
+    ``ffi`` resolves named types to their size."""
+    if hasattr(param_type, "type_info"):
+        param_type = param_type.type_info
+    elif isinstance(param_type, dict) and "type" in param_type:
+        param_type = param_type["type"]
+
+    if not isinstance(param_type, dict):
+        return False
+
+    kind = param_type.get("kind")
+    name = param_type.get("name", "")
+
+    if kind == "pointer" or not name:
+        return False
+
+    t_def = ffi.get_type(name) if ffi is not None else None
+    if t_def and getattr(t_def, "size", 0) == 8:
+        return True
+
+    return any(x in name.lower() for x in ["long long", "int64", "u64", "loff_t"])
+
+
 class PtRegsWrapper(Wrapper):
     """
     Base class for pt_regs wrappers across different architectures.
@@ -234,25 +259,7 @@ class PtRegsWrapper(Wrapper):
     # --- Common Architecture Helpers ---
     def _check_type_is_64bit(self, param_type: Any) -> bool:
         """Safely determine if a parameter type dictionary defines a 64-bit integer."""
-        if hasattr(param_type, "type_info"):
-            param_type = param_type.type_info
-        elif isinstance(param_type, dict) and "type" in param_type:
-            param_type = param_type["type"]
-
-        if not isinstance(param_type, dict):
-            return False
-
-        kind = param_type.get("kind")
-        name = param_type.get("name", "")
-
-        if kind == "pointer" or not name:
-            return False
-
-        t_def = plugins.kffi.ffi.get_type(name)
-        if t_def and getattr(t_def, "size", 0) == 8:
-            return True
-
-        return any(x in name.lower() for x in ["long long", "int64", "u64", "loff_t"])
+        return param_type_is_64bit(param_type, plugins.kffi.ffi)
 
     def _sign_extend_64bit(self, val: int, param_type: Optional[Dict]) -> int:
         """Sign-extend a 64-bit integer if the type dictates it."""
