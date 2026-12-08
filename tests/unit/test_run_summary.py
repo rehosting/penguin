@@ -17,6 +17,8 @@ invokes after scoring — so it is exercised in two layers:
 import json
 from pathlib import Path
 
+import pytest
+
 from penguin.run_summary import (
     SUMMARY_SCHEMA_VERSION,
     build_run_summary,
@@ -268,11 +270,20 @@ def test_empty_crashes_report_is_empty_list_not_null(tmp_path):
     assert summary["crashes"] == []
 
 
-def test_corrupt_crashes_report_is_empty_list_not_null(tmp_path):
-    # Unparseable but present: the reporter ran, so it is not "didn't run".
-    (tmp_path / "crashes.yaml").write_text("{not valid: yaml: [")
+@pytest.mark.parametrize("text", [
+    "{not valid: yaml: [",
+    "crashes:\n- proc: httpd\n  signal: SIGSEGV\n  pc: [0x40",  # truncated mid-rewrite
+    "",  # killed right after the rewrite truncated it
+    "crashes:\n",
+    "something: else\n",
+], ids=["unparseable", "truncated", "empty", "null-list", "not-a-report"])
+def test_unusable_crashes_report_is_null(tmp_path, text):
+    # Review found these reported [] ("ran, found nothing"). The reporter
+    # rewrites crashes.yaml at the end of the run, so a run killed then leaves
+    # an empty or partial file: the result is unknown, not a negative one.
+    (tmp_path / "crashes.yaml").write_text(text)
     summary = build_run_summary(str(tmp_path), SCORES)
-    assert summary["crashes"] == []
+    assert summary["crashes"] is None
 
 
 def test_panic_derived_from_nopanic(tmp_path):
