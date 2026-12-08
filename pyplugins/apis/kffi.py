@@ -49,10 +49,43 @@ from dwarffi.dffi import DFFI
 import struct
 
 from wrappers.generic import Wrapper
-from wrappers.ptregs_wrap import get_pt_regs_wrapper
+from wrappers.ptregs_wrap import get_pt_regs_wrapper, param_type_is_64bit
 
 from penguin import Plugin, getColoredLogger, plugins
 from penguin.abi_info import arch_abi_info
+
+
+# A trampoline (what kffi.callback hands out) is, in igloo_driver's direct
+# trampolines, a kernel function of eight word arguments that copies them into
+# the pt_regs the host reads (portal_tramp_regs.h). Argument words past the
+# eighth never reach the host, which would read zeros or stale stack in their
+# place, so callback() refuses wider signatures.
+TRAMP_MAX_ARG_WORDS = 8
+
+# 32-bit ABIs that start a 64-bit argument at an even word, leaving a pad word
+# in front of it when it would start at an odd one: arm EABI, mips o32 and
+# ppc32 SysV (whose pairs start at r3, r5, r7, r9).
+_TRAMP_ALIGN_PAIRS = frozenset({"arm", "mips", "mipsel", "ppc"})
+
+
+def tramp_arg_words(params_64bit, is_32bit: bool, align_pairs: bool) -> int:
+    """Argument words a call passes for parameters described by ``params_64bit``
+    (one bool per parameter: is it a 64-bit integer?). On a 64-bit kernel every
+    parameter is one word. On a 32-bit one a 64-bit integer is two, plus a pad
+    word first when ``align_pairs`` and it would start at an odd word."""
+    words = 0
+    for is64 in params_64bit:
+        if is64 and is_32bit:
+            if align_pairs and words % 2:
+                words += 1
+            words += 2
+        else:
+            words += 1
+    return words
+
+
+class TrampolineError(RuntimeError):
+    """kffi.callback could not get a trampoline for a callback."""
 
 
 class KFFI(Plugin):
@@ -736,6 +769,16 @@ class KFFI(Plugin):
         Register a trampoline callback and return an integer guest virtual address.
 
         Immediately generates the trampoline, sets up the interrupt handler, and returns an integer address.
+
+        A trampoline passes at most ``TRAMP_MAX_ARG_WORDS`` (8) argument words.
+        The arguments counted are the ones ``func`` takes after ``pt_regs``; on
+        a 32-bit kernel a 64-bit integer parameter (per ``func_type``) takes two
+        words, plus a pad word on arm, mips and ppc when it would start at an
+        odd word.
+
+        Raises:
+            ValueError: the signature needs more than 8 argument words.
+            TrampolineError: the driver handed out no trampoline (all in use).
         """
         # 1. Automatic Signature Extraction from dwarffi Ptr objects
         if func_type is not None:
@@ -760,10 +803,18 @@ class KFFI(Plugin):
 
         if func in self._tramp_addresses:
             return self._tramp_addresses[func]
-        tramp_info = yield from self.generate_trampoline()
-        tramp_id = tramp_info.get("tramp_id")
-        tramp_addr = tramp_info.get("tramp_addr")
         num_args = len(inspect.signature(func).parameters)
+        self._check_tramp_arg_words(func, num_args - 1, func_type)
+        tramp_info = yield from self.generate_trampoline()
+        tramp_id = tramp_info.get("tramp_id") if tramp_info else None
+        tramp_addr = tramp_info.get("tramp_addr") if tramp_info else None
+        if tramp_id is None or tramp_id < 0 or not tramp_addr:
+            status = tramp_info.get("status") if tramp_info else None
+            why = f" (status {status})" if status else ""
+            raise TrampolineError(
+                f"kffi.callback: no trampoline for {getattr(func, '__name__', func)!r}: the "
+                f"driver refused to hand one out{why}, most likely because all of them "
+                f"are in use ({self._tramps_handed_out()} handed out to this run)")
 
         # Save the func_type into our callbacks lookup table
         self._tramp_callbacks[tramp_id] = (func, num_args, func_type)
@@ -771,6 +822,36 @@ class KFFI(Plugin):
         self._tramp_addresses[tramp_id] = tramp_addr
         self._tramp_addresses[func] = tramp_addr
         return tramp_addr
+
+    def _tramps_handed_out(self) -> int:
+        return sum(1 for k in self._tramp_addresses if isinstance(k, int))
+
+    def _check_tramp_arg_words(self, func, nargs: int, func_type: Optional[Dict]) -> None:
+        """Raise ValueError if the ``nargs`` arguments the host will read for
+        ``func`` take more than TRAMP_MAX_ARG_WORDS argument words on this
+        architecture. ``func_type`` (if given) supplies the parameter types, so
+        64-bit integers count as two words on a 32-bit kernel."""
+        if nargs <= 0:
+            return
+        params = []
+        if isinstance(func_type, dict):
+            ft = func_type
+            if ft.get("kind") == "pointer" and "subtype" in ft:
+                ft = ft["subtype"]
+            if ft.get("kind") == "function":
+                params = ft.get("parameters", []) or []
+        is64 = [param_type_is_64bit(params[i], self.ffi) if i < len(params) else False
+                for i in range(nargs)]
+        arch = getattr(self.panda, "arch_name", "") or ""
+        words = tramp_arg_words(is64, self._is_32bit, arch in _TRAMP_ALIGN_PAIRS)
+        if words > TRAMP_MAX_ARG_WORDS:
+            n64 = sum(is64) if self._is_32bit else 0
+            detail = f", {n64} of them 64-bit (two words each here)" if n64 else ""
+            raise ValueError(
+                f"kffi.callback: {getattr(func, '__name__', func)!r} takes {nargs} arguments"
+                f"{detail}: {words} argument words on {arch or 'this architecture'}. "
+                f"A trampoline passes at most {TRAMP_MAX_ARG_WORDS}; the rest would "
+                f"not reach the callback.")
 
     def get_callback_id(self, f: Union[int, Any]) -> Optional[int]:
         """
