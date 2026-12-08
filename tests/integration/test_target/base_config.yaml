@@ -93,6 +93,11 @@ patches:
   # put it back here with the driver bump.
   # - ./patches/tests/portal_mem_pressure.yaml
   - ./patches/tests/user_write_faults.yaml
+  # Stress tests for igloo_driver paths that a crash would otherwise hide
+  # in. Kernel crashes and warnings fail the run through test.py's console
+  # scan. The 2-vCPU one (syscall_strfilter_smp.yaml) runs on its own with -t.
+  - ./patches/tests/stress_netdev_churn.yaml
+  - ./patches/tests/stress_sock_fd_exhaust.yaml
   # - ./patches/tests/uboot_env_cmp.yaml
 
 
