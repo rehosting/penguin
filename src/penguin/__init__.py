@@ -1,11 +1,32 @@
-import logging
+import os as _os
+import signal as _signal
+import sys as _sys
 
-import coloredlogs
 
-from .common import getColoredLogger, yaml
-from .plugin_manager import plugins, Plugin, PluginArgs
+def _exit_on_sigterm_while_starting(pid=None):
+    """In the container penguin is PID 1, and PID 1 ignores a signal that has
+    no handler: a SIGTERM (docker stop, penguin down) that arrived while the
+    CLI was still importing was dropped, and the container was killed only
+    when the stop grace period ran out. Until `penguin run` / `penguin
+    compose` install the graceful handler (manager.GracefulStop), exit on
+    SIGTERM, as any other process would. Installed first, before the heavy
+    imports below. Returns True if it installed the handler."""
+    if (pid if pid is not None else _os.getpid()) != 1:
+        return False
+    _signal.signal(_signal.SIGTERM, lambda signum, frame: _sys.exit(128 + signum))
+    return True
 
-from os.path import join, dirname
+
+_exit_on_sigterm_while_starting()
+
+import logging  # noqa: E402
+
+import coloredlogs  # noqa: E402
+
+from .common import getColoredLogger, yaml  # noqa: E402
+from .plugin_manager import plugins, Plugin, PluginArgs  # noqa: E402
+
+from os.path import join, dirname  # noqa: E402
 
 # version.txt is generated during the container build. When importing from a
 # source checkout (e.g. the host-side unit tests) it may be absent, so fall
