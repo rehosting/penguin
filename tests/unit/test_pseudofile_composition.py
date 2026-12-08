@@ -169,8 +169,9 @@ def test_dev_node_periodic_poll_defaults_interval(pf):
 
 def test_periodic_poll_model_rejects_zero_interval(pf):
     PollPeriodic = pf._resolve_mixin("poll", {"model": "periodic"})
-    with pytest.raises(ValueError, match="interval_ms"):
-        PollPeriodic(interval_ms=0)
+    for bad in (0, 2**31):
+        with pytest.raises(ValueError, match="interval_ms"):
+            PollPeriodic(interval_ms=bad)
 
 
 def test_proc_node_has_no_dev_only_fallbacks(pf):
