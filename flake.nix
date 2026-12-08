@@ -73,8 +73,13 @@
   # `run_tests (x86_64, 4.10)` failing in this repo, found three repos and one
   # release downstream of the cause. linux_builder now boot-tests every kernel
   # before it can be released.
+  #
+  # v4.0.4 adds, over v4.0.1: squashfs xz/lzo/lz4 (+zstd on 6.13) and xattrs,
+  # UBI/UBIFS, jffs2 xattrs, erofs and MAC80211_HWSIM on 6.13, and the IGLOO
+  # settings query with random.mode (linux_builder#63; the kernel uses `off`
+  # until the host answers the query). Its kernels are in rehosting-tools too.
   inputs.linux-builder = {
-    url = "github:rehosting/linux_builder/v4.0.1";
+    url = "github:rehosting/linux_builder/v4.0.4";
   };
   # The nix-built driver, and it MUST move in lockstep with linux-builder above.
   #
@@ -91,11 +96,11 @@
   # `kernels/BUILT_AGAINST.txt` must record the kernel store paths this flake
   # resolves from the linux-builder pin above. nix/check-built-against.nix
   # enforces that at evaluation time, so a mismatched pair fails `nix build` /
-  # `nix flake check` instead of shipping an image whose insmod fails. v0.0.99's is
-  # byte-identical to v0.0.98's -- linux_builder b87fad4, which is the v4.0.1
-  # tag -- so this bump moves the driver module and nothing about the kernels.
+  # `nix flake check` instead of shipping an image whose insmod fails. v0.0.104
+  # is the first release built against linux_builder v4.0.4 (46f2f2c); every
+  # earlier one records v4.0.1. The two pins move together.
   inputs.igloo-driver = {
-    url = "https://github.com/rehosting/igloo_driver/releases/download/v0.0.99/igloo_driver.tar.gz";
+    url = "https://github.com/rehosting/igloo_driver/releases/download/v0.0.104/igloo_driver.tar.gz";
     flake = false;
   };
   # v0.0.25 is the slimmed penguin-tools: it no longer ships the forked guest
