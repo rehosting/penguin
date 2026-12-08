@@ -192,3 +192,44 @@ def test_verifier_evaluates_once(tmp_path):
     (tmp_path / "verifier.xml").unlink()
     mgr.unload_all()
     assert not (tmp_path / "verifier.xml").exists()
+
+
+def test_concurrent_unload_all_still_gives_the_informed_verdict(tmp_path):
+    # Review found: with two concurrent unload_all() callers (the core signal
+    # watcher or timeout thread, and PANDA's pre-shutdown on the main thread),
+    # the second skipped a writer whose uninit() the first was still running,
+    # reached the verifier, and froze a failure before the file existed.
+    import datetime
+    import threading
+    import time
+
+    from penguin.plugin_manager import IGLOOPluginManager, Plugin
+
+    started = threading.Event()
+
+    class SlowWriter(Plugin):
+        def uninit(self):
+            started.set()
+            time.sleep(0.5)
+            _condition_file(tmp_path, "health_final.yaml", "ok: true\n")
+
+    lp = _load(tmp_path, conditions={
+        "health": {"type": "file_contains", "file": "health_final.yaml", "string": "ok: true"},
+    })
+    writer = SlowWriter.__new__(SlowWriter)
+    writer.load_time = datetime.datetime(2026, 1, 1, 0, 0, 1)
+    lp.plugin.load_time = datetime.datetime(2026, 1, 1, 0, 0, 2)
+    mgr = IGLOOPluginManager()
+    mgr.initialize(None, {})
+    mgr.plugins = {"Writer": writer, "Verifier": lp.plugin}
+
+    a = threading.Thread(target=mgr.unload_all)
+    a.start()
+    assert started.wait(5)
+    mgr.unload_all()
+    a.join(5)
+    mgr.unload_all()
+
+    tests, failures, cases = _suite(tmp_path)
+    assert (tests, failures) == (1, 0)
+    assert cases == {"health": False}
