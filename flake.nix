@@ -716,6 +716,15 @@
               # way mk-image.nix runs it. Without it the tests see python's
               # "can't open file" exit 2, not a relocation result.
               ./nix/relocate-store.py
+              # test_test_target_patches.py checks the integration fixtures
+              # (patch files exist, validate, and name real verifier checks).
+              ./tests/integration/test_target
+              # ...and that the guest probe they run is built, and that CI
+              # runs every fixture base_config.yaml does not.
+              ./guest-utils/native/Makefile
+              ./guest-utils/native/getrandom_probe.c
+              ./.github/workflows/build.yaml
+              ./nix/mk-native-helpers.nix
             ];
           };
           # Self-test for nix/check-built-against.nix, on synthetic manifests
