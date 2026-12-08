@@ -1,0 +1,48 @@
+# Open a Python-backed socket (anonfs_test's /tmp/anon_sock) 30 times from a
+# process with no free file descriptor (RLIMIT_NOFILE 5, fds 0-4 in use).
+# igloo_driver then has to fail the socket creation cleanly: it used to free
+# its socket entry twice on this path, which corrupts the slab (seen as
+# crashes on mips and powerpc64 guests, and as a DEBUG_SLAB BUG on armel).
+# Opens before and after must still work.
+#
+# sock_fd_exhaust_test counts the failed opens at syscall return, so the
+# test fails if the opens stop reaching the driver's create path (for
+# example if the shell gives up before calling open()). Kernel crashes are
+# caught by test.py's console scan.
+plugins:
+  anonfs_test: {}
+  sock_fd_exhaust_test: {}
+  verifier:
+    conditions:
+      stress_sock_fd_exhaust:
+        type: file_contains
+        file: console.log
+        string: "/tests/stress_sock_fd_exhaust.sh PASS"
+      stress_sock_fd_exhaust_reached_driver:
+        type: file_contains
+        file: sock_fd_exhaust.txt
+        string: "failed socket creates: 30"
+
+static_files:
+  /tests/stress_sock_fd_exhaust.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      fail() { echo "FAIL: $*"; exit 1; }
+      ( exec 5<>/tmp/anon_sock ) 2>/dev/null || fail "open before exhaustion"
+      i=0; ok=0; err=0
+      while [ $i -lt 30 ]; do
+        if ( ulimit -n 5; exec 3</dev/null 4</dev/null; : </tmp/anon_sock ) 2>/dev/null; then
+          ok=$((ok+1))
+        else
+          err=$((err+1))
+        fi
+        i=$((i+1))
+      done
+      echo "fd exhaustion: opened=$ok failed=$err"
+      [ $err -eq 30 ] || fail "expected all 30 opens to fail with no free fd"
+      ( exec 5<>/tmp/anon_sock ) 2>/dev/null || fail "open after exhaustion"
+      echo HELLO > /tmp/anon_sock || fail "write after exhaustion"
+      echo "stress_sock_fd_exhaust: done"
+      exit 0
