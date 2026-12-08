@@ -154,6 +154,43 @@ remove_network_when_detached() {
     return 1
 }
 
+# Run inside a `penguin shell` container by `down` (POSIX sh, as the
+# container's own shell). The shell session's PID 1 is an interactive bash,
+# which ignores SIGTERM, so `stop` would only wait out its grace period; and a
+# `penguin` started in the session is not PID 1, so it would never see the
+# signal. Send SIGTERM to each penguin CLI process instead (the interpreter
+# runs the `penguin` entry script, so it is argv[0] or argv[1]; the
+# emulation child, `-m penguin.penguin_run`, is stopped by its parent), then
+# wait up to $1 seconds for them to exit. PENGUIN_PROC_ROOT is for tests.
+SHELL_DOWN_SCRIPT='
+root=${PENGUIN_PROC_ROOT:-/proc}
+pids=
+for d in "$root"/[0-9]*; do
+    pid=${d##*/}
+    if [ "$pid" = 1 ] || [ "$pid" = "$$" ]; then continue; fi
+    a0=$(tr "\000" "\n" < "$d/cmdline" 2>/dev/null | sed -n 1p)
+    a1=$(tr "\000" "\n" < "$d/cmdline" 2>/dev/null | sed -n 2p)
+    for a in "${a0##*/}" "${a1##*/}"; do
+        case "$a" in
+            penguin|.penguin-wrapped)
+                kill -TERM "$pid" 2>/dev/null && pids="$pids $pid"
+                break ;;
+        esac
+    done
+done
+[ -n "$pids" ] || exit 0
+echo "Stopping penguin in the shell session (pid$pids)..." >&2
+i=0
+while [ "$i" -lt "$1" ]; do
+    alive=
+    for p in $pids; do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ -n "$alive" ] || exit 0
+    sleep 1
+    i=$((i + 1))
+done
+exit 0
+'
+
 # Wait until a container name is free. A force-remove (`rm -f`) returns before
 # the daemon has actually released the name, so a follow-up `run --name` can
 # still collide. Poll `inspect` until it fails, bounded by a ~10s timeout.
@@ -256,6 +293,8 @@ penguin_run() {
                 echo "       result files; PENGUIN_STOP_TIMEOUT seconds, default 60), then remove it and its own docker networks"
                 echo "       (those attached to it or created for it). Other runs' networks are never touched. Resolves the"
                 echo "       container via --name or the penguin.root label of the current directory. Idempotent."
+                echo "       For a 'penguin shell' session, penguin processes running in it are stopped gracefully"
+                echo "       (same timeout) and the session is then removed at once."
                 echo "       down --all-dangling: also remove every penguin network with no attached container (a network"
                 echo "       another run has just created and not yet attached counts as dangling)."
                 echo ""
@@ -982,11 +1021,26 @@ penguin_run() {
             # env_missing.yaml, ...) are written. rm -f alone kills it and
             # they are lost. The container is --rm, so a stop usually removes
             # it; rm -f then cleans up whatever is left.
+            #
+            # A `penguin shell` session (bash as PID 1) ignores SIGTERM, so
+            # `stop` would just wait out the grace period. There the penguin
+            # processes in the session are signalled directly instead, and
+            # the container is removed as soon as they have exited.
             local stop_timeout="${PENGUIN_STOP_TIMEOUT:-60}"
             local removed=false
-            if "$ENGINE" stop -t "$stop_timeout" "$down_name" >/dev/null 2>&1; then
-                removed=true
-            fi
+            local down_cmd
+            down_cmd=$("$ENGINE" inspect --type container "$down_name" \
+                           --format '{{index .Config.Cmd 0}}' 2>/dev/null) || down_cmd=""
+            case "${down_cmd##*/}" in
+                bash|sh)
+                    "$ENGINE" exec "$down_name" sh -c "$SHELL_DOWN_SCRIPT" sh "$stop_timeout" || true
+                    ;;
+                *)
+                    if "$ENGINE" stop -t "$stop_timeout" "$down_name" >/dev/null 2>&1; then
+                        removed=true
+                    fi
+                    ;;
+            esac
             if "$ENGINE" rm -f "$down_name" >/dev/null 2>&1; then
                 removed=true
             fi

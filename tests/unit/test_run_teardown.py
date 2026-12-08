@@ -259,11 +259,23 @@ def opt(name):
 if a[:1] == ["ps"]:
     out = ""
 elif a[:1] == ["inspect"]:
-    name = a[-1]
-    if name in st["containers"]:
-        out = "".join(n + "\n" for n in st["containers"][name])
-    else:
+    rest = [x for i, x in enumerate(a[1:], 1)
+            if not x.startswith("-") and a[i - 1] not in ("--type", "--format")]
+    name, fmt = rest[0], opt("--format") or ""
+    if name not in st["containers"]:
         rc = 1
+    elif "Config.Cmd" in fmt:
+        out = st.get("cmds", {}).get(name, "penguin") + "\n"
+    else:
+        out = "".join(n + "\n" for n in st["containers"][name])
+elif a[:1] == ["exec"]:
+    # Run the command here, against the test's stand-in /proc only.
+    import os, subprocess
+    assert os.environ.get("PENGUIN_PROC_ROOT"), "exec needs a stand-in proc root"
+    st["log"][-1] = "exec " + a[1] + " " + a[2]
+    save()
+    rc = subprocess.run(a[2:]).returncode
+    st = json.load(open(state_path))
 elif a[:2] == ["network", "ls"]:
     f = opt("--filter")
     for nw, labels in st["networks"].items():
@@ -292,7 +304,7 @@ sys.exit(rc)
 '''
 
 
-def _down(tmp_path, state, *args):
+def _down(tmp_path, state, *args, **env_extra):
     import json
     engine = tmp_path / "bin" / "fake-engine"
     engine.parent.mkdir(exist_ok=True)
@@ -304,6 +316,7 @@ def _down(tmp_path, state, *args):
     (tmp_path / "bin" / "fake-engine.json").write_text(json.dumps(state))
     env = dict(os.environ, PENGUIN_CONTAINER_ENGINE=str(engine),
                PATH=f"{engine.parent}:{os.environ['PATH']}", PENGUIN_STOP_TIMEOUT="1")
+    env.update(env_extra)
     proc = subprocess.run(["bash", str(WRAPPER), *args], cwd=tmp_path, env=env,
                           capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stderr
@@ -404,3 +417,88 @@ def test_run_spawns_and_registers_inside_the_guard(tmp_path, monkeypatch):
     conf.write_text("")
     manager.PandaRunner().run(str(conf), str(tmp_path), str(tmp_path))
     assert sent == [(1042, signal.SIGUSR1)]
+
+
+# A stand-in for `penguin run` typed into a shell session: on SIGTERM it takes
+# a moment to write its final results, then exits.
+SESSION_RUN = r"""
+import signal, sys, time
+def h(s, f):
+    time.sleep(0.5)
+    open(sys.argv[1], "w").write("done")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, h)
+open(sys.argv[1] + ".up", "w").close()
+time.sleep(60)
+"""
+
+
+def _proc_entry(root, pid, *argv):
+    d = root / str(pid)
+    d.mkdir(parents=True)
+    (d / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_on_a_shell_session_stops_penguin_in_it_and_removes_at_once(tmp_path):
+    # Review found: a `penguin shell` session's PID 1 is an interactive bash,
+    # which ignores SIGTERM, so `stop -t` always waited the full grace period,
+    # and a penguin run inside the session never got the signal anyway.
+    import sys
+    import time
+    final = tmp_path / "final"
+    run = subprocess.Popen([sys.executable, "-c", SESSION_RUN, str(final)])
+    bystanders = [subprocess.Popen(["sleep", "30"]) for _ in range(2)]
+    # Reap it as soon as it exits, as its parent in the session would: an
+    # unreaped zombie still answers kill -0.
+    import threading
+    threading.Thread(target=run.wait, daemon=True).start()
+    try:
+        assert _wait_for(tmp_path / "final.up")
+        root = tmp_path / "proc"
+        _proc_entry(root, 1, "bash")
+        _proc_entry(root, run.pid, "/usr/bin/python3", "/usr/local/bin/penguin", "run", "proj")
+        _proc_entry(root, bystanders[0].pid, "bash")
+        _proc_entry(root, bystanders[1].pid, "/usr/bin/python3", "-m", "penguin.penguin_run", "proj")
+        state = {"containers": {"shell-ctr": []}, "cmds": {"shell-ctr": "bash"}, "networks": {}}
+        start = time.monotonic()
+        after, _ = _down(tmp_path, state, "--name", "shell-ctr", "down",
+                         PENGUIN_PROC_ROOT=str(root), PENGUIN_STOP_TIMEOUT="20")
+        elapsed = time.monotonic() - start
+        assert final.read_text() == "done"
+        assert run.wait(timeout=5) == 0
+        assert elapsed < 15
+        assert all(b.poll() is None for b in bystanders)
+        assert not any(c.startswith("stop") for c in after["log"])
+        assert after["log"].index("exec shell-ctr sh") < after["log"].index("rm -f shell-ctr")
+        assert after["containers"] == {}
+    finally:
+        for p in [run, *bystanders]:
+            p.kill()
+            p.wait()
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_on_an_idle_shell_session_does_not_wait(tmp_path):
+    import time
+    root = tmp_path / "proc"
+    _proc_entry(root, 1, "bash")
+    state = {"containers": {"shell-ctr": []}, "cmds": {"shell-ctr": "/bin/bash"}, "networks": {}}
+    start = time.monotonic()
+    after, _ = _down(tmp_path, state, "--name", "shell-ctr", "down",
+                     PENGUIN_PROC_ROOT=str(root), PENGUIN_STOP_TIMEOUT="20")
+    assert time.monotonic() - start < 10
+    assert not any(c.startswith("stop") for c in after["log"])
+    assert after["containers"] == {}
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_on_a_run_container_still_stops_gracefully(tmp_path):
+    state = {"containers": {"run-ctr": []}, "cmds": {"run-ctr": "penguin"}, "networks": {}}
+    after, _ = _down(tmp_path, state, "--name", "run-ctr", "down")
+    assert after["log"].index("stop -t 1 run-ctr") < after["log"].index("rm -f run-ctr")
+    assert not any(c.startswith("exec") for c in after["log"])
+
