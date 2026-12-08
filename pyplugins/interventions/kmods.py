@@ -82,6 +82,7 @@ Outputs
   has been attempted so far, so a firmware retrying a load stands out.
 """
 
+import csv
 import errno
 import logging
 from collections import Counter
@@ -246,8 +247,11 @@ class KmodTracker(Plugin):
         path = kmod_path or ""
         self.attempts[path] += 1
         count = self.attempts[path]
-        with open(self.get_arg("outdir") + "/" + KMODS_CSV, "a") as f:
-            f.write(f"{path},{action},{'' if retval is None else retval},{count}\n")
+        # The path comes from the guest, so let csv quote commas, quotes
+        # and newlines in it.
+        with open(self.get_arg("outdir") + "/" + KMODS_CSV, "a", newline="") as f:
+            csv.writer(f, lineterminator="\n").writerow(
+                [path, action, "" if retval is None else retval, count])
         if action != "allowed" and count >= REPEAT_WARN_AT and \
                 str(count).strip("0") == "1":
             self.logger.warning(

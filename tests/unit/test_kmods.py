@@ -116,9 +116,11 @@ def test_finit_module_blocks_denied_module(tmp_path):
 
 
 def _kmods_rows(tmp_path):
-    lines = (tmp_path / "kmods.csv").read_text().splitlines()
-    assert lines[0] == "path,action,retval,count"
-    return [line.split(",") for line in lines[1:]]
+    import csv
+    with open(tmp_path / "kmods.csv", newline="") as f:
+        rows = list(csv.reader(f))
+    assert rows[0] == ["path", "action", "retval", "count"]
+    return rows[1:]
 
 
 def _finit(lp, osi, name):
@@ -144,6 +146,18 @@ def test_kmods_csv_records_what_happened_to_each_load(tmp_path):
     # modules.log keeps its one-path-per-line format.
     assert (tmp_path / "modules.log").read_text().splitlines() == [
         "/lib/wireguard.ko", "/lib/evil.ko", "/lib/foo.ko", "/lib/foo.ko"]
+
+
+def test_kmods_csv_quotes_guest_paths(tmp_path):
+    # The path comes from the guest: a comma or newline must not split a row.
+    osi = _OSI()
+    lp = load_pyplugin(str(KMODS), outdir=tmp_path, doubles={"osi": osi})
+    _finit(lp, osi, "/tmp/a,b.ko")
+    _finit(lp, osi, "/tmp/x\ny.ko")
+    assert _kmods_rows(tmp_path) == [
+        ["/tmp/a,b.ko", "faked", "0", "1"],
+        ["/tmp/x\ny.ko", "faked", "0", "1"],
+    ]
 
 
 def test_blocked_and_denied_results_are_configurable(tmp_path):
