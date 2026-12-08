@@ -37,7 +37,7 @@ Schema (``schema_version`` 2)
   the key is kept so consumers have a stable schema.
 - ``panic`` (bool|null): kernel panic observed. ``True`` when one was seen,
   ``False`` when the console was read and none was found, and ``null`` when the
-  check did not run -- there was no ``console.log`` to read, or the caller
+  check did not run -- there was no ``console.log`` or it could not be read, or the caller
   scored with ``have_console=False`` (``core.show_output: true`` sends serial to
   stdout *instead of* a log file, so the detector has nothing to read). A run
   that stopped without panicking and a run whose panic detector never ran are
@@ -157,6 +157,28 @@ def _load_crashes(result_dir: str):
     return data if isinstance(data, list) else []
 
 
+def console_panic(result_dir: str, have_console: bool | None = True):
+    """Look for a kernel panic in the run's console.log.
+
+    Returns True on a match, False only when the console was actually read
+    and has none, and None when the check could not run: the caller scored
+    without a console (``have_console=False``), there is no ``console.log``,
+    or it could not be read. :func:`penguin.manager.calculate_score` uses this
+    for ``nopanic`` and the summary for ``panic``.
+    """
+    if have_console is False:
+        return None
+    path = os.path.join(result_dir, "console.log")
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return any("Kernel panic" in line for line in f)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        logger.error(f"Could not read {path}: {e}")
+        return None
+
+
 def _count_unmodeled_pseudofiles(result_dir: str):
     """Count distinct failing paths in pseudofiles_failures.yaml.
 
@@ -186,17 +208,15 @@ def _panic_state(result_dir: str, scores: dict[str, int], have_console: bool | N
     """Resolve ``panic`` to True / False / None.
 
     ``nopanic`` is 0 only if the detector positively matched, so that answer is
-    trusted first. A 1 is ambiguous -- it is the initial value as well as the
-    "read the console, found nothing" result -- so the question becomes whether
-    the check could have run at all.
+    trusted first. A 1 is ambiguous -- it is the score both for "read the
+    console, found nothing" and for "could not read it" -- so the console is
+    checked again with the same detector, which says which of the two it was.
+    The presence of ``console.log`` alone is not enough: an unreadable file
+    is present.
     """
     if scores.get("nopanic", 1) == 0:
         return True
-    if have_console is False:
-        return None
-    if not os.path.isfile(os.path.join(result_dir, "console.log")):
-        return None
-    return False
+    return console_panic(result_dir, have_console)
 
 
 def build_run_summary(
