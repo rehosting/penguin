@@ -372,8 +372,10 @@ jobs:
         with:
           # Per (arch, kernel) so parallel jobs don't collide on the report name.
           name: ${{ matrix.arch }}-${{ matrix.kernel }}-test-results
-          # Update the glob pattern here to only match numbered folders
-          path: ${{ github.workspace }}/tests/integration/test_target/results/[0-9]*/verifier.xml
+          # Update the glob pattern here to only match numbered folders.
+          # console_scan.xml is test.py's kernel console scan: one case per
+          # test that printed a kernel crash or warning.
+          path: ${{ github.workspace }}/tests/integration/test_target/results/[0-9]*/verifier.xml,${{ github.workspace }}/tests/integration/test_target/results/[0-9]*/console_scan.xml
           reporter: java-junit
 
       - name: Debug info

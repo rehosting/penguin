@@ -724,6 +724,10 @@
               ./tests/unit
               ./pengutils
               ./pyplugins
+              # test_console_scan.py tests test_target's console scanner and
+              # its shipped allowlist.
+              ./tests/integration/test_target/console_scan.py
+              ./tests/integration/test_target/console_scan_allow.yaml
               # test_portable_relocate.py runs this script as a subprocess, the
               # way mk-image.nix runs it. Without it the tests see python's
               # "can't open file" exit 2, not a relocation result.
