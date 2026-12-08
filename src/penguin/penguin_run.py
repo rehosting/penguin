@@ -13,7 +13,7 @@ from pathlib import Path
 from time import sleep
 from penguin import getColoredLogger, plugins
 
-from .common import yaml, style_config_for_dump, get_inits_from_proj
+from .common import yaml, style_config_for_dump, get_inits_from_proj, ignoring_graceful_stop
 from yamlcore import CoreDumper, CoreLoader
 from .defaults import default_plugin_path, vnc_password
 from penguin.penguin_config import _vpn_enabled, load_config
@@ -481,14 +481,16 @@ def _launch_gateway(kind, gateway_py, listen_port, uds_path, vsock_port, out_dir
         except OSError:
             log_path = None
             log_fh = None
+    # Ignores the graceful-stop SIGUSR1 sent to the emulation's process group;
+    # it is stopped after the plugins unload (see ignoring_graceful_stop).
     proc = subprocess.Popen(
-        [
+        ignoring_graceful_stop([
             sys.executable, gateway_py,
             "--listen-host", "0.0.0.0",
             "--listen-port", str(listen_port),
             "--socket", str(uds_path),
             "--port", str(vsock_port),
-        ],
+        ]),
         env=env,
         stdout=log_fh,
         stderr=subprocess.STDOUT if log_fh else None,
