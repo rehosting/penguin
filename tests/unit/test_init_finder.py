@@ -71,8 +71,38 @@ def test_start_helpers_rank_after_every_init_named_candidate(tmp_path):
     for rel in ("/usr/sbin/sysinit", "/etc/rc.d/rc.sysinit", "/bin/start",
                 "/usr/bin/start_httpd.sh"):
         _file(fs, rel)
+    # start_httpd.sh is a launcher ("start" is not the last word): not a candidate.
     assert _finder(fs).inits == ["/usr/sbin/sysinit", "/etc/rc.d/rc.sysinit",
-                                 "/bin/start", "/usr/bin/start_httpd.sh"]
+                                 "/bin/start"]
+
+
+def test_names_main_accepted_keep_mains_ranking(tmp_path):
+    # rc.start.sh has "start" between separators, so main accepted it and
+    # ranked it with the init-named candidates by length. It must still win
+    # over a longer *_init.sh helper.
+    fs = tmp_path / "fs"
+    _file(fs, "/etc/rc.start.sh")
+    _file(fs, "/usr/sbin/wifi_init.sh")
+    assert _finder(fs).inits == ["/etc/rc.start.sh", "/usr/sbin/wifi_init.sh"]
+
+
+def test_launchers_alone_do_not_become_init(tmp_path):
+    # Daemon launchers exit; as PID1 that panics the kernel. A tree with
+    # only launchers must still report "no init found", as main does.
+    fs = tmp_path / "fs"
+    for rel in ("/usr/sbin/start_httpd", "/usr/sbin/start_ftpd", "/bin/start-wifi"):
+        _file(fs, rel)
+    assert _finder(fs).inits == []
+
+
+def test_fallback_choice_is_logged(tmp_path, monkeypatch):
+    logger = InitFinder.static_result.__globals__["logger"]
+    seen = []
+    monkeypatch.setattr(logger, "warning", lambda msg, *a, **k: seen.append(msg))
+    fs = tmp_path / "fs"
+    _file(fs, "/etc/rc.start")
+    assert _finder(fs).inits == ["/etc/rc.start"]
+    assert any("falling back to '/etc/rc.start'" in m for m in seen)
 
 
 def test_start_candidates_are_the_fallback(tmp_path):
