@@ -66,6 +66,7 @@ from typing import Dict, Optional
 from pydantic import Field
 from penguin import Plugin, plugins, PluginArgs
 from penguin.defaults import static_dir
+from penguin.common import ignoring_graceful_stop
 
 running_vpns = []
 
@@ -353,7 +354,10 @@ class VPN(Plugin):
         '''
         # Launch a process that listens on the file socket and forwards to the uds
         # which QEMU connects to.
-        self.host_vsock_bridge = subprocess.Popen(
+        # Both helpers ignore the graceful-stop SIGUSR1 sent to the whole
+        # process group, so they are still up when uninit() stops them and
+        # waits for the VPN's logged packets to flush.
+        self.host_vsock_bridge = subprocess.Popen(ignoring_graceful_stop(
             [
                 "vhost-device-vsock",
                 "--guest-cid",
@@ -363,7 +367,7 @@ class VPN(Plugin):
                 "--uds-path",
                 uds_path,
             ]
-        )
+        ))
         # Register for atexit cleanup immediately: __init__ validations below
         # (spoof/routes) can raise *after* this spawn, and uninit() does not run
         # when __init__ fails, so without this the bridge would be orphaned.
@@ -387,7 +391,8 @@ class VPN(Plugin):
             pcap_path = join(self.outdir, "vpn.pcap")
             self.logger.info(f"VPN logging traffic to {pcap_path}")
             host_vpn_cmd.extend(["-l", pcap_path])
-        self.host_vpn = subprocess.Popen(host_vpn_cmd, stdout=subprocess.DEVNULL, stderr=None)
+        self.host_vpn = subprocess.Popen(ignoring_graceful_stop(host_vpn_cmd),
+                                         stdout=subprocess.DEVNULL, stderr=None)
         running_vpns.append(self.host_vpn)
 
     def on_bind(self, sock_type: str, ipvn: int, ip: str, port: int, procname: str) -> None:
