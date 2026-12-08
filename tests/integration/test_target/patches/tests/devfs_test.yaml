@@ -10,6 +10,10 @@ plugins:
         type: file_contains
         file: console.log
         string: "/tests/devfs_mmap_custom.sh PASS"
+      devfs_retval64:
+        type: file_contains
+        file: console.log
+        string: "/tests/devfs_retval64.sh PASS"
 
 static_files:
   # ---------------------------------------------------------
@@ -35,6 +39,67 @@ static_files:
           os.close(fd)
           
       print("/tests/devfs_mmap_custom.sh PASS")
+    mode: 73
+
+  # ---------------------------------------------------------
+  # 1b. 64-bit returns and the widest arguments (Retval64DevFile)
+  # ---------------------------------------------------------
+  # lseek's loff_t result above 4 GB and a negative errno (a register pair on
+  # 32-bit kernels), and fsync/fdatasync's (start, end, datasync): 7 argument
+  # words on 32-bit, the last on the stack.
+  /tests/devfs_retval64.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/python3
+      import os, errno
+      ADD = 0x500000007
+      LLMAX = (1 << 63) - 1
+      bad = []
+      fd = os.open("/dev/retval64", os.O_RDWR)
+      for off in (0x123456789, 5, 0x7ffffff0):
+          try:
+              got = os.lseek(fd, off, os.SEEK_SET)
+          except OSError as e:
+              got = "errno %d" % e.errno
+          print("lseek SET %#x -> %s (want %#x)" % (off, got if isinstance(got, str) else hex(got), off + ADD))
+          if got != off + ADD:
+              bad.append("lseek %#x" % off)
+      try:
+          got = os.lseek(fd, 0, os.SEEK_END)
+          print("lseek END -> %#x (want EINVAL)" % got)
+          bad.append("lseek END")
+      except OSError as e:
+          print("lseek END -> errno %d" % e.errno)
+          if e.errno != errno.EINVAL:
+              bad.append("lseek END errno")
+      try:
+          os.fsync(fd)
+          print("fsync -> 0")
+      except OSError as e:
+          print("fsync -> errno %d (want 0)" % e.errno)
+          bad.append("fsync")
+      try:
+          os.fdatasync(fd)
+          print("fdatasync -> 0 (want EIO)")
+          bad.append("fdatasync")
+      except OSError as e:
+          print("fdatasync -> errno %d" % e.errno)
+          if e.errno != errno.EIO:
+              bad.append("fdatasync errno")
+      os.close(fd)
+      rfd = os.open("/dev/retval64", os.O_RDONLY)
+      rec = os.read(rfd, 4096).decode().strip()
+      os.close(rfd)
+      want = "seek=%d,0 seek=5,0 seek=%d,0 seek=0,2 fsync=0,%d,0 fsync=0,%d,1" % (
+          0x123456789, 0x7ffffff0, LLMAX, LLMAX)
+      print("record:", rec)
+      if rec != want:
+          print("want:  ", want)
+          bad.append("record")
+      if bad:
+          print("/tests/devfs_retval64.sh FAIL", bad)
+          raise SystemExit(1)
+      print("/tests/devfs_retval64.sh PASS")
     mode: 73
 
   # ---------------------------------------------------------

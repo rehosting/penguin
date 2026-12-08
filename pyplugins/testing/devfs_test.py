@@ -103,6 +103,50 @@ class Lseek64DevFile(BaseTestDevFile):
         ptregs.retval = chunk
 
 
+class Retval64DevFile(BaseTestDevFile):
+    """What a trampoline hands back to its caller, and the widest arguments it
+    passes in. lseek returns a value above 4 GB (offset + SEEK_ADD) or -EINVAL:
+    on a 32-bit kernel loff_t comes back in a register pair, so the guest sees
+    the whole value only if both halves and their order are right. fsync(file,
+    loff_t start, loff_t end, int datasync) is 7 argument words on 32-bit arm
+    and mips, the last ones passed on the stack; it records all three and
+    returns 0, or -EIO for fdatasync. read returns the record."""
+    PATH = "retval64"
+    SEEK_ADD = 0x500000007
+
+    def __init__(self):
+        self.log = []
+        super().__init__()
+
+    def lseek(self, ptregs: PtRegsWrapper, file: FilePtr, offset: LoffT, whence: CInt):
+        if not self._verify_args(ptregs, file=file):
+            return
+        off, wh = int(offset), int(whence)
+        self.log.append(f"seek={off},{wh}")
+        ptregs.retval = -22 if wh == 2 else off + self.SEEK_ADD  # SEEK_END: -EINVAL
+
+    def fsync(self, ptregs: PtRegsWrapper, file: FilePtr, start: LoffT, end: LoffT, datasync: CInt):
+        if not self._verify_args(ptregs, file=file):
+            return
+        s, e, d = int(start), int(end), int(datasync)
+        self.log.append(f"fsync={s},{e},{d}")
+        ptregs.retval = -5 if d else 0  # fdatasync: -EIO
+
+    def read(self, ptregs: PtRegsWrapper, file: FilePtr, user_buf: CharPtr, size: SizeT, loff_ptr: LoffTPtr):
+        if not self._verify_args(ptregs, file=file, user_buf=user_buf, loff_ptr=loff_ptr):
+            return
+        size_val = int(size)
+        offset = yield from plugins.kffi.deref(loff_ptr)
+        data = (" ".join(self.log) + "\n").encode()
+        if size_val <= 0 or offset >= len(data):
+            ptregs.retval = 0
+            return
+        chunk = min(size_val, len(data) - offset)
+        yield from plugins.mem.write(user_buf, data[offset:offset + chunk])
+        yield from plugins.mem.write(loff_ptr, offset + chunk)
+        ptregs.retval = chunk
+
+
 class TrackingDevFile(BaseTestDevFile):
     PATH = "tracker"
 
@@ -251,6 +295,7 @@ class DevfsTest(Plugin):
         plugins.devfs.register_devfs(SimpleDevFile())
         plugins.devfs.register_devfs(DynamicDevFile())
         plugins.devfs.register_devfs(Lseek64DevFile())
+        plugins.devfs.register_devfs(Retval64DevFile())
         plugins.devfs.register_devfs(TrackingDevFile())
         plugins.devfs.register_devfs(AdvancedOpsDevFile())
         plugins.devfs.register_devfs(FixedDevFile())
