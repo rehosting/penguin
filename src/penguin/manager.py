@@ -15,6 +15,7 @@ Classes
 -------
 - PandaRunner
 """
+import contextlib
 import csv
 import os
 import signal
@@ -206,7 +207,11 @@ class GracefulStop:
     - Emulations already finished (scoring, summary): the process finishes.
 
     Children registered after the stop request get SIGUSR1 straight away, and
-    :meth:`check_not_stopped` keeps new ones from starting. A repeated
+    :meth:`check_not_stopped` keeps new ones from starting. Spawn and
+    register inside :meth:`spawning`: a SIGTERM that arrives after the child
+    exists but before it is registered then counts as "emulation running"
+    and the child is stopped when it registers, instead of the process
+    exiting and leaving the child (in its own session) running. A repeated
     SIGTERM does not escalate.
     """
 
@@ -216,6 +221,7 @@ class GracefulStop:
         # thread is inside register()/unregister().
         self._lock = threading.RLock()
         self._children: set = set()
+        self._spawning = 0
         self.requested = False
         self._started = False
         self.installed = False
@@ -237,22 +243,39 @@ class GracefulStop:
         with self._lock:
             children = list(self._children)
             started = self._started
+            spawning = self._spawning
         if children:
             self.logger.warning(
                 f"SIGTERM received, stopping {len(children)} emulation(s) gracefully "
                 "(plugins unload, results are written)")
             for pid in children:
                 _sigusr1_group(pid)
-        elif not started:
+        if spawning:
+            self.logger.warning(
+                "SIGTERM received while an emulation is starting; it will be "
+                "stopped gracefully once started")
+        if children or spawning:
+            return
+        if not started:
             self.logger.warning("SIGTERM received before the emulation started; exiting")
             raise SystemExit(128 + signal.SIGTERM)
-        else:
-            self.logger.warning("SIGTERM received after the emulation ended; finishing up")
+        self.logger.warning("SIGTERM received after the emulation ended; finishing up")
 
     def check_not_stopped(self) -> None:
         """Raise if a stop was requested, so no new emulation starts."""
         if self.requested:
             raise RuntimeError("Stop requested (SIGTERM) before this emulation started; not starting it")
+
+    @contextlib.contextmanager
+    def spawning(self):
+        """Wrap spawning an emulation child and :meth:`register`-ing it."""
+        with self._lock:
+            self._spawning += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._spawning -= 1
 
     def register(self, p: subprocess.Popen) -> None:
         with self._lock:
@@ -456,8 +479,9 @@ class PandaRunner:
         p = None
         try:
             # Without stdout argument, the output will be printed to the console - great
-            p = subprocess.Popen(cmd, preexec_fn=os.setsid, env=popen_env)
-            GRACEFUL_STOP.register(p)
+            with GRACEFUL_STOP.spawning():
+                p = subprocess.Popen(cmd, preexec_fn=os.setsid, env=popen_env)
+                GRACEFUL_STOP.register(p)
             self.catch_and_forward_sigint(p)
             p.wait(timeout=timeout_s + 10 if timeout_s else None)
         except subprocess.TimeoutExpired:
