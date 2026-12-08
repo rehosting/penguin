@@ -1090,3 +1090,32 @@ def test_down_on_a_run_container_still_stops_gracefully(tmp_path):
     assert after["log"].index("stop -t 1 run-ctr") < after["log"].index("rm -f run-ctr")
     assert not any(c.startswith("exec") for c in after["log"])
 
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+@pytest.mark.parametrize("name", ["proj-ctr", ""], ids=["named", "unnamed"])
+def test_new_networks_are_labelled_with_their_container(tmp_path, name):
+    # down finds a run's leftover networks by this label. With no container
+    # name there is no label, and the empty option list must still expand
+    # under `set -u` (bash before 4.4, e.g. macOS /bin/bash, treats a bare
+    # "${arr[@]}" of an empty array as unbound).
+    log = tmp_path / "engine.log"
+    engine = tmp_path / "fake-engine"
+    engine.write_text(FAKE_ENGINE.format(log=log))
+    engine.chmod(0o755)
+    script = (
+        "set -eu\n"
+        'eval "$(sed -n -e "/^generate_network_name() {/,/^}/p" '
+        '-e "/^create_subnet_network() {/,/^}/p" "$1")"\n'
+        'ENGINE=$2 container_name=$3\n'
+        "create_subnet_network 10.9.8.0/24\n"
+    )
+    proc = subprocess.run(["bash", "-c", script, "bash", str(WRAPPER), str(engine), name],
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    (create,) = [c for c in log.read_text().splitlines() if c.startswith("network create")]
+    assert "--label penguin.network=1" in create
+    if name:
+        assert f"--label penguin.container={name}" in create
+    else:
+        assert "penguin.container" not in create
