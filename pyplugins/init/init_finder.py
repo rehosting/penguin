@@ -13,17 +13,33 @@ logger = getColoredLogger("penguin.init.init_finder")
 
 _EXEC_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 
-# "start" as a whole word in the name: rc.start, rc_start, start, start.sh.
-# Not restart, startup or other words that merely contain it.
-_START_WORD = re.compile(r"(^|[\W_])start([\W_]|$)")
+# The "start" names main has always accepted: "start" with a separator on
+# both sides (rc.start.sh, x.start.y). These rank with the init-named
+# candidates, exactly as before.
+_START_LEGACY = re.compile(r"[\W_]start[\W_]")
+# Names newly accepted as a fallback: "start" as the last word of the name,
+# optionally followed by .sh (rc.start, rc_start, start, start.sh). Launchers
+# such as start_httpd or start-wifi put a word after "start" and are not
+# accepted; nor are restart, startup or other words that merely contain it.
+_START_LAST_WORD = re.compile(r"(^|[\W_])start(\.sh)?$")
 # Helpers that have "start" as a word but are never an init.
 _START_HELPERS = ("start-stop-daemon",)
 
 
-def _start_only(rel: str) -> bool:
-    """True if a candidate's name matched only through the word "start"."""
+def _start_name_ok(name: str) -> bool:
+    """Whether a basename containing "start" may be an init candidate."""
+    if name in _START_HELPERS:
+        return False
+    return bool(_START_LEGACY.search(name) or _START_LAST_WORD.search(name))
+
+
+def _fallback_only(rel: str) -> bool:
+    """True if main would not have accepted this candidate: its name matched
+    only through the newly accepted last-word "start" form."""
     name = rel.split("/")[-1]
-    return "init" not in name and "rcS" not in name
+    if "init" in name or "rcS" in name:
+        return False
+    return not _START_LEGACY.search(name)
 
 
 def _resolve_in_root(fsroot: str, rel: str) -> str | None:
@@ -120,12 +136,13 @@ class InitFinder(InitPlugin):
             inits = common_inits + only_fs_inits
         '''
 
-        # Names that matched only through the word "start" (rc.start, start.sh,
-        # /bin/start) are a fallback: a short start helper must not outrank a
-        # real init such as /usr/sbin/sysinit, so they go after every
-        # init/rcS-named candidate (the sort is stable, so each group stays
-        # shortest first).
-        inits.sort(key=_start_only)
+        # Two tiers. First every candidate main accepted (init/rcS names and
+        # "start" with a separator on both sides), shortest first as before.
+        # Then the newly accepted last-word "start" names (rc.start, start.sh,
+        # /bin/start) as a fallback, so they never change the choice on a
+        # tree main already handled. The sort is stable, so each tier stays
+        # shortest first.
+        inits.sort(key=_fallback_only)
 
         # Now rank our init options, using the same ranking as Firmadyne/Firmae where
         # a few specific inits are prioritized, then fallback to others
@@ -146,9 +163,17 @@ class InitFinder(InitPlugin):
         # Remove entries longer than 32 characters.
         inits = [i for i in inits if len(i) <= 32]
 
-        # Final pass to ensure all inits are executable, resolving symlinks
-        # inside the extracted filesystem rather than on the host.
+        # Defence in depth: _is_init_script already checked this, resolving
+        # symlinks inside the extracted filesystem rather than on the host.
         inits = [i for i in inits if _is_executable_in_root(filesystem_root_path, i)]
+
+        if inits and _fallback_only(inits[0]):
+            logger.warning(
+                f"No init-named candidate found; falling back to '{inits[0]}', "
+                "chosen only because \"start\" is the last word of its name. "
+                "If it is a launcher that exits, the kernel will panic when "
+                "PID1 exits: check it and set env.igloo_init if needed."
+            )
 
         return inits
 
@@ -176,7 +201,7 @@ class InitFinder(InitPlugin):
         ):
             # If 'start' is in the name, it must be the word "start" (rc.start,
             # start.sh), not part of "restart" or "startup".
-            if "start" in name and (not _START_WORD.search(name) or name in _START_HELPERS):
+            if "start" in name and not _start_name_ok(name):
                 return False
 
             # Handle symlinks: make sure the link target exists, resolving
