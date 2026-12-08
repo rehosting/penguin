@@ -151,3 +151,62 @@ def test_unload_all_runs_unload_last_plugins_after_the_rest(manager):
     manager.unload_all()
     manager.unload_all()
     assert order == ["b", "a", "late"]
+
+
+def _in_uninit_on_thread(manager, release):
+    """Start unload() of a plugin whose uninit() blocks until ``release`` is set,
+    on another thread; return once that uninit() is running."""
+    started = threading.Event()
+
+    class Slow(plugin_manager.Plugin):
+        def uninit(self):
+            started.set()
+            release.wait(10)
+
+    p = Slow.__new__(Slow)
+    t = threading.Thread(target=manager.unload, args=(p,))
+    t.start()
+    assert started.wait(5)
+    return p, t
+
+
+def test_second_unload_waits_for_an_uninit_still_running(manager):
+    # Two shutdown paths can call unload_all() at once (e.g. the core signal
+    # watcher and PANDA's pre-shutdown). The second must not move past a
+    # plugin whose uninit() the first is still running.
+    release = threading.Event()
+    p, t = _in_uninit_on_thread(manager, release)
+    threading.Timer(0.3, release.set).start()
+    start = time.monotonic()
+    manager.unload(p)
+    assert release.is_set(), "unload() returned while uninit() was still running"
+    assert time.monotonic() - start >= 0.25
+    t.join(5)
+
+
+def test_wait_for_a_stuck_uninit_is_bounded(manager, monkeypatch):
+    monkeypatch.setattr(plugin_manager, "UNINIT_WAIT", 0.3)
+    release = threading.Event()
+    p, t = _in_uninit_on_thread(manager, release)
+    try:
+        start = time.monotonic()
+        manager.unload(p)
+        assert time.monotonic() - start < 3
+    finally:
+        release.set()
+        t.join(5)
+
+
+def test_reentrant_unload_from_uninit_does_not_wait(manager, monkeypatch):
+    monkeypatch.setattr(plugin_manager, "UNINIT_WAIT", 5)
+    calls = []
+
+    class P(plugin_manager.Plugin):
+        def uninit(self):
+            calls.append(1)
+            manager.unload(self)  # e.g. uninit() ending the run
+
+    start = time.monotonic()
+    manager.unload(P.__new__(P))
+    assert calls == [1]
+    assert time.monotonic() - start < 2

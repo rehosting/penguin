@@ -61,6 +61,9 @@ PluginManagerType = TypeVar('PluginManagerType', bound='IGLOOPluginManager')
 # Longest a shutdown request waits for pending work.
 SHUTDOWN_WAIT = 120.0
 
+# Longest unload() waits for another thread to finish a plugin's uninit().
+UNINIT_WAIT = 120.0
+
 
 class PendingWork:
     """Work registered with ``begin_work``. ``done()`` releases it and is idempotent."""
@@ -1309,12 +1312,34 @@ class IGLOOPluginManager:
         # finally), and plugin uninit() is not written to run twice. Because
         # only the first call counts, unload_all() orders plugins that read
         # other plugins' final output (unload_last) after everything else.
+        #
+        # A caller that finds another thread still inside this plugin's
+        # uninit() waits for it to finish (bounded by UNINIT_WAIT) instead of
+        # moving on, so a second concurrent unload_all() cannot reach an
+        # unload_last plugin before every other plugin's final files exist.
+        # A re-entrant call from the thread running the uninit() returns at
+        # once, as waiting on itself would only time out.
         with self._uninit_lock:
-            if getattr(pluginclass, "_penguin_uninit_called", False):
-                return
-            pluginclass._penguin_uninit_called = True
-        if callable(getattr(pluginclass, "uninit", None)):
-            pluginclass.uninit()
+            done = getattr(pluginclass, "_penguin_uninit_done", None)
+            if done is None:
+                done = threading.Event()
+                pluginclass._penguin_uninit_done = done
+                pluginclass._penguin_uninit_thread = threading.get_ident()
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            if pluginclass._penguin_uninit_thread != threading.get_ident() \
+                    and not done.wait(UNINIT_WAIT):
+                self.logger.warning(
+                    f"{type(pluginclass).__name__}.uninit() still running after "
+                    f"{UNINIT_WAIT:.0f}s in another thread; continuing without it")
+            return
+        try:
+            if callable(getattr(pluginclass, "uninit", None)):
+                pluginclass.uninit()
+        finally:
+            done.set()
 
     def unload_all(self) -> None:
         """
