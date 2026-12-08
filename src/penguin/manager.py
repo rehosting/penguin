@@ -23,6 +23,7 @@ import sys
 import time
 from penguin import getColoredLogger
 from .common import yaml, CoreLoader
+from .run_summary import console_panic
 
 logger = getColoredLogger("penguin.manager.calculate_score")
 
@@ -72,7 +73,6 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
     # This ensures we always return a full dictionary.
     config = {}
     health_data = {}
-    panic = False
     shell_cov = 0
     coverage = None  # (processes_run, modules_loaded, blocks_covered) when measured
     blocked_signals = 0
@@ -101,15 +101,11 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
         logger.error(f"Error parsing health_final.yaml in {result_dir}: {e}")
 
     # --- Panic or not (nopanic) ---
+    # nopanic stays 1 when the console could not be checked; the summary
+    # reports that case as panic: null (same detector, see console_panic).
     console_log_path = os.path.join(result_dir, "console.log")
-    if have_console and os.path.isfile(console_log_path):
-        try:
-            with open(console_log_path, "r", encoding="utf-8", errors="ignore") as f:
-                if any("Kernel panic" in line for line in f):
-                    panic = True
-        except IOError as e:
-            logger.error(f"Could not read {console_log_path}: {e}")
-    elif have_console:
+    panic = console_panic(result_dir, have_console)
+    if have_console and not os.path.exists(console_log_path):
         logger.warning(f"{console_log_path} not found - cannot check for kernel panic.")
 
     # --- Userland crashes (crashes.yaml from the crashes plugin) ---
@@ -163,7 +159,7 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
         "devices_accessed": health_data.get("nuniquedevs", 0),
         **(dict(zip(COVERAGE_CATEGORIES, coverage)) if coverage is not None else {}),
         "script_lines_covered": shell_cov,
-        "nopanic": 1 if not panic else 0,
+        "nopanic": 0 if panic is True else 1,
         "blocked_signals": blocked_signals,  # Negative because we want to minimize!
         "crashes": -n_crashes,  # Negative because we want to minimize!
     }

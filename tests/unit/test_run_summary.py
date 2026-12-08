@@ -301,3 +301,28 @@ def test_panic_null_when_scored_without_console(tmp_path):
     (tmp_path / "console.log").write_text("Kernel panic - not syncing: stale\n")
     summary = build_run_summary(str(tmp_path), SCORES, have_console=False)
     assert summary["panic"] is None
+
+
+def test_panic_null_when_console_unreadable(tmp_path, monkeypatch):
+    # Review found: an unreadable console.log that contains a panic gave
+    # panic: false, as only the file's presence was checked. Both the scorer
+    # and the summary must say the check did not happen.
+    import builtins
+
+    from penguin.manager import calculate_score
+
+    console = tmp_path / "console.log"
+    console.write_text("Kernel panic - not syncing: VFS\n")
+    (tmp_path / ".ran").touch()
+    real_open = builtins.open
+
+    def unreadable(path, *a, **kw):
+        if str(path) == str(console):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, *a, **kw)
+
+    monkeypatch.setattr(builtins, "open", unreadable)
+    scores = calculate_score(str(tmp_path), have_console=True)
+    assert scores["nopanic"] == 1
+    summary = build_run_summary(str(tmp_path), scores, have_console=True)
+    assert summary["panic"] is None
