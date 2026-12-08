@@ -137,7 +137,7 @@ def test_mixed_known_and_unknown(tmp_path):
 
 # ------------------------------------------- evaluated after every other uninit
 
-def _writer_and_verifier(tmp_path, verifier_loaded_last=True):
+def _writer_and_verifier(tmp_path):
     """A manager holding a plugin that writes its final file in uninit() (as
     health, pseudofiles, netbinds and the db logger do) and the real verifier
     with a condition on that file."""
@@ -155,7 +155,7 @@ def _writer_and_verifier(tmp_path, verifier_loaded_last=True):
     writer = Writer.__new__(Writer)
     verifier = lp.plugin
     early, late = datetime.datetime(2026, 1, 1, 0, 0, 1), datetime.datetime(2026, 1, 1, 0, 0, 2)
-    writer.load_time, verifier.load_time = (early, late) if verifier_loaded_last else (late, early)
+    writer.load_time, verifier.load_time = early, late
 
     mgr = IGLOOPluginManager()
     mgr.initialize(None, {})
@@ -168,7 +168,7 @@ def test_verifier_reads_files_written_by_later_unloading_plugins(tmp_path):
     # writer (e.g. added by a patch) used to run first and freeze a failure
     # before the writer's final file existed. The shutdown paths call
     # unload_all() up to three times; the verdict must be the informed one.
-    mgr = _writer_and_verifier(tmp_path, verifier_loaded_last=True)
+    mgr = _writer_and_verifier(tmp_path)
     mgr.unload_all()
     mgr.unload_all()
     mgr.unload_all()
@@ -178,19 +178,48 @@ def test_verifier_reads_files_written_by_later_unloading_plugins(tmp_path):
     assert cases == {"health": False}
 
 
-def test_verifier_loaded_first_still_runs_last(tmp_path):
-    mgr = _writer_and_verifier(tmp_path, verifier_loaded_last=False)
+def test_verifier_loaded_between_writers_still_runs_last(tmp_path):
+    # Loaded first, reverse load order alone would already put the verifier
+    # last; loaded between two writers it would run before the earlier one.
+    import datetime
+
+    from penguin.plugin_manager import IGLOOPluginManager, Plugin
+
+    class Writer(Plugin):
+        def uninit(self):
+            _condition_file(tmp_path, self.out, "ok: true\n")
+
+    lp = _load(tmp_path, conditions={
+        name: {"type": "file_contains", "file": f"{name}.yaml", "string": "ok: true"}
+        for name in ("early", "late")
+    })
+    plugins = {}
+    for i, (name, plugin) in enumerate([("early", Writer.__new__(Writer)),
+                                        ("verifier", lp.plugin),
+                                        ("late", Writer.__new__(Writer))]):
+        plugin.out = f"{name}.yaml"
+        plugin.load_time = datetime.datetime(2026, 1, 1, 0, 0, i)
+        plugins[name] = plugin
+    mgr = IGLOOPluginManager()
+    mgr.initialize(None, {})
+    mgr.plugins = plugins
     mgr.unload_all()
 
     tests, failures, cases = _suite(tmp_path)
-    assert (tests, failures) == (1, 0)
+    assert (tests, failures) == (2, 0)
 
 
 def test_verifier_evaluates_once(tmp_path):
-    mgr = _writer_and_verifier(tmp_path)
-    mgr.unload_all()
+    # The verifier's own guard, apart from the manager's once-only unload: a
+    # direct second uninit() does not rewrite the verdict.
+    lp = _load(tmp_path, conditions={
+        "health": {"type": "file_contains", "file": "health_final.yaml", "string": "ok: true"},
+    })
+    lp.plugin.uninit()
+    assert _suite(tmp_path)[1] == 1
+    _condition_file(tmp_path, "health_final.yaml", "ok: true\n")
     (tmp_path / "verifier.xml").unlink()
-    mgr.unload_all()
+    lp.plugin.uninit()
     assert not (tmp_path / "verifier.xml").exists()
 
 
