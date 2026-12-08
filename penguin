@@ -135,7 +135,7 @@ create_subnet_network() {
     local owner_label=()
     [ -n "$container_name" ] && owner_label=(--label "penguin.container=$container_name")
     "$ENGINE" network create -d bridge --subnet="$subnet" --gateway="$gateway" \
-        --label penguin.network=1 "${owner_label[@]}" "$network_name" >/dev/null 2>&1
+        --label penguin.network=1 ${owner_label[@]+"${owner_label[@]}"} "$network_name" >/dev/null 2>&1
 }
 
 # Remove one network once no container is attached any more. After a stop or
