@@ -23,7 +23,7 @@ import sys
 import time
 from penguin import getColoredLogger
 from .common import yaml, CoreLoader
-from .run_summary import console_panic
+from .run_summary import console_panic, load_crash_records
 
 logger = getColoredLogger("penguin.manager.calculate_score")
 
@@ -55,7 +55,8 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
     various health and coverage metrics. It handles missing or corrupt files
     gracefully by logging warnings and defaulting scores to 0. The coverage
     categories (:data:`COVERAGE_CATEGORIES`) are left out when ``coverage.csv``
-    was not written, since nothing measured them.
+    was not written, since nothing measured them, and ``crashes`` is left out
+    when ``crashes.yaml`` is there but empty or unparseable.
 
     :param result_dir: Directory containing experiment results.
     :param have_console: Whether console output is available.
@@ -109,17 +110,17 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
         logger.warning(f"{console_log_path} not found - cannot check for kernel panic.")
 
     # --- Userland crashes (crashes.yaml from the crashes plugin) ---
-    n_crashes = 0
-    crashes_path = os.path.join(result_dir, "crashes.yaml")
-    if os.path.isfile(crashes_path):
-        try:
-            with open(crashes_path) as f:
-                crash_data = yaml.safe_load(f) or {}
-            # De-duplicated records, not total deliveries: a crash-looping
-            # service counts once per unique (proc, signal, pc).
-            n_crashes = len(crash_data.get("crashes") or [])
-        except (IOError, yaml.YAMLError) as e:
-            logger.error(f"Could not read or parse {crashes_path}: {e}")
+    # De-duplicated records, not total deliveries: a crash-looping service
+    # counts once per unique (proc, signal, pc). No crashes.yaml (reporter
+    # off) scores 0 as before; a report that is there but unreadable leaves
+    # the category out, like the coverage categories, rather than claim 0.
+    crash_records = load_crash_records(result_dir)
+    if crash_records is not None:
+        crashes_score = {"crashes": -len(crash_records)}
+    elif not os.path.exists(os.path.join(result_dir, "crashes.yaml")):
+        crashes_score = {"crashes": 0}
+    else:
+        crashes_score = {}
 
     # --- Shell coverage ---
     shell_cov_path = os.path.join(result_dir, "shell_cov.csv")
@@ -161,7 +162,7 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
         "script_lines_covered": shell_cov,
         "nopanic": 0 if panic is True else 1,
         "blocked_signals": blocked_signals,  # Negative because we want to minimize!
-        "crashes": -n_crashes,  # Negative because we want to minimize!
+        **crashes_score,  # Negative because we want to minimize!
     }
 
     for k in score.keys():
