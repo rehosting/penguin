@@ -125,13 +125,16 @@ def handler(pt_regs, **ctx):
 
 The injection rules:
 
-- 1 extra positional arg without a default -> `is_enter`
-- 2 extra positional args without defaults -> `is_enter`, `tgid_pid`
 - Parameters explicitly named `is_enter` / `tgid_pid` are bound by name.
+- Other extra positional args without a default get, in order, the values
+  not already taken by name: `is_enter`, then `tgid_pid`. So
+  `(pt_regs, a)` gets `is_enter`, `(pt_regs, a, b)` gets `is_enter` and
+  `tgid_pid`, and `(pt_regs, is_enter, pid)` gives `pid` the `tgid_pid`.
 - A `**kwargs` parameter receives `is_enter` and `tgid_pid`.
 - Any other parameter with a default keeps its default, so the closure idiom
   `def handler(pt_regs, name=name)` works.
-- A handler with 3 or more extra parameters without defaults, or a
+- A handler with more such parameters than there are values left for them
+  (3 or more, or 2 next to a parameter named `is_enter` / `tgid_pid`), or a
   keyword-only parameter without a default that is not `is_enter` /
   `tgid_pid`, is rejected with `TypeError` when it is registered.
 
