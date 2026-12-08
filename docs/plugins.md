@@ -31,7 +31,8 @@ wall-clock seconds since emulation start) of the first occurrence, and a
 it records SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, and SIGSYS; the set is
 configurable via the `signals` argument (use signal names — numbering is
 resolved per guest architecture). The number of unique crash records is also
-reported (negated) as the `crashes` score category.
+reported (negated) as the `crashes` score category. When the reporter is off,
+or its file is unusable, that category is left out of the score.
 
 Note that records are signal *deliveries*, not confirmed terminations: the
 driver hook fires when a signal is dequeued for delivery, before the kernel

@@ -43,7 +43,14 @@ Schema (``schema_version`` 2)
   scored with ``have_console=False`` (``core.show_output: true`` sends serial to
   stdout *instead of* a log file, so the detector has nothing to read). A run
   that stopped without panicking and a run whose panic detector never ran are
-  different facts and must not both report ``False``.
+  different facts and must not both report ``False``. The panic the kernel
+  raises because init exited is not counted here; see ``init_exit``.
+- ``init_exit`` (str|false|null): init (PID 1) exited or was killed, which
+  stops the kernel ("Attempted to kill init!"). The value is the exit code
+  as the kernel printed it, e.g. ``"0x00000000"`` for a clean exit or
+  ``"0x0000000b"`` for SIGSEGV. ``false`` when the console was read and init
+  did not exit; ``null`` under the same conditions as ``panic``. The
+  ``nopanic`` score is 0 for either a panic or an init exit.
 - ``wallclock_s`` (float|null): wallclock duration of the emulation run,
   measured by the caller; ``null`` if unknown.
 - ``suggest`` (list): remediation suggestions. Always present (stable key
@@ -73,6 +80,7 @@ Functions
 import csv
 import json
 import os
+import re
 from penguin import getColoredLogger
 from .common import yaml
 
@@ -169,26 +177,44 @@ def load_crash_records(result_dir: str):
     return data
 
 
-def console_panic(result_dir: str, have_console: bool | None = True):
-    """Look for a kernel panic in the run's console.log.
+_INIT_EXIT = re.compile(r"Attempted to kill init!?\s*exitcode=(0x[0-9a-fA-F]+)")
 
-    Returns True on a match, False only when the console was actually read
-    and has none, and None when the check could not run: the caller scored
-    without a console (``have_console=False``), there is no ``console.log``,
-    or it could not be read. :func:`penguin.manager.calculate_score` uses this
-    for ``nopanic`` and the summary for ``panic``.
+
+def scan_console(result_dir: str, have_console: bool | None = True):
+    """Look for a kernel panic and for init exiting in the run's console.log.
+
+    Returns ``(panic, init_exit)``. ``panic`` is True when the console shows a
+    kernel panic other than the one the kernel raises because init (PID 1)
+    exited, and False when the console was read and has none. ``init_exit``
+    is init's exit code as printed (``"0x00000000"``) when it exited, and
+    False when the console was read and it did not. Both are None when the
+    check could not run: the caller scored without a console
+    (``have_console=False``), there is no ``console.log``, or it could not be
+    read.
+
+    "Attempted to kill init" is not a kernel fault: the kernel stops because
+    the firmware's init exited or was killed. Reporting it as a panic sends
+    triage to the kernel when the cause is in userspace.
     """
     if have_console is False:
-        return None
+        return None, None
     path = os.path.join(result_dir, "console.log")
+    panic, init_exit = False, False
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            return any("Kernel panic" in line for line in f)
+            for line in f:
+                if "Attempted to kill init" in line:
+                    if init_exit is False:
+                        m = _INIT_EXIT.search(line)
+                        init_exit = m.group(1) if m else "unknown"
+                elif "Kernel panic" in line:
+                    panic = True
     except FileNotFoundError:
-        return None
+        return None, None
     except OSError as e:
         logger.error(f"Could not read {path}: {e}")
-        return None
+        return None, None
+    return panic, init_exit
 
 
 def _count_unmodeled_pseudofiles(result_dir: str):
@@ -216,19 +242,20 @@ def _count_stalled_threads(result_dir: str):
     return 0
 
 
-def _panic_state(result_dir: str, scores: dict[str, int], have_console: bool | None):
-    """Resolve ``panic`` to True / False / None.
+def _console_state(result_dir: str, scores: dict[str, int], have_console: bool | None):
+    """Resolve ``panic`` and ``init_exit`` (see :func:`scan_console`).
 
-    ``nopanic`` is 0 only if the detector positively matched, so that answer is
-    trusted first. A 1 is ambiguous -- it is the score both for "read the
-    console, found nothing" and for "could not read it" -- so the console is
-    checked again with the same detector, which says which of the two it was.
-    The presence of ``console.log`` alone is not enough: an unreadable file
-    is present.
+    ``nopanic`` is 0 when either was seen, so it can't tell them apart, and a
+    1 is both "read the console, found nothing" and "could not read it". The
+    console is read again with the same detector. Only if that read fails
+    does a 0 still count: it came from a positive match, so something was
+    seen, and it is reported as a panic. The presence of ``console.log``
+    alone is not enough: an unreadable file is present.
     """
-    if scores.get("nopanic", 1) == 0:
-        return True
-    return console_panic(result_dir, have_console)
+    panic, init_exit = scan_console(result_dir, have_console)
+    if panic is None and scores.get("nopanic", 1) == 0:
+        return True, None
+    return panic, init_exit
 
 
 def build_run_summary(
@@ -251,6 +278,7 @@ def build_run_summary(
         "unknown" and falls back to the console log's presence.
     :return: The summary dict (see module docstring for the schema).
     """
+    panic, init_exit = _console_state(result_dir, scores, have_console)
     return {
         "schema_version": SUMMARY_SCHEMA_VERSION,
         "score": float(sum(scores.values())),
@@ -259,7 +287,8 @@ def build_run_summary(
         "crashes": load_crash_records(result_dir),
         "unmodeled_pseudofiles": _count_unmodeled_pseudofiles(result_dir),
         "stalled_threads": _count_stalled_threads(result_dir),
-        "panic": _panic_state(result_dir, scores, have_console),
+        "panic": panic,
+        "init_exit": init_exit,
         "wallclock_s": round(wallclock_s, 3) if wallclock_s is not None else None,
         "suggest": [],
     }
