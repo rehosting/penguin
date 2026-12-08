@@ -318,3 +318,15 @@ def test_down_all_dangling_is_the_explicit_sweep(tmp_path):
     # nw_4 has no label but the legacy nw_ prefix, so it is swept too
     assert sorted(after["networks"]) == ["nw_2"]
     assert "Reaped 2 dangling penguin network(s)." in out
+
+
+def test_pid1_exits_on_sigterm_until_the_graceful_handler_is_installed(monkeypatch):
+    import penguin
+    handlers = {}
+    monkeypatch.setattr(penguin._signal, "signal", lambda sig, h: handlers.__setitem__(sig, h))
+    assert penguin._exit_on_sigterm_while_starting(pid=4242) is False
+    assert handlers == {}
+    assert penguin._exit_on_sigterm_while_starting(pid=1) is True
+    with pytest.raises(SystemExit) as e:
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+    assert e.value.code == 143
