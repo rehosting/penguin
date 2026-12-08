@@ -1,0 +1,70 @@
+# tests/integration/test_target/patches/tests/syscall_strfilter_smp.yaml
+# String-filter syscall hooks unregistered and re-registered by the host
+# while four guest tasks keep running syscalls those hooks match, on 2 vCPUs.
+# Needs 2 vCPUs, so it sets core.smp: 2 and is NOT in base_config.yaml (that
+# would make the whole merged suite SMP). Run it on its own:
+#   test.py -t syscall_strfilter_smp.yaml
+# On UP kernels (4.10 mips*) the second vCPU is unused and the test still has
+# to pass.
+#
+# What it aims at: igloo_driver freed a string filter's pattern buffer as soon
+# as the hook was unregistered, while a syscall on the other CPU could still
+# be comparing against it under rcu_read_lock() (fixed in igloo_driver
+# v0.0.102). A KASAN kernel reports that use-after-free on 2 vCPUs within a
+# few hundred cycles; without KASAN it is silent or corrupts memory. Pass
+# kasan_multi_shot on KASAN kernels: linux_builder's 6.13 kernels spend
+# KASAN's single default report at boot.
+#
+# It reuses syscall_strfilter.yaml's plugin: each open of
+# /tmp/sf_churn_flip_<n> makes the host unregister the live exact and
+# contains hooks on /tmp/sf_churn_hit and register fresh ones. Kernel
+# crashes and warnings are caught by test.py's console scan.
+core:
+  smp: 2
+plugins:
+  syscall_strfilter_test: {}
+  verifier:
+    conditions:
+      syscall_strfilter_smp:
+        type: file_contains
+        file: console.log
+        string: "/tests/syscall_strfilter_smp.sh PASS"
+      syscall_strfilter_smp_churn:
+        type: file_contains
+        file: syscall_strfilter.txt
+        string: "strfilter churn: passed"
+
+static_files:
+  /tests/syscall_strfilter_smp.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      T=40   # seconds of churn
+      now() { $BB cut -d. -f1 /proc/uptime; }
+      # `read` is a regular builtin: a failed redirection (the paths do not
+      # exist) does not end the shell, and there is no fork per open.
+      hitter() {
+        end=$(( $(now) + T + 2 )); n=0
+        while [ $(now) -lt $end ]; do
+          read x < /tmp/sf_churn_hit 2>/dev/null
+          read x < /tmp/a_churn_hit_b 2>/dev/null
+          read x < /tmp/sf_nomatch 2>/dev/null
+          n=$((n+1))
+        done
+        echo "hitter $1: $n rounds"
+      }
+      hitter 1 & hitter 2 & hitter 3 & hitter 4 &
+      end=$(( $(now) + T )); i=0
+      while [ $(now) -lt $end ]; do
+        read x < /tmp/sf_churn_flip_$i 2>/dev/null
+        i=$((i+1))
+        $BB usleep 20000
+      done
+      wait
+      read x < /tmp/sf_churn_done 2>/dev/null
+      echo "flips: $i"
+      [ $i -ge 40 ] || { echo "FAIL: only $i flips"; exit 1; }
+      echo "syscall_strfilter_smp: done"
+      exit 0
