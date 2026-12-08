@@ -337,3 +337,35 @@ def test_panic_null_when_console_unreadable(tmp_path, monkeypatch):
     assert scores["nopanic"] == 1
     summary = build_run_summary(str(tmp_path), scores, have_console=True)
     assert summary["panic"] is None
+
+
+@pytest.mark.parametrize("code", ["0x00000000", "0x0000000b"])
+def test_init_exit_is_not_a_panic(tmp_path, code):
+    # The kernel's "Attempted to kill init" panic means PID 1 exited: report
+    # it as init_exit with its code, not as a kernel panic.
+    (tmp_path / "console.log").write_text(
+        f"Kernel panic - not syncing: Attempted to kill init! exitcode={code}\n"
+        f"---[ end Kernel panic - not syncing: Attempted to kill init! exitcode={code}\n")
+    summary = build_run_summary(str(tmp_path), dict(SCORES, nopanic=0), have_console=True)
+    assert summary["panic"] is False
+    assert summary["init_exit"] == code
+
+
+def test_init_exit_and_real_panic_both_reported(tmp_path):
+    (tmp_path / "console.log").write_text(
+        "Unable to handle kernel NULL pointer dereference\n"
+        "Kernel panic - not syncing: Fatal exception\n"
+        "Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000009\n")
+    summary = build_run_summary(str(tmp_path), dict(SCORES, nopanic=0), have_console=True)
+    assert summary["panic"] is True
+    assert summary["init_exit"] == "0x00000009"
+
+
+def test_init_exit_false_when_console_read_and_null_when_not(tmp_path):
+    summary = build_run_summary(str(tmp_path), SCORES)
+    assert summary["init_exit"] is None
+    (tmp_path / "console.log").write_text("Starting kernel ...\n")
+    summary = build_run_summary(str(tmp_path), SCORES)
+    assert summary["init_exit"] is False
+    summary = build_run_summary(str(tmp_path), SCORES, have_console=False)
+    assert summary["init_exit"] is None

@@ -20,10 +20,11 @@ def test_score_has_all_measured_categories(result_dir):
     # Without coverage.csv the coverage categories were not measured, so they
     # are left out rather than reported as 0.
     score = calculate_score(str(result_dir), have_console=False)
-    assert set(score.keys()) == set(SCORE_CATEGORIES) - set(COVERAGE_CATEGORIES)
+    assert set(score.keys()) == set(SCORE_CATEGORIES) - set(COVERAGE_CATEGORIES) - {"crashes"}
 
 
 def test_coverage_categories_reported_when_measured(result_dir):
+    (result_dir / "crashes.yaml").write_text("crashes: []\n")
     (result_dir / "coverage.csv").write_text(
         "httpd,libc.so,0x10\nhttpd,libc.so,0x20\ninit,busybox,0x10\n")
     score = calculate_score(str(result_dir), have_console=False)
@@ -32,8 +33,10 @@ def test_coverage_categories_reported_when_measured(result_dir):
 
 
 def test_crashes_score_missing_file(result_dir):
+    # No crashes.yaml: the reporter was off, so nothing measured crashes and
+    # the category is left out rather than scored 0.
     score = calculate_score(str(result_dir), have_console=False)
-    assert score["crashes"] == 0
+    assert "crashes" not in score
 
 
 def test_crashes_score_empty_report(result_dir):
@@ -66,3 +69,32 @@ def test_crashes_score_left_out_when_report_unusable(result_dir, text):
     score = calculate_score(str(result_dir), have_console=False)
     assert "crashes" not in score
     assert set(score) == set(SCORE_CATEGORIES) - set(COVERAGE_CATEGORIES) - {"crashes"}
+
+
+INIT_EXIT_LINE = "Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000\n"
+
+
+def test_init_exit_scores_like_panic_but_logs_its_own_error(result_dir, monkeypatch):
+    # The score is unchanged (init exiting stops the guest), but the error
+    # names init exiting, not a kernel panic.
+    import penguin.manager as manager
+
+    errors = []
+    monkeypatch.setattr(manager.logger, "error", errors.append)
+    (result_dir / "console.log").write_text("boot\n" + INIT_EXIT_LINE)
+    score = calculate_score(str(result_dir), have_console=True)
+    assert score["nopanic"] == 0
+    assert any("init (PID 1) exited with exitcode=0x00000000" in e for e in errors)
+    assert not any(e.startswith("Kernel panic") for e in errors)
+
+
+def test_kernel_panic_logs_panic_error(result_dir, monkeypatch):
+    import penguin.manager as manager
+
+    errors = []
+    monkeypatch.setattr(manager.logger, "error", errors.append)
+    (result_dir / "console.log").write_text("Kernel panic - not syncing: VFS: Unable to mount root fs\n")
+    score = calculate_score(str(result_dir), have_console=True)
+    assert score["nopanic"] == 0
+    assert any(e.startswith("Kernel panic") for e in errors)
+    assert not any("init (PID 1)" in e for e in errors)

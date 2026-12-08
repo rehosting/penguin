@@ -23,7 +23,7 @@ import sys
 import time
 from penguin import getColoredLogger
 from .common import yaml, CoreLoader
-from .run_summary import console_panic, load_crash_records
+from .run_summary import load_crash_records, scan_console
 
 logger = getColoredLogger("penguin.manager.calculate_score")
 
@@ -56,7 +56,8 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
     gracefully by logging warnings and defaulting scores to 0. The coverage
     categories (:data:`COVERAGE_CATEGORIES`) are left out when ``coverage.csv``
     was not written, since nothing measured them, and ``crashes`` is left out
-    when ``crashes.yaml`` is there but empty or unparseable.
+    when there is no usable ``crashes.yaml`` (reporter off, or the file is
+    empty or unparseable).
 
     :param result_dir: Directory containing experiment results.
     :param have_console: Whether console output is available.
@@ -102,25 +103,29 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
         logger.error(f"Error parsing health_final.yaml in {result_dir}: {e}")
 
     # --- Panic or not (nopanic) ---
-    # nopanic stays 1 when the console could not be checked; the summary
-    # reports that case as panic: null (same detector, see console_panic).
+    # nopanic is 0 for a kernel panic or for init exiting (both stop the
+    # guest), and stays 1 when the console could not be checked. The summary
+    # reports the two apart and that last case as null (see scan_console).
     console_log_path = os.path.join(result_dir, "console.log")
-    panic = console_panic(result_dir, have_console)
+    panic, init_exit = scan_console(result_dir, have_console)
     if have_console and not os.path.exists(console_log_path):
         logger.warning(f"{console_log_path} not found - cannot check for kernel panic.")
+    if panic:
+        logger.error(f"Kernel panic in {console_log_path}")
+    if init_exit:
+        logger.error(
+            f"init (PID 1) exited with exitcode={init_exit}, which stopped the kernel. "
+            "This is a userspace exit, not a kernel fault: the init binary may be wrong "
+            "(see \"When to change init\" in docs/playbook.md).")
 
     # --- Userland crashes (crashes.yaml from the crashes plugin) ---
     # De-duplicated records, not total deliveries: a crash-looping service
-    # counts once per unique (proc, signal, pc). No crashes.yaml (reporter
-    # off) scores 0 as before; a report that is there but unreadable leaves
-    # the category out, like the coverage categories, rather than claim 0.
+    # counts once per unique (proc, signal, pc). With no usable report (the
+    # reporter was off, or its file is empty or unparseable) nothing measured
+    # crashes, so the category is left out, like the coverage categories,
+    # rather than scored 0.
     crash_records = load_crash_records(result_dir)
-    if crash_records is not None:
-        crashes_score = {"crashes": -len(crash_records)}
-    elif not os.path.exists(os.path.join(result_dir, "crashes.yaml")):
-        crashes_score = {"crashes": 0}
-    else:
-        crashes_score = {}
+    crashes_score = {"crashes": -len(crash_records)} if crash_records is not None else {}
 
     # --- Shell coverage ---
     shell_cov_path = os.path.join(result_dir, "shell_cov.csv")
@@ -160,7 +165,7 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
         "devices_accessed": health_data.get("nuniquedevs", 0),
         **(dict(zip(COVERAGE_CATEGORIES, coverage)) if coverage is not None else {}),
         "script_lines_covered": shell_cov,
-        "nopanic": 0 if panic is True else 1,
+        "nopanic": 0 if (panic or init_exit) else 1,
         "blocked_signals": blocked_signals,  # Negative because we want to minimize!
         **crashes_score,  # Negative because we want to minimize!
     }
