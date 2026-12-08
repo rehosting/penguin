@@ -179,42 +179,67 @@ def test_down_stops_gracefully_before_removing(tmp_path):
     assert "Removed container: proj-ctr" in proc.stdout
 
 
-def test_core_acts_on_sigusr1_without_the_main_thread(tmp_path, monkeypatch):
-    """The emulation's main thread sits in C, so the Python-level handler may
-    never run; the watcher thread must do the graceful stop on its own."""
-    import threading
-    import time
+class _Conf(dict):
+    """The run config as core sees it: subscriptable, plus ``.args``."""
 
+    @property
+    def args(self):
+        return dict(self)
+
+
+@pytest.fixture
+def initialised_core(tmp_path, monkeypatch):
+    """The core plugin after its real __init__ (no timeout), with the run's
+    end and unload recorded instead of performed. Restores the process's
+    signal handlers and wakeup fd afterwards."""
     from penguin.testing import load_pyplugin
 
-    lp = load_pyplugin(str(REPO_ROOT / "pyplugins" / "core" / "core.py"),
-                       outdir=tmp_path, call_init=False)
-    core = lp.plugin
-    core.outdir = str(tmp_path)
-    core._graceful_lock = threading.Lock()
-    core._graceful_started = False
-    ended = []
-    core.panda = SimpleNamespace(end_analysis=lambda: ended.append(True))
-    unloads = []
-    monkeypatch.setattr(type(core).graceful_shutdown.__globals__["plugins"], "unload_all",
-                        lambda: unloads.append(True), raising=False)
-
-    # In the real run graceful_shutdown is also the Python-level handler; a
-    # no-op one here shows the watcher does not depend on it running.
-    old_handler = signal.signal(signal.SIGUSR1, lambda s, f: None)
+    saved = {s: signal.getsignal(s) for s in (signal.SIGUSR1, signal.SIGTERM)}
     try:
-        core._start_signal_watcher()
-        os.kill(os.getpid(), signal.SIGUSR1)
-        deadline = time.monotonic() + 5
-        while not ended and time.monotonic() < deadline:
-            time.sleep(0.05)
-        # A second delivery (e.g. the main-thread handler) is a no-op.
-        core.graceful_shutdown(signal.SIGTERM, None)
+        lp = load_pyplugin(str(REPO_ROOT / "pyplugins" / "core" / "core.py"),
+                           outdir=tmp_path,
+                           args={"plugins": {"core": {}}, "conf": _Conf(core={}, env={}),
+                                 "fs": "fs.tar.gz", "fw": "fw"})
+        core = lp.plugin
+        ended, unloads = [], []
+        core.panda = SimpleNamespace(end_analysis=lambda: ended.append(True))
+        monkeypatch.setattr(type(core).graceful_shutdown.__globals__["plugins"], "unload_all",
+                            lambda: unloads.append(True), raising=False)
+        yield core, ended, unloads
     finally:
         signal.set_wakeup_fd(-1)
-        signal.signal(signal.SIGUSR1, old_handler)
-    assert ended == [True] and unloads == [True]
+        for s, h in saved.items():
+            signal.signal(s, h)
+
+
+def test_core_init_handles_sigusr1_and_sigterm(initialised_core):
+    core, _, _ = initialised_core
+    assert signal.getsignal(signal.SIGUSR1) == core.graceful_shutdown
+    assert signal.getsignal(signal.SIGTERM) == core.graceful_shutdown
+
+
+@pytest.mark.parametrize("sig", [signal.SIGUSR1, signal.SIGTERM], ids=["SIGUSR1", "SIGTERM"])
+def test_core_stops_on_signal_without_the_main_thread(initialised_core, tmp_path, sig):
+    """The emulation's main thread sits in C, so the Python-level handler may
+    never run; the watcher thread that core's __init__ starts must do the
+    graceful stop on its own."""
+    import time
+
+    core, ended, unloads = initialised_core
+    # Stand in for a main thread that never gets to run Python handlers: a
+    # no-op handler keeps the C-level wakeup write but does nothing itself.
+    signal.signal(sig, lambda s, f: None)
+    os.kill(os.getpid(), sig)
+    deadline = time.monotonic() + 5
+    while not ended and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert ended == [True], "no graceful stop within 5 s without the main-thread handler"
+    assert unloads == [True]
     assert (tmp_path / ".ran").exists()
+
+    # A second delivery (e.g. the main-thread handler, late) is a no-op.
+    core.graceful_shutdown(signal.SIGTERM, None)
+    assert ended == [True] and unloads == [True]
 
 
 def test_pid1_exits_on_sigterm_until_the_graceful_handler_is_installed(monkeypatch):
