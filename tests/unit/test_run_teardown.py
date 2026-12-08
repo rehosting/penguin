@@ -215,3 +215,15 @@ def test_core_acts_on_sigusr1_without_the_main_thread(tmp_path, monkeypatch):
         signal.signal(signal.SIGUSR1, old_handler)
     assert ended == [True] and unloads == [True]
     assert (tmp_path / ".ran").exists()
+
+
+def test_pid1_exits_on_sigterm_until_the_graceful_handler_is_installed(monkeypatch):
+    import penguin
+    handlers = {}
+    monkeypatch.setattr(penguin._signal, "signal", lambda sig, h: handlers.__setitem__(sig, h))
+    assert penguin._exit_on_sigterm_while_starting(pid=4242) is False
+    assert handlers == {}
+    assert penguin._exit_on_sigterm_while_starting(pid=1) is True
+    with pytest.raises(SystemExit) as e:
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+    assert e.value.code == 143
