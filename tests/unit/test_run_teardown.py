@@ -355,3 +355,52 @@ def test_pid1_exits_on_sigterm_until_the_graceful_handler_is_installed(monkeypat
     with pytest.raises(SystemExit) as e:
         handlers[signal.SIGTERM](signal.SIGTERM, None)
     assert e.value.code == 143
+
+
+def test_sigterm_while_spawning_stops_the_child_once_registered(monkeypatch):
+    # Review found: a SIGTERM after Popen() returned but before register()
+    # took the "nothing started" branch, exited 143, and left the emulation
+    # child (in its own session) running.
+    stop, sent = _stop(monkeypatch)
+    with stop.spawning():
+        p = SimpleNamespace(pid=42)       # the child exists...
+        stop._handler(signal.SIGTERM, None)  # ...and the stop arrives: no exit
+        stop.register(p)
+    assert sent == [(1042, signal.SIGUSR1)]
+
+
+def test_sigterm_after_a_failed_spawn_still_exits(monkeypatch):
+    stop, sent = _stop(monkeypatch)
+    with pytest.raises(OSError):
+        with stop.spawning():
+            raise OSError("spawn failed")
+    with pytest.raises(SystemExit):
+        stop._handler(signal.SIGTERM, None)
+
+
+def test_run_spawns_and_registers_inside_the_guard(tmp_path, monkeypatch):
+    """PandaRunner.run with a SIGTERM landing right after Popen returns: the
+    runner must not exit, and the child gets the graceful stop."""
+    stop, sent = _stop(monkeypatch)
+    monkeypatch.setattr(manager, "GRACEFUL_STOP", stop)
+    monkeypatch.setattr(stop, "install", lambda: True)
+
+    class FakeChild:
+        pid = 42
+        returncode = 0
+
+        def wait(self, timeout=None):
+            (tmp_path / ".ran").touch()
+            return 0
+
+    def popen(cmd, **kw):
+        child = FakeChild()
+        stop._handler(signal.SIGTERM, None)  # docker stop arrives now
+        return child
+
+    monkeypatch.setattr(manager.subprocess, "Popen", popen)
+    monkeypatch.setattr(manager.PandaRunner, "catch_and_forward_sigint", lambda self, p: None)
+    conf = tmp_path / "config.yaml"
+    conf.write_text("")
+    manager.PandaRunner().run(str(conf), str(tmp_path), str(tmp_path))
+    assert sent == [(1042, signal.SIGUSR1)]
