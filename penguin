@@ -162,6 +162,7 @@ remove_network_when_detached() {
 # runs the `penguin` entry script, so it is argv[0] or argv[1]; the
 # emulation child, `-m penguin.penguin_run`, is stopped by its parent), then
 # wait up to $1 seconds for them to exit. PENGUIN_PROC_ROOT is for tests.
+# shellcheck disable=SC2016 # expanded by the container's sh, not here
 SHELL_DOWN_SCRIPT='
 root=${PENGUIN_PROC_ROOT:-/proc}
 pids=
