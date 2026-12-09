@@ -1353,12 +1353,20 @@ class IGLOOPluginManager:
         when the verifier evaluates: health_final.yaml, the final
         pseudofiles_failures.yaml, netbinds_lifecycle.csv and the db logger's
         last flush are all written in uninit().
+
+        A plugin whose uninit() raises is logged and the others still unload:
+        one failure must not cost every later plugin its final files, nor
+        stop the caller from ending the run.
         """
         by_load = sorted(self.plugins.values(), key=lambda p: p.load_time, reverse=True)
         ordered = ([p for p in by_load if not getattr(type(p), "unload_last", False)]
                    + [p for p in by_load if getattr(type(p), "unload_last", False)])
         for plugin in ordered:
-            self.unload(plugin)
+            try:
+                self.unload(plugin)
+            except Exception as e:
+                self.logger.exception(
+                    f"{type(plugin).__name__}.uninit() failed, unloading the other plugins: {e!r}")
 
     def begin_work(self, description: str) -> PendingWork:
         """Register work a shutdown request waits for. Call ``done()`` on the handle when it ends."""

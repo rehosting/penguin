@@ -153,6 +153,36 @@ def test_unload_all_runs_unload_last_plugins_after_the_rest(manager):
     assert order == ["b", "a", "late"]
 
 
+def test_unload_all_continues_past_an_uninit_that_raises(manager, monkeypatch):
+    # Review found that one raising uninit() (e.g. the VPN's wait timing out)
+    # stopped unload_all() there: later plugins lost their final files and
+    # the caller never ended the run.
+    import datetime
+    order = []
+
+    class Ok(plugin_manager.Plugin):
+        def uninit(self):
+            order.append(self.tag)
+
+    class Broken(Ok):
+        def uninit(self):
+            order.append(self.tag)
+            raise RuntimeError("uninit failed")
+
+    plugins = {}
+    for i, (tag, cls) in enumerate([("a", Ok), ("broken", Broken), ("c", Ok)]):
+        p = cls.__new__(cls)
+        p.tag = tag
+        p.load_time = datetime.datetime(2026, 1, 1, 0, 0, i)
+        plugins[tag] = p
+    manager.plugins = plugins
+    logged = []
+    monkeypatch.setattr(manager.logger, "exception", logged.append)
+    manager.unload_all()
+    assert order == ["c", "broken", "a"]
+    assert len(logged) == 1 and "Broken.uninit() failed" in logged[0]
+
+
 def _in_uninit_on_thread(manager, release):
     """Start unload() of a plugin whose uninit() blocks until ``release`` is set,
     on another thread; return once that uninit() is running."""
