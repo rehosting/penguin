@@ -407,3 +407,40 @@ def test_driver_resume_cursor_and_host_cursor_agree_on_coverage(tmp_path,
     lp = _load(tmp_path, igloo_ko_isf)
     by_host, _, _ = _run_get_fds(lp, sparse, max_fds=4)
     assert [f.fd for f in by_host] == by_driver_cursor
+
+
+# ---------------------------------------------------------------------------
+# 4. get_fds / get_fd_name with an fd the driver cannot look up
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("fd,why", [
+    (-1, "a Python -1"),
+    (0xFFFFFFFF, "mmap(fd=-1) as a 32-bit guest's raw register value"),
+    (0xFFFFFFFFFFFFFFFF, "the same -1 from a 64-bit guest"),
+    (0xC1D1E1F1, "the portalcall magic fd, negative as a C int"),
+    (0x80000000, "INT_MIN"),
+])
+def test_negative_fd_is_answered_without_asking_the_guest(tmp_path,
+                                                          igloo_ko_isf, fd,
+                                                          why):
+    """handle_op_read_fds reads start_fd as a C int and answers READ_FAIL for
+    any negative value except AT_FDCWD. syscalls_logger resolves every argument
+    named "fd" on every syscall return, so mmap(fd=-1) and the portalcall magic
+    fd turned into thousands of portal round trips per test_target run, each
+    one logged as a READ_FAIL warning. The answer was always "no name"; give
+    it without the round trip."""
+    lp = _load(tmp_path, igloo_ko_isf)
+    fds, yielded = drive(lp.plugin.get_fds(pid=1, start_fd=fd), collect=True)
+    assert fds == [] and yielded == [], why
+    name, yielded = drive(lp.plugin.get_fd_name(fd), collect=True)
+    assert name is None and yielded == [], why
+
+
+@pytest.mark.parametrize("fd", [-100, 0xFFFFFF9C, 0xFFFFFFFFFFFFFF9C, 0, 3,
+                                0x7FFFFFFF])
+def test_lookupable_fd_still_asks_the_guest(tmp_path, igloo_ko_isf, fd):
+    """AT_FDCWD (in any width) and every non-negative fd still reach the
+    driver: the short-circuit is exactly the set the driver refuses."""
+    lp = _load(tmp_path, igloo_ko_isf)
+    _, yielded = drive(lp.plugin.get_fds(pid=1, start_fd=fd), collect=True)
+    assert len(yielded) == 1 and yielded[0].addr == fd
