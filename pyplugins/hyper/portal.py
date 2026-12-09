@@ -148,6 +148,9 @@ class Portal(Plugin):
         regions_size (int): Size of the memory region.
     """
 
+    # Set in __init__; a default for instances built without it (unit tests).
+    _op_write_last = None
+
     def __init__(self) -> None:
         """
         Initialize the Portal plugin.
@@ -183,6 +186,13 @@ class Portal(Plugin):
         self.regions_size = 4096 - self.region_header_size
         self.mask = 0xFFFFFFFFFFFFFFFF if self.panda.bits == 64 else 0xFFFFFFFF
         self.portal_interrupt = None
+        # The guest's bounce buffer (struct portal_bounce), if its driver has
+        # one: the second argument of IGLOO_HYPER_REGISTER_MEM_REGION.
+        self.bounce_addr = 0
+        try:
+            self._op_write_last = hop.HYPER_OP_WRITE_LAST
+        except (AttributeError, KeyError):
+            self._op_write_last = None  # older driver
         # Generic interrupts mechanism
         self._interrupt_handlers = {}  # plugin_name -> handler_function
         self._pending_interrupts = set()  # Set of plugin names with pending work
@@ -430,7 +440,9 @@ class Portal(Plugin):
         **Returns:** None
         """
         cpu, cpu_memregion = cpum
-        if size > self.regions_size:
+        if size > self.regions_size and not (data is None and op == self._op_write_last):
+            # (A WRITE_LAST with no data hands over the bounce buffer, whose
+            # payload can be larger than a region; see _claim_bounce.)
             self.logger.error(
                 f"Size {size} exceeds chunk size {self.regions_size}")
             size = self.regions_size
@@ -531,7 +543,6 @@ class Portal(Plugin):
         outq = {}
         deferred = {}
         mem = plugins.mem
-        HYPER_OP_WRITE = hop.HYPER_OP_WRITE
         try:
             HYPER_OP_WRITE_LAST = hop.HYPER_OP_WRITE_LAST
         except (AttributeError, KeyError):
@@ -543,6 +554,7 @@ class Portal(Plugin):
         get_cpu = self._get_cpu
         handle_input_state = self._handle_input_state
         write_portalcmd = self._write_portalcmd
+        deferred_cmds = self._deferred_cmds
         HYPER_RESP_READ_OK = hop.HYPER_RESP_READ_OK
         HYPER_RESP_READ_NUM = hop.HYPER_RESP_READ_NUM
         HYPER_RESP_READ_PARTIAL = hop.HYPER_RESP_READ_PARTIAL
@@ -635,9 +647,10 @@ class Portal(Plugin):
             if dq:
                 # Deferred user writes go out before anything else the
                 # handler does in the guest, in order.
-                writes = [PortalCmd(HYPER_OP_WRITE, a, len(d), None, d) for a, d in dq]
+                final = cmd.__class__.__name__ == "PortalCmd" and cmd.op == HYPER_OP_NONE
+                writes = deferred_cmds(cpum, dq, final)
                 del dq[:]
-                if cmd.__class__.__name__ == "PortalCmd" and cmd.op == HYPER_OP_NONE:
+                if final:
                     # Handler finished: the last write also ends the call.
                     deferred.pop(cpu_memregion, None)
                     last = writes[-1]
@@ -681,6 +694,56 @@ class Portal(Plugin):
         """
         self.regions_size = self.panda.arch.get_arg(
             cpu, 1, convention="syscall")
+        self.bounce_addr = self.panda.arch.get_arg(
+            cpu, 2, convention="syscall") & self.mask
+
+    def _claim_bounce(self, cpum: tuple, data: bytes) -> bool:
+        """
+        Put ``data`` in the guest's bounce buffer for the call on this
+        portal region, if the buffer is free and big enough. The driver then
+        copies it to the user address of the WRITE_LAST that follows.
+
+        Layout (struct portal_bounce): owner and size words, then the data.
+        The host claims the buffer only when owner is 0, by writing the
+        region address there; the guest writes 0 back when done.
+        """
+        cpu, region = cpum
+        w = self.panda.bits // 8
+        fmt = f"{self.endian_format}{'Q' if w == 8 else 'I'}"
+        try:
+            raw = self.panda.virtual_memory_read(cpu, self.bounce_addr, 2 * w)
+            owner = struct.unpack_from(fmt, raw, 0)[0]
+            size = struct.unpack_from(fmt, raw, w)[0]
+            if owner or len(data) > size:
+                return False
+            plugins.mem.write_bytes_panda(cpu, self.bounce_addr + 2 * w, data)
+            plugins.mem.write_bytes_panda(cpu, self.bounce_addr, struct.pack(fmt, region))
+        except ValueError:
+            return False
+        return True
+
+    def _deferred_cmds(self, cpum: tuple, dq: list, final: bool) -> list:
+        """
+        The PortalCmds for deferred user writes ``dq`` [(addr, data)], split
+        into regions. With ``final``, the last write goes in the bounce
+        buffer as one command (full size, no data) when it is larger than a
+        region and the guest has a free buffer; the caller turns the last
+        command into HYPER_OP_WRITE_LAST, which is what tells the guest to
+        copy from the buffer.
+        """
+        rsize = self.regions_size
+        tail = []
+        if final and self.bounce_addr and len(dq[-1][1]) > rsize:
+            a, d = dq[-1]
+            if self._claim_bounce(cpum, d):
+                dq = dq[:-1]
+                tail = [PortalCmd(hop.HYPER_OP_WRITE, a, len(d), None, None)]
+        cmds = []
+        for a, d in dq:
+            for off in range(0, max(len(d), 1), rsize):
+                chunk = d[off:off + rsize]
+                cmds.append(PortalCmd(hop.HYPER_OP_WRITE, a + off, len(chunk), None, chunk))
+        return cmds + tail
 
     def uninit(self) -> None:
         """

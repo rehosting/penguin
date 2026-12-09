@@ -20,6 +20,10 @@ pseudofiles:
     read:
       model: const_buf
       val: "1\n"
+  /dev/uwf_big:
+    read:
+      model: cycle
+      val: "abcdefgh"
 
 static_files:
   /tests/user_write_faults.sh:
@@ -135,6 +139,16 @@ static_files:
 
       for p in ("/dev/uwf_dev", "/proc/uwf_proc"):
           run(p, shared_case=True)
+
+      # Reads larger than a portal region (~4 KiB) must deliver every byte,
+      # whether the host hands them over in one go (the driver's bounce
+      # buffer, up to 64 KiB) or a region at a time (past it, older drivers).
+      for n in (4096, 16384, 70000):
+          fd = os.open("/dev/uwf_big", os.O_RDONLY)
+          got = os.read(fd, n)
+          os.close(fd)
+          want = (b"abcdefgh" * (n // 8 + 1))[:n]
+          check("/dev/uwf_big", "read%d" % n, got == want, (len(got), got[:8], got[-8:]))
       assert not fails, fails
       print("tests pass")
     mode: 73
