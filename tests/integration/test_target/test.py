@@ -13,6 +13,7 @@ import subprocess
 import yaml
 
 import console_scan
+import guest_diag
 
 logging.basicConfig(
     level=logging.INFO,
@@ -67,10 +68,12 @@ def _stop_run(proc, name):
         proc.kill()
 
 
-def _watch_console(proc, previous_results, watch, name, wedge):
+def _watch_console(proc, previous_results, watch, name, wedge, diagnose=None):
     """While the run is alive, feed its console.log to ``watch`` (a
-    console_scan.ConsoleWatch). If the guest is wedged after a crash, stop the
-    run and record the description in ``wedge`` (a one-item list)."""
+    console_scan.ConsoleWatch). If the guest is wedged after a crash, or its
+    console has been silent for ``watch.stall`` seconds before the suite
+    finished, call ``diagnose(run_dir, description, test)`` once, stop the
+    run, and record the description in ``wedge`` (a one-item list)."""
     console = None
     while proc.poll() is None:
         time.sleep(WATCH_POLL)
@@ -86,17 +89,31 @@ def _watch_console(proc, previous_results, watch, name, wedge):
         now = time.monotonic()
         watch.update(text, now)
         crash = watch.wedged(now)
-        if crash is not None and proc.poll() is None:
-            wedge.append(console_scan.describe_wedge(crash, watch.quiet))
-            logger.error(wedge[0])
-            _stop_run(proc, name)
+        if crash is not None:
+            what = console_scan.describe_wedge(crash, watch.quiet)
+        elif watch.stalled(now):
+            what = console_scan.describe_stall(watch, now)
+        else:
+            continue
+        if proc.poll() is not None:
             return
+        wedge.append(what)
+        logger.error(wedge[0])
+        if diagnose is not None:
+            try:
+                out = diagnose(console.parent, what, watch.test)
+                logger.error(f"Guest diagnostics written to {out}")
+            except Exception as e:      # never let diagnostics keep the run alive
+                logger.error(f"Guest diagnostics failed: {e}")
+        _stop_run(proc, name)
+        return
 
 
 def penguin_run(config, image, name=None, watch=None, previous_results=None):
     """Run penguin. Returns (ran, wedge): ran is True if it exited 0; wedge is
-    None, or the description of the crash the guest was wedged after when
-    ``watch`` (a console_scan.ConsoleWatch) made test.py stop the run."""
+    None, or why test.py stopped the run when ``watch`` (a
+    console_scan.ConsoleWatch) found the guest wedged after a crash or
+    stalled."""
     cmd = [WRAPPER]
     if name:
         cmd.extend(["--name", name])
@@ -110,8 +127,10 @@ def penguin_run(config, image, name=None, watch=None, previous_results=None):
     wedge = []
     watcher = None
     if watch is not None:
+        def diagnose(run_dir, what, test):
+            return guest_diag.capture(run_dir, what, test, watch.arch, watch.kernel, image)
         watcher = threading.Thread(target=_watch_console, daemon=True,
-                                   args=(proc, previous_results, watch, name, wedge))
+                                   args=(proc, previous_results, watch, name, wedge, diagnose))
         watcher.start()
     try:
         rc = proc.wait()
@@ -120,9 +139,24 @@ def penguin_run(config, image, name=None, watch=None, previous_results=None):
         raise
     if watcher is not None:
         watcher.join()
+        if not wedge and watch.last_change is not None:
+            gap, test = watch.longest
+            logger.info(f"Longest console silence while the suite ran: {gap:.0f} s, during test {test} "
+                        f"(stall timeout {watch.stall:.0f} s)")
+    _remove_qmp_socket(previous_results)
     if rc != 0:
         logger.error(f"Penguin run failed (exit status {rc})")
     return rc == 0, (wedge[0] if wedge else None)
+
+
+def _remove_qmp_socket(previous_results):
+    """Delete this run's qmp.sock. QEMU leaves it behind, and a socket in
+    results/latest/ is no use in the uploaded CI artifact."""
+    latest = latest_results()
+    if latest is not None and latest != previous_results:
+        sock = latest / "qmp.sock"
+        if sock.is_socket():
+            sock.unlink()
 
 
 def scan_kernel_console(arch, kernel, allow_file, previous_results, warn_report_only=False, wedge=None):
@@ -240,7 +274,7 @@ def create_tar_gz_with_binaries(dest_tar_gz, files_dict):
 
 def run_test(kernel, arch, image, test_file=None, docs_only=False, execution_mode="qemu", name="test_target",
              scan_console=True, console_allow=None, warn_report_only=False,
-             wedge_quiet=console_scan.DEFAULT_WEDGE_QUIET):
+             wedge_quiet=console_scan.DEFAULT_WEDGE_QUIET, stall_quiet=console_scan.DEFAULT_STALL_QUIET):
     # Create tar.gz with several binary files at the root
     files_dict = {
         "helloworld": b"helloworld\0",
@@ -279,6 +313,11 @@ def run_test(kernel, arch, image, test_file=None, docs_only=False, execution_mod
 
     if docs_only:
         base_config["plugins"]["doc_generator"] = {}
+    elif wedge_quiet or stall_quiet:
+        # A QMP socket (results/N/qmp.sock), so guest_diag can read the vCPU
+        # registers of a stalled guest. The plugin only adds -qmp to QEMU's
+        # command line; no QMP command is used unless a run stalls.
+        base_config["plugins"].setdefault("qmp", {})
 
     if test_file:
         logger.info(f"Running specific test: {test_file}")
@@ -307,9 +346,9 @@ def run_test(kernel, arch, image, test_file=None, docs_only=False, execution_mod
 
     previous_results = latest_results()
     watch = None
-    if wedge_quiet and not docs_only:
+    if (wedge_quiet or stall_quiet) and not docs_only:
         allow = console_scan.load_allowlist(console_allow) if console_allow else []
-        watch = console_scan.ConsoleWatch(wedge_quiet, allow, arch, str(kernel))
+        watch = console_scan.ConsoleWatch(wedge_quiet, allow, arch, str(kernel), stall=stall_quiet)
     ran, wedge = penguin_run(new_config, image, name, watch, previous_results)
     if docs_only:
         if not ran:
@@ -374,8 +413,12 @@ NONDEFAULT_KERNEL_ARCHES = {
 @click.option("--wedge-timeout", type=float, default=console_scan.DEFAULT_WEDGE_QUIET, show_default=True,
               help="Stop the run (docker stop) when the console stays quiet this many seconds after a "
                    "crash-class kernel splat. 0 disables.")
+@click.option("--stall-timeout", type=float, default=console_scan.DEFAULT_STALL_QUIET, show_default=True,
+              help="Write stall_diagnostics.txt (vCPU registers over QMP, console tail) and stop the run "
+                   "when the console has been silent this many seconds before the suite finished, crash "
+                   "or no crash. 0 disables.")
 def test(kernel, arch, image, name, test_file, docs_only, mode, no_console_scan, console_allow,
-         warn_report_only, wedge_timeout):
+         warn_report_only, wedge_timeout, stall_timeout):
     if docs_only:
         logger.info("Docs only mode enabled, will only build docs and exit")
         kernel = ['4.10']
@@ -390,7 +433,7 @@ def test(kernel, arch, image, name, test_file, docs_only, mode, no_console_scan,
     else:
         logger.info(f"Running all tests for {kernel} on {arch}")
 
-    if console_allow and (not no_console_scan or wedge_timeout):
+    if console_allow and (not no_console_scan or wedge_timeout or stall_timeout):
         # A broken allowlist should stop the run here, not after the first guest.
         console_scan.load_allowlist(console_allow)
 
@@ -428,6 +471,7 @@ def test(kernel, arch, image, name, test_file, docs_only, mode, no_console_scan,
                 console_allow=console_allow or None,
                 warn_report_only=warn_report_only,
                 wedge_quiet=wedge_timeout,
+                stall_quiet=stall_timeout,
             )
 
 
