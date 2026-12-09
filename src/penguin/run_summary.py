@@ -51,6 +51,13 @@ Schema (``schema_version`` 2)
   ``"0x0000000b"`` for SIGSEGV. ``false`` when the console was read and init
   did not exit; ``null`` under the same conditions as ``panic``. The
   ``nopanic`` score is 0 for either a panic or an init exit.
+- ``portal_dropped`` (int|null): portal calls the guest driver dropped
+  because it had no region page for them, so the host never saw those
+  events. Taken from the driver's ratelimited ``dropped`` messages in
+  ``console.log``, each of which carries the running total, so it is a lower
+  bound if the last warnings were ratelimited away. ``0`` when the console
+  shows none; ``null`` under the same conditions as ``panic``. A non-zero
+  value is also logged as a warning.
 - ``wallclock_s`` (float|null): wallclock duration of the emulation run,
   measured by the caller; ``null`` if unknown.
 - ``suggest`` (list): remediation suggestions. Always present (stable key
@@ -258,6 +265,38 @@ def _console_state(result_dir: str, scores: dict[str, int], have_console: bool |
     return panic, init_exit
 
 
+# igloo_driver's warning for a portal call dropped for lack of a region page:
+# "igloo: portal call <name> (<num>) dropped: no region page (<why>); <n> dropped so far"
+_PORTAL_DROP_RE = re.compile(r"igloo: portal call (\S+) \(\S+\) dropped: .*; (\d+) dropped so far")
+
+
+def _portal_drops(result_dir: str):
+    """Portal calls the driver dropped, from its warnings in console.log.
+
+    Returns (count, names): count is the highest running total printed (a
+    lower bound, since the warning is ratelimited), names the call names
+    seen. (None, []) when there is no console.log.
+    """
+    path = os.path.join(result_dir, "console.log")
+    count, names = 0, []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "dropped so far" not in line:
+                    continue
+                m = _PORTAL_DROP_RE.search(line)
+                if m:
+                    count = max(count, int(m.group(2)))
+                    if m.group(1) not in names:
+                        names.append(m.group(1))
+    except FileNotFoundError:
+        return None, []
+    except OSError as e:
+        logger.warning(f"Could not read {path}: {e}")
+        return None, []
+    return count, names
+
+
 def build_run_summary(
     result_dir: str,
     scores: dict[str, int],
@@ -278,6 +317,13 @@ def build_run_summary(
         "unknown" and falls back to the console log's presence.
     :return: The summary dict (see module docstring for the schema).
     """
+    portal_dropped, portal_drop_calls = (
+        _portal_drops(result_dir) if have_console is not False else (None, []))
+    if portal_dropped:
+        logger.warning(
+            f"The guest driver dropped at least {portal_dropped} portal calls "
+            f"({', '.join(portal_drop_calls)}): no memory for a region page, so "
+            "the host never saw those events. See console.log.")
     panic, init_exit = _console_state(result_dir, scores, have_console)
     return {
         "schema_version": SUMMARY_SCHEMA_VERSION,
@@ -287,6 +333,7 @@ def build_run_summary(
         "crashes": load_crash_records(result_dir),
         "unmodeled_pseudofiles": _count_unmodeled_pseudofiles(result_dir),
         "stalled_threads": _count_stalled_threads(result_dir),
+        "portal_dropped": portal_dropped,
         "panic": panic,
         "init_exit": init_exit,
         "wallclock_s": round(wallclock_s, 3) if wallclock_s is not None else None,
