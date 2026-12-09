@@ -223,6 +223,9 @@ def test_probe_checks_grnd_random_separately():
 # rehosting/penguin#940, which is also where the netbinds_announce history is.
 KNOWN_UNRUN = {
     "nvram_persist.yaml",
+    # Stress run of portal_mem_pressure.yaml (minutes per cell), run by hand
+    # with test.py -t portal_stress.yaml; the default suite runs the light one.
+    "portal_stress.yaml",
     "proc_mtd_missing.yaml",
     "syscall.yaml",
     "sysctl_verify.yaml",

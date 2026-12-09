@@ -82,6 +82,7 @@ patches:
   - ./patches/tests/vfs_read.yaml
   - ./patches/tests/proctree.yaml
   - ./patches/tests/entropy.yaml
+  - ./patches/tests/portal_mem_pressure.yaml
   # - ./patches/tests/uboot_env_cmp.yaml
 
 
