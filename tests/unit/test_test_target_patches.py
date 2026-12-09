@@ -222,6 +222,9 @@ def test_probe_checks_grnd_random_separately():
 # (syscall, uboot_env_cmp); the rest are simply unreferenced. Tracked as
 # rehosting/penguin#940, which is also where the netbinds_announce history is.
 KNOWN_UNRUN = {
+    # Open/close storm meant for a KASAN or slab-debug kernel and core.smp > 1,
+    # run by hand with test.py -t anonfs_storm.yaml.
+    "anonfs_storm.yaml",
     "nvram_persist.yaml",
     # Stress run of portal_mem_pressure.yaml (minutes per cell), run by hand
     # with test.py -t portal_stress.yaml; the default suite runs the light one.

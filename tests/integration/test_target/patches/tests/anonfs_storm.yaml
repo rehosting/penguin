@@ -1,0 +1,108 @@
+# Open/close storm on host-backed anonymous files and sockets (the anonfs
+# models from anonfs_test), from several processes at once, to catch
+# lifetime bugs in the driver's anon file and socket release paths. Not in
+# the default suite: run it alone (test.py -t anonfs_storm.yaml), with
+# core.smp > 1 and ideally a KASAN or slab-debug kernel. ANON_SECS and
+# ANON_PAR below set how long and how many workers; the defaults are light
+# enough for a nightly.
+#
+# Each worker loops over:
+#   1. open the counter read-write, write, read back, close;
+#   2. open the socket, write (sendmsg), close;
+#   3. open the counter, hand the fd to a child, close it in the parent, so
+#      the child's read and exit drop the last reference (the release runs
+#      from the child's exit);
+#   4. open the socket, dup it, close the original, then the dup.
+# At the end the driver module's refcount must be back where it started, and
+# the console must show no oops or KASAN report.
+plugins:
+  anonfs_test: {}
+  verifier:
+    conditions:
+      anonfs_storm+pass:
+        type: file_contains
+        file: shared/tests/anonfs_storm.sh/stdout
+        string: "anonfs_storm: PASS"
+      anonfs_storm+no_oops:
+        type: file_not_contains
+        file: console.log
+        string: "Oops"
+      anonfs_storm+no_kasan:
+        type: file_not_contains
+        file: console.log
+        string: "KASAN"
+      anonfs_storm+no_bug:
+        type: file_not_contains
+        file: console.log
+        string: "BUG:"
+
+static_files:
+  /etc/anonfs_storm.env:
+    type: inline_file
+    contents: |
+      ANON_SECS=60
+      ANON_PAR=4
+    mode: 420
+  /tests/anonfs_storm.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      ANON_SECS=60; ANON_PAR=4
+      [ -r /etc/anonfs_storm.env ] && . /etc/anonfs_storm.env
+      R=/sys/module/igloo/refcnt
+      ref() { v=-1; [ -r $R ] && read v < $R; echo $v; }
+      nfiles() { read a b c < /proc/sys/fs/file-nr; echo $a; }
+
+      worker() {
+        end=$(( $($BB date +%s) + ANON_SECS ))
+        i=0; bad=0
+        while :; do
+          if [ $((i % 10)) = 0 ] && [ $($BB date +%s) -ge $end ]; then break; fi
+          exec 3<>/tmp/anon_counter || bad=$((bad+1))
+          echo 1 >&3
+          read v <&3 || bad=$((bad+1))
+          exec 3>&-
+          echo HI > /tmp/anon_sock || bad=$((bad+1))
+          exec 4</tmp/anon_counter || bad=$((bad+1))
+          ( read v <&4 ) &
+          c=$!
+          exec 4<&-
+          wait $c
+          exec 5>/tmp/anon_sock || bad=$((bad+1))
+          exec 6>&5
+          exec 5>&-
+          echo X >&6
+          exec 6>&-
+          i=$((i+1))
+        done
+        echo "$i $bad" > /tmp/anonfs_storm.$1
+      }
+
+      ref0=$(ref); f0=$(nfiles)
+      echo "start: refcnt=$ref0 open_files=$f0 secs=$ANON_SECS workers=$ANON_PAR"
+      $BB rm -f /tmp/anonfs_storm.*
+      w=0
+      while [ $w -lt $ANON_PAR ]; do worker $w & w=$((w+1)); done
+      wait
+      # Let deferred fput()s and RCU callbacks finish.
+      $BB sleep 3
+      ref1=$(ref); f1=$(nfiles)
+      loops=0; bad=0; done_w=0
+      w=0
+      while [ $w -lt $ANON_PAR ]; do
+        if [ -r /tmp/anonfs_storm.$w ]; then
+          read l b < /tmp/anonfs_storm.$w
+          loops=$((loops + l)); bad=$((bad + b)); done_w=$((done_w + 1))
+        fi
+        w=$((w+1))
+      done
+      opens=$((loops * 5))
+      echo "end: refcnt=$ref1 open_files=$f1 loops=$loops opens=$opens failed_ops=$bad workers_done=$done_w"
+      if [ "$ref0" = "$ref1" ] && [ $bad = 0 ] && [ $done_w = $ANON_PAR ] && [ $loops -gt 0 ]; then
+        echo "anonfs_storm: PASS"
+      else
+        echo "anonfs_storm: FAIL"
+      fi
+      exit 0
+    mode: 73
