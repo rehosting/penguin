@@ -133,7 +133,25 @@ SYNTH = {
     "non-end panic": (k("Kernel panic - not syncing: Fatal exception"), [("panic", "boot", "Fatal exception")]),
     "init sigsegv": (k("Kernel panic - not syncing: Attempted to kill init! exitcode=0x0000000b"),
                      [("init-death", "boot", "0x0000000b")]),
+    "taint W": ("Running test a.sh\n/tests/a.sh PASS\ntest_target kernel taint mask: 4608\n" + END,
+                [("taint", "end-of-run", "kernel taint W: kernel issued a warning")]),
+    # ---- garbled lines: guest output landed in the middle of a kernel line
+    "split timestamp": ("Running test b.sh\n" + "[   12.3456hello from b\n"
+                        "78] WARNING: CPU: 0 PID: 5 at fs/sysfs/dir.c:32 sysfs_warn_dup+0x60/0x80\n"
+                        + k("Modules linked in: igloo(O)", "---[ end trace 0000000000000000 ]---"),
+                        [("warn", "b.sh", "sysfs_warn_dup")]),
+    "timestamp mid-line": ("Running test c.sh\nsome output[   12.345678] BUG: KASAN: "
+                           "slab-use-after-free in f+0x1/0x2\n",
+                           [("kasan", "c.sh", "slab-use-after-free")]),
+    "kernel line on the test marker": ("Running test d.sh[   12.345678] BUG: scheduling while atomic: "
+                                       "busybox/12/0x00000002\n",
+                                       [("locking", "d.sh", "scheduling while atomic")]),
     # ---- false positives
+    "FP untimestamped signature, no report after": (
+        "Running test e.sh\nWARNING: CPU: 0 PID: 5 at x.c:1 echoed by a test\n"
+        + k("random: crng init done", "Modules linked in: igloo(O)"), []),
+    "FP clean taint": ("Running test a.sh\ntest_target kernel taint mask: 4096\n" + END, []),
+    "FP powerpc64 taint (unsigned module)": ("test_target kernel taint mask: 12288\n", []),
     "FP end-of-run dump": ("Running test vfs_read.sh\n/tests/vfs_read.sh PASS\n" + END, []),
     "FP userspace text": ("Running test crashes.sh\nSegmentation fault (core dumped)\n"
                           "WARNING: this is userspace text without a timestamp\n"
@@ -344,3 +362,41 @@ def test_no_driver_or_test_specific_allowances_in_the_code():
     # Known splats belong in the allowlist file, where they carry a reason.
     src = (TT / "console_scan.py").read_text()
     assert not re.search(r"anonfs|strncpy_from_user|igloo_", src.split("def scan_text")[1])
+
+
+def test_taint_summary_and_options():
+    _, summ = cs.scan_text("Running test a.sh\ntest_target kernel taint mask: 4096\n" + END)
+    assert (summ["taint"], summ["taint_flags"]) == (4096, "O")
+    _, summ = cs.scan_text(REAL_ARMEL_410)
+    assert summ["taint"] is None
+    # D and W and B, each its own splat; a bit the table does not know still fails
+    text = "test_target kernel taint mask: %d\n" % (1 << 7 | 1 << 9 | 1 << 5 | 1 << 12 | 1 << 30)
+    splats, summ = cs.scan_text(text)
+    assert summ["taint_flags"] == "BDOWbit30"
+    assert [s["text"].split(":")[0] for s in splats] == [
+        "kernel taint B", "kernel taint D", "kernel taint W", "kernel taint bit30"]
+    splats, _ = cs.scan_text(text, taint_ok="BDOW")
+    assert [s["text"].split(":")[0] for s in splats] == ["kernel taint bit30"]
+    assert cs.taint_flags(0) == ""
+
+
+def test_taint_allowlist_and_report(tmp_path):
+    text = "Running test a.sh\ntest_target kernel taint mask: 4608\n" + END
+    r = _scan(tmp_path, text, [], "x86_64", "6.13")
+    assert r["summary"]["unallowed"] == 1 and r["summary"]["kinds"] == ["taint"]
+    assert "Kernel taint: 4608 (OW; expected at most OE)" in cs.format_text(r, "x")
+    allow = _allow(tmp_path, '- kind: taint\n  match: "kernel taint W:"\n  reason: test\n')
+    assert _scan(tmp_path, text, allow, "x86_64", "6.13")["summary"]["unallowed"] == 0
+    clean = _scan(tmp_path, SYNTH["FP clean taint"][0], [], "x86_64", "6.13")
+    assert "Kernel taint: 4096 (O; expected at most OE)" in cs.format_markdown(clean, "x")
+    c = tmp_path / "console.log"
+    c.write_text(text)
+    assert cs.main([str(c), "--allow", ""]) == 1
+    assert cs.main([str(c), "--allow", "", "--taint-ok", "OEW"]) == 0
+
+
+def test_untimestamped_splat_is_marked():
+    splats, _ = cs.scan_text(SYNTH["split timestamp"][0])
+    assert splats[0]["untimestamped"] and "no timestamp" in cs._one_line(splats[0])
+    splats, _ = cs.scan_text(SYNTH["warn only"][0])
+    assert "untimestamped" not in splats[0]
