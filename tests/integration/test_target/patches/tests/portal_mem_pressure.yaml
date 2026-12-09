@@ -1,0 +1,32 @@
+# Probe-context portal events under memory pressure: every event the guest
+# causes must reach the host or be counted in the driver's portal_dropped.
+# The guest script is shared with portal_stress.yaml, which runs it longer.
+plugins:
+  signal_monitor: {}
+  exit_monitor: {}
+  portal_mem_pressure_test: {}
+  verifier:
+    conditions:
+      portal_mem_pressure+ran:
+        type: file_contains
+        file: shared/tests/portal_mem_pressure.sh/stdout
+        string: "portal_mem_pressure: events sent"
+      portal_mem_pressure+pressure:
+        type: file_contains
+        file: shared/tests/portal_mem_pressure.sh/stdout
+        string: "portal_mem_pressure: pressure reached"
+      portal_mem_pressure+every_event_accounted:
+        type: file_contains
+        file: portal_mem_pressure.txt
+        string: "portal_mem_pressure: PASS"
+
+static_files:
+  /tests/portal_mem_pressure.sh:
+    type: host_file
+    host_path: ./patches/tests/portal_mem_pressure.sh
+    mode: 73
+  # Loopback UDP sender for MP_NET (off by default): one ip_rcv() per datagram.
+  /etc/mp_net.py:
+    type: host_file
+    host_path: ./patches/tests/portal_mem_pressure_net.py
+    mode: 420

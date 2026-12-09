@@ -1,0 +1,51 @@
+# Stress variant of portal_mem_pressure.yaml, not in the default suite. Run it
+# alone (test.py -t portal_stress.yaml), with core.smp 2-4:
+#   - 4 actor groups at once, 2500 events of each kind per group in phase p
+#     (10,000 per kind), and 2500 per group in phases a and n (test-knobs
+#     drivers only);
+#   - 2500 loopback datagrams per group, each an ip_rcv() kprobe hit in
+#     softirq context;
+#   - MemFree held at the low watermark (MP_DEEP=1);
+#   - nest: each kill() kprobe in phase p calls a kffi callback trampoline
+#     that calls itself, 6 deep, so portal calls nest 7 deep on one CPU,
+#     past the driver's 4 reserved slots.
+# Lighter settings for a nightly: lower MP_N/MP_N_FORCED/MP_NET.
+plugins:
+  signal_monitor: {}
+  exit_monitor: {}
+  portal_mem_pressure_test:
+    nest: 6
+    net: true
+  verifier:
+    conditions:
+      portal_stress+ran:
+        type: file_contains
+        file: shared/tests/portal_mem_pressure.sh/stdout
+        string: "portal_mem_pressure: events sent"
+      portal_stress+pressure:
+        type: file_contains
+        file: shared/tests/portal_mem_pressure.sh/stdout
+        string: "portal_mem_pressure: pressure reached"
+      portal_stress+every_event_accounted:
+        type: file_contains
+        file: portal_mem_pressure.txt
+        string: "portal_mem_pressure: PASS"
+
+static_files:
+  /tests/portal_mem_pressure.sh:
+    type: host_file
+    host_path: ./patches/tests/portal_mem_pressure.sh
+    mode: 73
+  /etc/mp_net.py:
+    type: host_file
+    host_path: ./patches/tests/portal_mem_pressure_net.py
+    mode: 420
+  /etc/portal_mem_pressure.env:
+    type: inline_file
+    contents: |
+      MP_N=2500
+      MP_N_FORCED=2500
+      MP_PAR=4
+      MP_NET=2500
+      MP_DEEP=1
+    mode: 420
