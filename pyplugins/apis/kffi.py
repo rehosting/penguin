@@ -55,12 +55,19 @@ from penguin import Plugin, getColoredLogger, plugins
 from penguin.abi_info import arch_abi_info
 
 
-# A trampoline (what kffi.callback hands out) is, in igloo_driver's direct
-# trampolines, a kernel function of eight word arguments that copies them into
-# the pt_regs the host reads (portal_tramp_regs.h). Argument words past the
-# eighth never reach the host, which would read zeros or stale stack in their
-# place, so callback() refuses wider signatures.
+# A trampoline (what kffi.callback hands out) is a kernel function the host's
+# callback stands behind; the driver hands the host a pt_regs for each call.
+# Drivers that advertise PORTAL_TRAMP_STACK_ARGS (enum portal_tramp_abi in
+# igloo.ko's ISF) put the caller's real stack pointer in it, so the host reads
+# every stack argument where the caller put it and a callback may take any
+# number of argument words. Older drivers (v0.0.105 and before) copied only the
+# first eight words; past them the host would read zeros, so with such a driver
+# callback() refuses wider signatures.
 TRAMP_MAX_ARG_WORDS = 8
+
+# kffi.call against a driver without PORTAL_FFI_MAX_WORDS (enum portal_ffi_abi):
+# at most eight arguments, each described to the driver by a signature mask.
+FFI_LEGACY_MAX_ARGS = 8
 
 # 32-bit ABIs that start a 64-bit argument at an even word, leaving a pad word
 # in front of it when it would start at an odd one: arm EABI, mips o32 and
@@ -102,6 +109,46 @@ def abi_word(value: int, int32: bool, sext32: bool) -> int:
         if value & 0x80000000:
             value |= 0xFFFFFFFF00000000
     return value
+
+
+def ffi_arg_words(values, params_64bit, is_32bit: bool, align_pairs: bool,
+                  big_endian: bool) -> list:
+    """Lay out a call's arguments as the argument words the C ABI passes them in
+    (the rule :func:`tramp_arg_words` counts). ``values`` are the arguments as
+    integers (already in the form the ABI wants, see :func:`abi_word`),
+    ``params_64bit`` says which are 64-bit integers. On a 64-bit kernel each
+    value is one word. On a 32-bit kernel a word is 32 bits, and a
+    64-bit integer is two words -- low half first on a little-endian kernel,
+    high half first on a big-endian one (the first register of the pair holds
+    the lower-addressed word) -- after a zero pad word when ``align_pairs`` and
+    it would start at an odd word."""
+    mask = 0xFFFFFFFF if is_32bit else 0xFFFFFFFFFFFFFFFF
+    words = []
+    for value, is64 in zip(values, params_64bit):
+        value = int(value) & 0xFFFFFFFFFFFFFFFF
+        if is64 and is_32bit:
+            if align_pairs and len(words) % 2:
+                words.append(0)
+            lo, hi = value & 0xFFFFFFFF, value >> 32
+            words.extend((hi, lo) if big_endian else (lo, hi))
+        else:
+            words.append(value & mask)
+    return words
+
+
+def by_value_aggregate(param_type) -> Optional[str]:
+    """``"struct foo"`` (or ``"union foo"``) if a function-parameter type (a
+    dwarffi type dict, or an object with ``type_info``) is a struct or union
+    passed by value, else None. kffi passes every argument as words and reads
+    every callback argument as one, which is wrong for an aggregate: the ABIs
+    split, copy or pass those by reference by rules of their own."""
+    if hasattr(param_type, "type_info"):
+        param_type = param_type.type_info
+    elif isinstance(param_type, dict) and "type" in param_type and "kind" not in param_type:
+        param_type = param_type["type"]
+    if isinstance(param_type, dict) and param_type.get("kind") in ("struct", "union"):
+        return f"{param_type['kind']} {param_type.get('name') or '<anonymous>'}"
+    return None
 
 
 class TrampolineError(RuntimeError):
@@ -410,6 +457,40 @@ class KFFI(Plugin):
             return sym.address
         return None
 
+    def _driver_enum(self, enum_name: str) -> Optional[Dict[str, int]]:
+        """An enum from igloo.ko's ISF as a dict, or None if absent. Unlike
+        get_enum_dict, a missing enum is not an error: it is how an older
+        driver looks."""
+        try:
+            enum = self.ffi.get_type(enum_name)
+            consts = getattr(enum, "constants", None) if enum else None
+            return dict(consts) if consts else None
+        except Exception:
+            return None
+
+    def _driver_abi_value(self, enum_name: str, member: str) -> Optional[int]:
+        """A host-contract constant igloo.ko advertises in its ISF (portal_abi.h),
+        or None if this driver predates it. Looked up once per name."""
+        cache = self.__dict__.setdefault("_driver_abi_cache", {})
+        key = (enum_name, member)
+        if key not in cache:
+            value = (self._driver_enum(enum_name) or {}).get(member)
+            cache[key] = None if value is None else int(value)
+        return cache[key]
+
+    def _ffi_max_words(self) -> Optional[int]:
+        """How many argument words the driver's ffi_exec takes (word mode), or
+        None for a driver that still takes up to eight typed arguments."""
+        return self._driver_abi_value("portal_ffi_abi", "PORTAL_FFI_MAX_WORDS")
+
+    def _tramp_stack_args(self) -> bool:
+        """Whether the driver's trampolines hand the host the caller's real stack
+        pointer, so callbacks have no argument-word limit."""
+        return bool(self._driver_abi_value("portal_tramp_abi", "PORTAL_TRAMP_STACK_ARGS"))
+
+    def _align_pairs(self) -> bool:
+        return (getattr(self.panda, "arch_name", "") or "") in _TRAMP_ALIGN_PAIRS
+
     def _fixup_igloo_module_baseaddr(self, addr):
         self.ffi.vtypejsons[self.igloo_ko_isf].shift_symbol_addresses(addr)
 
@@ -419,12 +500,17 @@ class KFFI(Plugin):
 
         Args:
             func_ptr (int): Address of the kernel function to call.
-            args (list): List of arguments to pass to the function (max 8).
+            args (list): List of arguments to pass to the function. With a
+                driver in word mode they may take up to ``PORTAL_FFI_MAX_WORDS``
+                argument words (16); with an older driver, at most 8 arguments.
             func_name (str, optional): Name of the function (for signature lookup).
 
         Returns:
             Tuple[bytes, Optional[int], Optional[dict]]: Serialized ``portal_ffi_call`` structure,
             kernel memory address if allocated, and function signature ``type_info`` if available.
+
+        Raises:
+            ValueError: too many arguments, or a struct/union parameter passed by value.
         """
         self.logger.debug(
             f"Preparing FFI call: func_ptr={func_ptr:#x}, args={args}, func_name={func_name}")
@@ -478,9 +564,21 @@ class KFFI(Plugin):
                             "parameters": [get_t_dict(p) for p in sym.type_info.get("parameters", [])]
                         }
 
-        if len(args) > 8:
+        max_words = self._ffi_max_words()
+        if max_words is None and len(args) > FFI_LEGACY_MAX_ARGS:
             raise ValueError(
-                f"Too many arguments for FFI call: {len(args)} > 8")
+                f"Too many arguments for FFI call: {len(args)} > {FFI_LEGACY_MAX_ARGS} "
+                f"(this igloo driver predates word mode)")
+
+        if func_info and "parameters" in func_info:
+            for i, param_type in enumerate(func_info["parameters"][:len(args)]):
+                agg = by_value_aggregate(param_type)
+                if agg:
+                    raise ValueError(
+                        f"kffi.call: parameter {i} of {func_name or hex(func_ptr)} is a {agg} "
+                        f"passed by value, which kffi does not support (it passes "
+                        f"every argument as words; the ABIs pass aggregates by rules of "
+                        f"their own). Call a function that takes a pointer instead.")
 
         # UNIVERSAL UNWRAP: Automatically extract the integer address from any Ptr objects
         args = [arg.address if isinstance(arg, Ptr) else arg for arg in args]
@@ -506,6 +604,27 @@ class KFFI(Plugin):
                 marshalled_args.append(arg)
         else:
             marshalled_args = list(args)
+        # Which arguments are 64-bit integers (two words on a 32-bit kernel):
+        # by the DWARF parameter type, else (varargs, no signature) by value.
+        params_64bit = []
+        for i, arg in enumerate(marshalled_args):
+            is_64bit = False
+            if func_info and "parameters" in func_info and i < len(func_info["parameters"]):
+                is_64bit = is_type_64bit(func_info["parameters"][i])
+            if not is_64bit and isinstance(arg, int) and (arg > 0xFFFFFFFF or arg < -0x80000000):
+                is_64bit = True
+            params_64bit.append(is_64bit)
+
+        if max_words is not None:
+            words_needed = tramp_arg_words(params_64bit, self._is_32bit, self._align_pairs())
+            if words_needed > max_words:
+                n64 = sum(params_64bit) if self._is_32bit else 0
+                detail = f", {n64} of them 64-bit (two words each here)" if n64 else ""
+                raise ValueError(
+                    f"Too many arguments for FFI call: {len(marshalled_args)} arguments"
+                    f"{detail} take {words_needed} argument words; the driver passes at "
+                    f"most {max_words}")
+
         arg_bytes = []
         arg_ptr_indices = []
         total_bytes = 0
@@ -551,48 +670,50 @@ class KFFI(Plugin):
                 b = arg_bytes[i]
                 if b is not None and sz > 0:
                     yield from plugins.mem.write_bytes(kmem_addr + off, b)
-        ffi_call = self.new("portal_ffi_call")
-        ffi_call.func_ptr = func_ptr
-        ffi_call.num_args = len(marshalled_args)
-
-        sig_mask = (len(marshalled_args) << 8)
-
         is_64bit_return = getattr(self.panda, "bits", 64) == 64
         if not is_64bit_return and func_info and "return_type" in func_info:
             is_64bit_return = is_type_64bit(func_info["return_type"])
 
+        # Each argument as the integer the callee sees (a pointer for strings,
+        # bytes and structs, which were copied into kernel memory above).
+        values = []
         for i, arg in enumerate(marshalled_args):
-            is_64bit = False
-
-            if func_info and "parameters" in func_info and i < len(func_info["parameters"]):
-                is_64bit = is_type_64bit(func_info["parameters"][i])
-
-            # Python-side fallback: Force 64-bit if value requires it
-            if not is_64bit and isinstance(arg, int) and (arg > 0xFFFFFFFF or arg < -0x80000000):
-                is_64bit = True
-
-            if is_64bit:
-                sig_mask |= (1 << i)
-
             if isinstance(arg, float):
-                ffi_call.args[i] = struct.unpack('<Q', struct.pack('<d', arg))[0] & 0xFFFFFFFFFFFFFFFF
+                values.append(struct.unpack('<Q', struct.pack('<d', arg))[0])
             elif isinstance(arg, BoundTypeInstance):
                 # FIX: Check for BoundTypeInstance BEFORE checking for __bytes__
-                ffi_call.args[i] = boundtype_ptrs[i] & 0xFFFFFFFFFFFFFFFF
+                values.append(boundtype_ptrs[i])
             elif isinstance(arg, int) or hasattr(arg, '_value'):
                 int32 = bool(func_info and "parameters" in func_info
                              and i < len(func_info["parameters"])
                              and self._is_int32_type(func_info["parameters"][i]))
-                ffi_call.args[i] = abi_word(arg, int32, self._sext32())
+                values.append(abi_word(arg, int32, self._sext32()))
             elif isinstance(arg, (str, bytes)) or hasattr(arg, '__bytes__'):
-                for idx, off, sz in arg_ptr_indices:
-                    if idx == i:
-                        ffi_call.args[i] = (kmem_addr + off) & 0xFFFFFFFFFFFFFFFF
-                        break
+                values.append(next(kmem_addr + off for idx, off, _ in arg_ptr_indices if idx == i))
             else:
                 raise TypeError(f"Unsupported argument type for FFI assignment: {type(arg)}")
+        values = [v & 0xFFFFFFFFFFFFFFFF for v in values]
 
-        ffi_call.sig_mask = sig_mask
+        ffi_call = self.new("portal_ffi_call")
+        ffi_call.func_ptr = func_ptr
+        if max_words is not None:
+            # Word mode: lay the arguments out as the ABI's argument words; the
+            # driver calls through a prototype of max_words word parameters.
+            words = ffi_arg_words(values, params_64bit, self._is_32bit,
+                                  self._align_pairs(), self._is_big_endian)
+            ffi_call.num_words = len(words)
+            for i, w in enumerate(words):
+                ffi_call.args[i] = w
+        else:
+            # Older driver: up to eight typed arguments; bit i of sig_mask says
+            # argument i is 64-bit, bits 8+ hold the count.
+            ffi_call.num_args = len(marshalled_args)
+            sig_mask = len(marshalled_args) << 8
+            for i, value in enumerate(values):
+                if params_64bit[i]:
+                    sig_mask |= 1 << i
+                ffi_call.args[i] = value
+            ffi_call.sig_mask = sig_mask
 
         return bytes(ffi_call), kmem_addr, func_info, is_64bit_return
 
@@ -634,10 +755,18 @@ class KFFI(Plugin):
 
         Args:
             func (int or str): Function address or name.
-            *args (Any): Arguments to pass to the function (max 8).
+            *args (Any): Arguments to pass to the function: up to 16 argument
+                words with a word-mode driver (a 64-bit integer is two words on
+                a 32-bit kernel, plus a pad word on arm, mips o32 and ppc32 when
+                it would start at an odd word); 8 arguments with an older one.
 
         Returns:
-            Any: Return value from the kernel function, or None if call fails.
+            Any: Return value from the kernel function, or None if call fails
+            (including a call the driver refused; the reason is logged).
+
+        Raises:
+            ValueError: too many arguments, or a struct/union parameter passed
+            by value (unsupported).
 
         Note:
             This leaks memory. We should have a better policy on that.
@@ -670,12 +799,21 @@ class KFFI(Plugin):
 
         # Parse the response
         result_struct = self.from_buffer("portal_ffi_call", response)
+        if self._ffi_max_words() is not None:
+            status = int(result_struct.status)
+            if status != 0:
+                self.logger.error(
+                    f"FFI call refused: {func_name or hex(func_ptr)}: "
+                    f"{self._ffi_status_text(status)}")
+                return None
         result = result_struct.result
 
-        # --- FIX: Architecture-Aware Big Endian Result Alignment ---
-        # On 32-bit Big Endian (mipseb), the 32-bit return value in $v0
-        # ends up in the upper 32 bits of the 64-bit result field.
-        if self._is_big_endian and self._is_32bit:
+        # The driver stores the callee's return as an unsigned long long. On a
+        # 32-bit kernel that is the return register pair, so a narrower return
+        # (in the pair's first register) is the pair's lower-addressed word: the
+        # high half of result on a big-endian kernel. A 64-bit return is the
+        # whole pair, already in order.
+        if self._is_big_endian and self._is_32bit and not is_64bit_return:
             result = result >> 32
 
         # +++ NEW FIX: Truncate garbage upper bits for 32-bit returns +++
@@ -730,6 +868,19 @@ class KFFI(Plugin):
                 result = result & 0xFFFFFFFF
 
         return result
+
+    def _ffi_status_text(self, status: int) -> str:
+        """What a word-mode driver's portal_ffi_call.status means."""
+        names = {v: k for k, v in (self._driver_enum("portal_ffi_status") or {}).items()}
+        name = names.get(status)
+        why = {
+            "PORTAL_FFI_BAD_FUNC": "the function address is not a kernel address",
+            "PORTAL_FFI_TOO_MANY_WORDS": "too many argument words for the driver",
+            "PORTAL_FFI_NO_ENDBR": (
+                "the function has no ENDBR and IBT is enforced: the kernel sealed it "
+                "(it is never called indirectly) and calling it would fault (#CP)"),
+        }.get(name)
+        return f"{why} ({name})" if why else f"status {status}"
 
     def call(self, func: Union[int, str], *args: Any) -> Generator[Any, Any, Any]:
         val = yield from self.call_kernel_function(func, *args)
@@ -819,14 +970,18 @@ class KFFI(Plugin):
 
         Immediately generates the trampoline, sets up the interrupt handler, and returns an integer address.
 
-        A trampoline passes at most ``TRAMP_MAX_ARG_WORDS`` (8) argument words.
-        The arguments counted are the ones ``func`` takes after ``pt_regs``; on
-        a 32-bit kernel a 64-bit integer parameter (per ``func_type``) takes two
-        words, plus a pad word on arm, mips and ppc when it would start at an
-        odd word.
+        The arguments ``func`` takes after ``pt_regs`` are read by the C calling
+        convention, using ``func_type`` (if given) for their types. A driver
+        that advertises ``PORTAL_TRAMP_STACK_ARGS`` puts no limit on their
+        number. An older one passes at most ``TRAMP_MAX_ARG_WORDS`` (8)
+        argument words, counted per architecture: on a 32-bit kernel a 64-bit
+        integer takes two words, plus a pad word on arm, mips and ppc when it
+        would start at an odd word.
 
         Raises:
-            ValueError: the signature needs more than 8 argument words.
+            ValueError: the signature needs more than 8 argument words and the
+                driver passes only 8, or ``func_type`` has a struct or union
+                parameter passed by value (unsupported).
             TrampolineError: the driver handed out no trampoline (all in use).
         """
         # 1. Automatic Signature Extraction from dwarffi Ptr objects
@@ -876,10 +1031,12 @@ class KFFI(Plugin):
         return sum(1 for k in self._tramp_addresses if isinstance(k, int))
 
     def _check_tramp_arg_words(self, func, nargs: int, func_type: Optional[Dict]) -> None:
-        """Raise ValueError if the ``nargs`` arguments the host will read for
-        ``func`` take more than TRAMP_MAX_ARG_WORDS argument words on this
-        architecture. ``func_type`` (if given) supplies the parameter types, so
-        64-bit integers count as two words on a 32-bit kernel."""
+        """Raise ValueError if the host cannot read the ``nargs`` arguments
+        ``func`` takes: one of them is a struct or union passed by value, or
+        (with a driver that passes only TRAMP_MAX_ARG_WORDS argument words)
+        they take more words than that on this architecture. ``func_type`` (if
+        given) supplies the parameter types, so 64-bit integers count as two
+        words on a 32-bit kernel."""
         if nargs <= 0:
             return
         params = []
@@ -889,6 +1046,15 @@ class KFFI(Plugin):
                 ft = ft["subtype"]
             if ft.get("kind") == "function":
                 params = ft.get("parameters", []) or []
+        for i, param in enumerate(params[:nargs]):
+            agg = by_value_aggregate(param)
+            if agg:
+                raise ValueError(
+                    f"kffi.callback: {getattr(func, '__name__', func)!r}: parameter {i} is a "
+                    f"{agg} passed by value, which kffi does not support (it reads every "
+                    f"argument as words; the ABIs pass aggregates by rules of their own).")
+        if self._tramp_stack_args():
+            return
         is64 = [param_type_is_64bit(params[i], self.ffi) if i < len(params) else False
                 for i in range(nargs)]
         arch = getattr(self.panda, "arch_name", "") or ""
