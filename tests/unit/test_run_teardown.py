@@ -992,6 +992,38 @@ def test_down_removes_only_this_runs_networks(tmp_path):
     assert sorted(after["networks"]) == ["nw_2", "nw_3", "nw_4"]
     assert list(after["containers"]) == ["other-ctr"]
     assert "Removed network: nw_1" in out and "Removed network: nw_9" in out
+    assert "2 dangling penguin network(s) remain; `penguin down --all-dangling` removes them" in out
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_without_a_container_points_to_the_sweep(tmp_path):
+    # Review: a plain `down` finds the run by its container's penguin.root
+    # label. With the container already gone it removed none of the run's
+    # leaked networks (the old global sweep did), and with a fixed subnet the
+    # next run then failed. It still removes nothing, but says what is left.
+    state = {"containers": {}, "networks": {"nw_5": dict(OWNED, **{"penguin.container": "gone-ctr"})}}
+    after, out = _down(tmp_path, state, "down")
+    assert "No penguin container found to remove." in out
+    assert "1 dangling penguin network(s) remain; `penguin down --all-dangling` removes them" in out
+    assert list(after["networks"]) == ["nw_5"]
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_no_hint_without_dangling_networks(tmp_path):
+    state = {"containers": {"other-ctr": ["nw_2"]}, "networks": {"nw_2": dict(OWNED)}}
+    after, out = _down(tmp_path, state, "down")
+    assert "dangling" not in out
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_subnet_in_use_error_points_to_the_sweep():
+    # The subnet error itself: the wrapper calls the hint right after it.
+    text = WRAPPER.read_text()
+    err = text.index("could not create a network for requested subnet")
+    assert text.index("dangling_networks_hint >&2", err) - err < 200
 
 
 @pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,

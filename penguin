@@ -154,6 +154,36 @@ remove_network_when_detached() {
     return 1
 }
 
+# Print the penguin networks with no container attached: those labelled
+# penguin.network, plus the nw_* name prefix for legacy networks created before
+# the label existed. One that a concurrent run has just created and not yet
+# attached is among them.
+dangling_penguin_networks() {
+    local nw cnt
+    for nw in $( { "$ENGINE" network ls --filter label=penguin.network --format '{{.Name}}';
+                   "$ENGINE" network ls --format '{{.Name}}' | grep '^nw_'; } 2>/dev/null | sort -u ); do
+        cnt=$("$ENGINE" network inspect "$nw" --format '{{len .Containers}}' 2>/dev/null) || continue
+        if [ "$cnt" = "0" ]; then
+            echo "$nw"
+        fi
+    done
+    return 0
+}
+
+# How many dangling penguin networks there are, and how to remove them. `down`
+# removes only its own run's networks, so it says when others are left (for
+# example from a run whose container is already gone: its networks cannot be
+# tied to the project any more).
+dangling_networks_hint() {
+    local n
+    n=$(dangling_penguin_networks | wc -l | tr -d ' ')
+    if [ "$n" -gt 0 ]; then
+        echo "$n dangling penguin network(s) remain; \`penguin down --all-dangling\` removes them" \
+             "(it also removes one that another run has created but not yet attached)."
+    fi
+    return 0
+}
+
 # Run inside a `penguin shell` container by `down` (POSIX sh, as the
 # container's own shell). The shell session's PID 1 is an interactive bash,
 # which ignores SIGTERM, so `stop` would only wait out its grace period; and a
@@ -1075,19 +1105,13 @@ penguin_run() {
         fi
 
         if $all_dangling; then
-            # Every penguin network with zero attached containers: the
-            # penguin.network label, plus the nw_* name prefix for legacy
-            # networks created before the label existed.
             local nw reaped=0
-            for nw in $( { "$ENGINE" network ls --filter label=penguin.network --format '{{.Name}}';
-                           "$ENGINE" network ls --format '{{.Name}}' | grep '^nw_'; } 2>/dev/null | sort -u ); do
-                local cnt
-                cnt=$("$ENGINE" network inspect "$nw" --format '{{len .Containers}}' 2>/dev/null)
-                if [ "$cnt" = "0" ]; then
-                    "$ENGINE" network rm "$nw" >/dev/null 2>&1 && reaped=$((reaped + 1))
-                fi
+            for nw in $(dangling_penguin_networks); do
+                "$ENGINE" network rm "$nw" >/dev/null 2>&1 && reaped=$((reaped + 1))
             done
             [ "$reaped" -gt 0 ] && echo "Reaped $reaped dangling penguin network(s)."
+        else
+            dangling_networks_hint
         fi
         exit 0
     fi
@@ -1115,6 +1139,7 @@ penguin_run() {
             # User-specified subnet: must be creatable or fail loudly.
             if ! create_subnet_network "$subnet"; then
                 echo "${RED}ERROR:${RESET} could not create a network for requested subnet $subnet (already in use?)." >&2
+                dangling_networks_hint >&2
                 exit 1
             fi
         else
