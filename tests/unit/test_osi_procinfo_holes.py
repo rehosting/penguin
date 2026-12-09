@@ -444,3 +444,29 @@ def test_lookupable_fd_still_asks_the_guest(tmp_path, igloo_ko_isf, fd):
     lp = _load(tmp_path, igloo_ko_isf)
     _, yielded = drive(lp.plugin.get_fds(pid=1, start_fd=fd), collect=True)
     assert len(yielded) == 1 and yielded[0].addr == fd
+
+
+@pytest.mark.parametrize("fd", [-100, 0xFFFFFF9C, 0xFFFFFFFFFFFFFF9C])
+def test_get_cwd_matches_the_driver_at_fdcwd_entry(tmp_path, igloo_ko_isf, fd):
+    """handle_op_read_fds stores AT_FDCWD into the u64 osi_fd_entry.fd, so the
+    entry comes back as 0xffffffffffffff9c. get_fd_name compared that to the
+    -100 it was asked for, never matched, and get_cwd() returned None for
+    every process; pseudofile_tracker's relative-path resolution fell back to
+    the bare filename as a result."""
+    lp = _load(tmp_path, igloo_ko_isf)
+    off = FD_HDR + FD_ENT
+    payload = (struct.pack("<QQ", 1, 1) + struct.pack("<qQ", -100, off)
+               + b"/tmp\0")
+    assert drive(lp.plugin.get_fd_name(fd, pid=1),
+                 responses=[payload]) == "/tmp"
+
+
+def test_get_fd_name_still_rejects_a_different_fd(tmp_path, igloo_ko_isf):
+    """The driver walks forward from start_fd, so asking for a closed fd 5
+    returns the next open one; that must still read as "no name"."""
+    lp = _load(tmp_path, igloo_ko_isf)
+    payload, _ = _driver_read_fds([0, 1, 2, 7], 5)
+    assert drive(lp.plugin.get_fd_name(5, pid=1), responses=[payload]) is None
+    payload, _ = _driver_read_fds([0, 1, 2, 7], 7)
+    assert drive(lp.plugin.get_fd_name(7, pid=1),
+                 responses=[payload]) == "/dev/fd-7"
