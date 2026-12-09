@@ -166,6 +166,18 @@ find_up() {
     return 1
 }
 
+# Seconds a run gets to stop gracefully (plugins unload and write their final
+# result files) before it is killed: used by `down` and set as the container's
+# stop timeout, so a plain `docker stop` / compose down allows the same.
+penguin_stop_timeout() {
+    local t="${PENGUIN_STOP_TIMEOUT:-60}"
+    if ! [[ "$t" =~ ^[0-9]+$ ]]; then
+        echo "${BOLD}ERROR:${RESET} PENGUIN_STOP_TIMEOUT must be a whole number of seconds (got '$t')" >&2
+        return 1
+    fi
+    echo "$t"
+}
+
 penguin_run() {
     local cmd=()
     local maps=()
@@ -236,6 +248,8 @@ penguin_run() {
                 echo "       result files; PENGUIN_STOP_TIMEOUT seconds, default 60), remove it and its docker network, and reap"
                 echo "       any dangling penguin networks (zero attached containers). Resolves the container via --name or the"
                 echo "       penguin.root label of the current directory. Idempotent. Use --name to target a specific container."
+                echo "       Containers started by the wrapper also get PENGUIN_STOP_TIMEOUT as their stop timeout, so a plain"
+                echo "       \`docker stop\` allows the same grace period."
                 echo ""
                 echo "All other arguments will be passed through to the main PENGUIN command in the container."
                 echo "For example try:"
@@ -662,6 +676,8 @@ penguin_run() {
 
      # Build container run command
     docker_cmd=("$ENGINE" "run" "--rm")
+    local stop_timeout
+    stop_timeout=$(penguin_stop_timeout) || exit 2
 
     # Podman (especially on SELinux-enforcing hosts) needs label=disable to read
     # the bind-mounted host paths. Harmless on non-SELinux systems. This only
@@ -917,6 +933,8 @@ penguin_run() {
     # penguin-owned (labelled / nw_*-named) networks -- never a global sweep.
     if [[ ${#cmd[@]} -gt 0 && ( "${cmd[0]}" == "down" || "${cmd[0]}" == "clean" || "${cmd[0]}" == "teardown" ) ]]; then
         local down_name="$container_name"
+        local stop_timeout
+        stop_timeout=$(penguin_stop_timeout) || exit 2
 
         # If no --name, resolve via the penguin.root label of the target dir.
         # Target dir is a path arg if given, else cwd. Include stopped containers
@@ -951,16 +969,15 @@ penguin_run() {
             # env_missing.yaml, ...) are written. rm -f alone kills it and
             # they are lost. The container is --rm, so a stop usually removes
             # it; rm -f then cleans up whatever is left.
-            local stop_timeout="${PENGUIN_STOP_TIMEOUT:-60}"
-            local removed=false
-            if "$ENGINE" stop -t "$stop_timeout" "$down_name" >/dev/null 2>&1; then
-                removed=true
-            fi
-            if "$ENGINE" rm -f "$down_name" >/dev/null 2>&1; then
-                removed=true
-            fi
-            if $removed; then
+            # `rm -f` exits 0 for a container that does not exist, so check
+            # first and report only what was there.
+            if "$ENGINE" inspect --type container "$down_name" >/dev/null 2>&1; then
+                echo "Stopping container: $down_name (up to ${stop_timeout} s)..."
+                "$ENGINE" stop -t "$stop_timeout" "$down_name" >/dev/null 2>&1 || true
+                "$ENGINE" rm -f "$down_name" >/dev/null 2>&1 || true
                 echo "Removed container: $down_name"
+            else
+                echo "No container named $down_name."
             fi
             if [ -n "$down_nets" ]; then
                 # shellcheck disable=SC2086
@@ -1328,6 +1345,14 @@ penguin_run() {
         docker_cmd+=("-u" "$(id -u):$(id -g)")
     fi
     docker_cmd+=("--cap-add=NET_BIND_SERVICE")
+
+    # Give `docker stop` (and compose down, which uses it) the same grace
+    # period as `penguin down`, rather than the engine's 10 s default. Not for
+    # a shell session: its PID 1 is an interactive bash, which ignores
+    # SIGTERM, so a longer timeout would only make the stop slower.
+    if ! $shell_mode; then
+        docker_cmd+=("--stop-timeout" "$stop_timeout")
+    fi
 
     docker_cmd+=("$image")
 
