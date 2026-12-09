@@ -98,6 +98,7 @@ class Mem(Plugin):
 
     # Class defaults so a Mem built without __init__ (unit tests) still works.
     kernel_floor = 0
+    _deferred = None
 
     def __init__(self) -> None:
         """
@@ -119,6 +120,13 @@ class Mem(Plugin):
         # through HYPER_OP_WRITE (guest copy_to_user). Erring towards "user"
         # is safe: the guest handler classifies kernel addresses itself.
         self.kernel_floor = self._kernel_floor()
+        # Deferred user writes. While portal.wrap drives a hypercall handler
+        # it points this at a list; write_bytes then queues user-address
+        # writes instead of yielding HYPER_OP_WRITE, and the portal sends the
+        # queue before the handler's next op, or (the common case: a read
+        # model's only user write) as HYPER_OP_WRITE_LAST together with the
+        # end of the call, which costs no extra round trip.
+        self._deferred = None
         self.ptr_typ = f'uint{self.panda.bits}_t'
 
         # Cache specific FFI types and functions to avoid dot-lookup overhead
@@ -220,6 +228,7 @@ class Mem(Plugin):
 
         # Handle single chunk (Fast Path)
         direct = self.try_panda and self.is_kernel_addr(addr)
+        defer = self._deferred is not None and pid is None
 
         if total_len <= rsize:
             done = False
@@ -232,6 +241,9 @@ class Mem(Plugin):
                     done = True
                 except ValueError:
                     pass
+            if not done and defer:
+                self._deferred.append((addr, bytes(data)))
+                done = True
             if not done:
                 # The portal sends False for a refused write (WRITE_FAIL).
                 ok = yield PortalCmd(hop.HYPER_OP_WRITE, addr, total_len, pid, data)
@@ -261,6 +273,10 @@ class Mem(Plugin):
                     except ValueError:
                         pass
 
+                if not success and defer:
+                    self._deferred.append((chunk_addr, chunk_view.tobytes()))
+                    success = True
+
                 if not success:
                     # Convert view back to bytes for the portal command if needed
                     ok = yield PortalCmd(hop.HYPER_OP_WRITE, chunk_addr, chunk_len, pid, chunk_view.tobytes())
@@ -287,6 +303,15 @@ class Mem(Plugin):
             self.logger.warning(
                 f"write_bytes: wrote {written} of {total_len} bytes at {addr:#x}")
         return written
+
+    def flush_deferred(self) -> Generator[Any, Any, None]:
+        """Send queued user writes now (before a read that could see them)."""
+        q = self._deferred
+        if q:
+            pending = q[:]
+            del q[:]
+            for a, d in pending:
+                yield PortalCmd(hop.HYPER_OP_WRITE, a, len(d), None, d)
 
     def write_bytes_panda(self, cpu, addr: Union[int, Ptr], data: bytes) -> None:
         '''
@@ -335,6 +360,9 @@ class Mem(Plugin):
         """
         if isinstance(addr, Ptr):
             addr = addr.address
+
+        if self._deferred:
+            yield from self.flush_deferred()
 
         rsize = self._get_rsize()
 
@@ -456,6 +484,9 @@ class Mem(Plugin):
         """
         if isinstance(addr, Ptr):
             addr = addr.address
+
+        if self._deferred:
+            yield from self.flush_deferred()
 
         if addr != 0:
             self.logger.debug(f"read_str called: addr={addr:#x}")
