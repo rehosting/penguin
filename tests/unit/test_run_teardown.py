@@ -221,29 +221,58 @@ FAKE_ENGINE = """#!/bin/sh
 echo "$*" >> "{log}"
 case "$1" in
   ps) echo "proj-ctr" ;;
+  inspect) [ -z "$FAKE_ENGINE_NO_CONTAINER" ] || exit 1 ;;
 esac
 exit 0
 """
 
+needs_wrapper = pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                                   reason="needs the penguin wrapper and bash")
 
-@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
-                    reason="needs the penguin wrapper and bash")
-def test_down_stops_gracefully_before_removing(tmp_path):
+
+def _plain_down(tmp_path, stop_timeout="7", exists=True):
     log = tmp_path / "engine.log"
     engine = tmp_path / "bin" / "fake-engine"
     engine.parent.mkdir()
     engine.write_text(FAKE_ENGINE.format(log=log))
     engine.chmod(0o755)
     env = dict(os.environ, PENGUIN_CONTAINER_ENGINE=str(engine),
-               PATH=f"{engine.parent}:{os.environ['PATH']}", PENGUIN_STOP_TIMEOUT="7")
+               PATH=f"{engine.parent}:{os.environ['PATH']}", PENGUIN_STOP_TIMEOUT=stop_timeout,
+               FAKE_ENGINE_NO_CONTAINER="" if exists else "1")
     proc = subprocess.run(["bash", str(WRAPPER), "--name", "proj-ctr", "down"],
                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    calls = log.read_text().splitlines() if log.exists() else []
+    return proc, calls
+
+
+@needs_wrapper
+def test_down_stops_gracefully_before_removing(tmp_path):
+    proc, calls = _plain_down(tmp_path)
     assert proc.returncode == 0, proc.stderr
-    calls = log.read_text().splitlines()
     stop = calls.index("stop -t 7 proj-ctr")
     rm = calls.index("rm -f proj-ctr")
     assert stop < rm
+    assert "Stopping container: proj-ctr (up to 7 s)" in proc.stdout
     assert "Removed container: proj-ctr" in proc.stdout
+
+
+@needs_wrapper
+def test_down_does_not_claim_to_remove_a_missing_container(tmp_path):
+    # `rm -f` exits 0 for a container that does not exist.
+    proc, calls = _plain_down(tmp_path, exists=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "Removed container" not in proc.stdout
+    assert "No container named proj-ctr." in proc.stdout
+    assert not any(c.startswith(("stop", "rm")) for c in calls)
+
+
+@needs_wrapper
+def test_down_rejects_a_non_numeric_stop_timeout(tmp_path):
+    # Review: `stop -t abc` failed silently and `rm -f` then killed the run.
+    proc, calls = _plain_down(tmp_path, stop_timeout="60s")
+    assert proc.returncode == 2
+    assert "PENGUIN_STOP_TIMEOUT must be a whole number" in proc.stderr
+    assert not any(c.startswith(("stop", "rm")) for c in calls)
 
 
 class _Conf(dict):
