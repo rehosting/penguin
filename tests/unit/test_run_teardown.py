@@ -969,7 +969,7 @@ def _down(tmp_path, state, *args, **env_extra):
     proc = subprocess.run(["bash", str(WRAPPER), *args], cwd=tmp_path, env=env,
                           capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stderr
-    return json.loads((tmp_path / "bin" / "fake-engine.json").read_text()), proc.stdout
+    return json.loads((tmp_path / "bin" / "fake-engine.json").read_text()), proc.stdout + proc.stderr
 
 
 OWNED = {"penguin.network": "1"}
@@ -1069,7 +1069,7 @@ def test_down_on_a_shell_session_stops_penguin_in_it_and_removes_at_once(tmp_pat
     import time
     final = tmp_path / "final"
     run = subprocess.Popen([sys.executable, "-c", SESSION_RUN, str(final)])
-    bystanders = [subprocess.Popen(["sleep", "30"]) for _ in range(2)]
+    bystanders = [subprocess.Popen(["sleep", "30"]) for _ in range(4)]
     # Reap it as soon as it exits, as its parent in the session would: an
     # unreaped zombie still answers kill -0.
     import threading
@@ -1081,6 +1081,9 @@ def test_down_on_a_shell_session_stops_penguin_in_it_and_removes_at_once(tmp_pat
         _proc_entry(root, run.pid, "/usr/bin/python3", "/usr/local/bin/penguin", "run", "proj")
         _proc_entry(root, bystanders[0].pid, "bash")
         _proc_entry(root, bystanders[1].pid, "/usr/bin/python3", "-m", "penguin.penguin_run", "proj")
+        # Review: anything with a `penguin` argv[1] was signalled.
+        _proc_entry(root, bystanders[2].pid, "vim", "penguin")
+        _proc_entry(root, bystanders[3].pid, "/usr/bin/tee", "/tmp/penguin")
         state = {"containers": {"shell-ctr": []}, "cmds": {"shell-ctr": "bash"}, "networks": {}}
         start = time.monotonic()
         after, _ = _down(tmp_path, state, "--name", "shell-ctr", "down",
@@ -1097,6 +1100,37 @@ def test_down_on_a_shell_session_stops_penguin_in_it_and_removes_at_once(tmp_pat
         for p in [run, *bystanders]:
             p.kill()
             p.wait()
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_on_a_shell_session_finds_each_form_of_penguin(tmp_path):
+    # The image runs the nix wrapper's .penguin-wrapped under python3.13; a
+    # plain install runs `penguin` itself or under an interpreter.
+    import sys
+    forms = [("/nix/store/x-python3/bin/python3.13", "/nix/store/y-penguin/bin/.penguin-wrapped", "run"),
+             ("/usr/local/bin/penguin", "run", "proj"),
+             ("bash", "/usr/local/bin/penguin", "run")]
+    runs = [subprocess.Popen([sys.executable, "-c", SESSION_RUN, str(tmp_path / f"final{i}")])
+            for i in range(len(forms))]
+    import threading
+    for r in runs:
+        threading.Thread(target=r.wait, daemon=True).start()
+    try:
+        assert all(_wait_for(tmp_path / f"final{i}.up") for i in range(len(forms)))
+        root = tmp_path / "proc"
+        _proc_entry(root, 1, "bash")
+        for r, argv in zip(runs, forms):
+            _proc_entry(root, r.pid, *argv)
+        state = {"containers": {"shell-ctr": []}, "cmds": {"shell-ctr": "bash"}, "networks": {}}
+        after, out = _down(tmp_path, state, "--name", "shell-ctr", "down",
+                           PENGUIN_PROC_ROOT=str(root), PENGUIN_STOP_TIMEOUT="20")
+        assert all((tmp_path / f"final{i}").read_text() == "done" for i in range(len(forms)))
+        assert "up to 20 s" in out
+    finally:
+        for r in runs:
+            r.kill()
+            r.wait()
 
 
 @pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,

@@ -188,10 +188,13 @@ dangling_networks_hint() {
 # container's own shell). The shell session's PID 1 is an interactive bash,
 # which ignores SIGTERM, so `stop` would only wait out its grace period; and a
 # `penguin` started in the session is not PID 1, so it would never see the
-# signal. Send SIGTERM to each penguin CLI process instead (the interpreter
-# runs the `penguin` entry script, so it is argv[0] or argv[1]; the
-# emulation child, `-m penguin.penguin_run`, is stopped by its parent), then
-# wait up to $1 seconds for them to exit. PENGUIN_PROC_ROOT is for tests.
+# signal. Send SIGTERM to each penguin CLI process instead, then wait up to $1
+# seconds for them to exit. A penguin CLI process has the `penguin` entry
+# script (or its nix wrapper's .penguin-wrapped) as argv[0], or as argv[1]
+# when argv[0] is the interpreter running it (python*, sh, bash, dash); so
+# `vim penguin` or `tee penguin` is left alone. The emulation child
+# (`-m penguin.penguin_run`) is stopped by its parent. PENGUIN_PROC_ROOT is
+# for tests.
 # shellcheck disable=SC2016 # expanded by the container's sh, not here
 SHELL_DOWN_SCRIPT='
 root=${PENGUIN_PROC_ROOT:-/proc}
@@ -201,16 +204,18 @@ for d in "$root"/[0-9]*; do
     if [ "$pid" = 1 ] || [ "$pid" = "$$" ]; then continue; fi
     a0=$(tr "\000" "\n" < "$d/cmdline" 2>/dev/null | sed -n 1p)
     a1=$(tr "\000" "\n" < "$d/cmdline" 2>/dev/null | sed -n 2p)
-    for a in "${a0##*/}" "${a1##*/}"; do
-        case "$a" in
-            penguin|.penguin-wrapped)
-                kill -TERM "$pid" 2>/dev/null && pids="$pids $pid"
-                break ;;
-        esac
-    done
+    script=
+    case "${a0##*/}" in
+        python*|sh|bash|dash) script=${a1##*/} ;;
+        *) script=${a0##*/} ;;
+    esac
+    case "$script" in
+        penguin|.penguin-wrapped)
+            kill -TERM "$pid" 2>/dev/null && pids="$pids $pid" ;;
+    esac
 done
 [ -n "$pids" ] || exit 0
-echo "Stopping penguin in the shell session (pid$pids)..." >&2
+echo "Stopping penguin in the shell session (pid$pids; up to $1 s)..." >&2
 i=0
 while [ "$i" -lt "$1" ]; do
     alive=
