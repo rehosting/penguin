@@ -84,6 +84,26 @@ def tramp_arg_words(params_64bit, is_32bit: bool, align_pairs: bool) -> int:
     return words
 
 
+# 64-bit ABIs that keep a 32-bit integer in a 64-bit register sign-extended,
+# whatever its signedness: mips n64 (32-bit operations on a register that is
+# not are UNPREDICTABLE), riscv64 and loongarch64 (LP64). A callee may rely
+# on it (a 64-bit compare of an unsigned int), so an unsigned value >= 2**31
+# must arrive as 0xffffffff_8xxxxxxx, not zero-extended.
+_SEXT32_ARCHES = frozenset({"mips64", "mips64el", "riscv64", "loongarch64"})
+
+
+def abi_word(value: int, int32: bool, sext32: bool) -> int:
+    """``value`` as the 64-bit register word the ABI wants. ``int32``: the C
+    type is a 32-bit integer; ``sext32``: the ABI keeps those sign-extended
+    (see _SEXT32_ARCHES). Otherwise the value is taken modulo 2**64."""
+    value = int(value) & 0xFFFFFFFFFFFFFFFF
+    if int32 and sext32:
+        value &= 0xFFFFFFFF
+        if value & 0x80000000:
+            value |= 0xFFFFFFFF00000000
+    return value
+
+
 class TrampolineError(RuntimeError):
     """kffi.callback could not get a trampoline for a callback."""
 
@@ -560,7 +580,10 @@ class KFFI(Plugin):
                 # FIX: Check for BoundTypeInstance BEFORE checking for __bytes__
                 ffi_call.args[i] = boundtype_ptrs[i] & 0xFFFFFFFFFFFFFFFF
             elif isinstance(arg, int) or hasattr(arg, '_value'):
-                ffi_call.args[i] = int(arg) & 0xFFFFFFFFFFFFFFFF
+                int32 = bool(func_info and "parameters" in func_info
+                             and i < len(func_info["parameters"])
+                             and self._is_int32_type(func_info["parameters"][i]))
+                ffi_call.args[i] = abi_word(arg, int32, self._sext32())
             elif isinstance(arg, (str, bytes)) or hasattr(arg, '__bytes__'):
                 for idx, off, sz in arg_ptr_indices:
                     if idx == i:
@@ -572,6 +595,32 @@ class KFFI(Plugin):
         ffi_call.sig_mask = sig_mask
 
         return bytes(ffi_call), kmem_addr, func_info, is_64bit_return
+
+    def _sext32(self) -> bool:
+        return (getattr(self.panda, "arch_name", "") or "") in _SEXT32_ARCHES
+
+    def _is_int32_type(self, t_info) -> bool:
+        """Whether a dwarffi type (dict, or object with ``type_info``; a
+        function parameter's ``{"name", "type"}`` wrapper is unwrapped) is a
+        32-bit integer or enum, which some 64-bit ABIs keep sign-extended."""
+        if hasattr(t_info, "type_info"):
+            t_info = t_info.type_info
+        if isinstance(t_info, dict) and "kind" not in t_info and "type" in t_info:
+            t_info = t_info["type"]
+        if not isinstance(t_info, dict) or t_info.get("kind") not in ("base", "enum"):
+            return False
+        name = t_info.get("name", "")
+        if name in ("float", "double"):
+            return False
+        size = t_info.get("size")
+        if size is None and name:
+            try:
+                t_def = (self.ffi.get_type(name) if t_info["kind"] == "base"
+                         else self.ffi.get_enum(name))
+                size = getattr(t_def, "size", None)
+            except Exception:
+                size = None
+        return size == 4
 
     def call_kernel_function(
             self, func: Union[int, str], *args: Any) -> Generator[Any, Any, Any]:
@@ -943,6 +992,12 @@ class KFFI(Plugin):
                 result = yield from result
             # If callback returns int, set as return value
             if isinstance(result, int):
+                if self._sext32():
+                    ft = func_type if isinstance(func_type, dict) else None
+                    if ft and ft.get("kind") == "pointer":
+                        ft = ft.get("subtype")
+                    if ft and self._is_int32_type(ft.get("return_type")):
+                        result = abi_word(result, True, True)
                 pt_regs.set_retval(result)
             new = pt_regs.to_bytes()
             if original_bytes != new:
