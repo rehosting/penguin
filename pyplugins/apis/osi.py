@@ -516,6 +516,15 @@ class OSI(Plugin):
         if start_fd is None:
             start_fd = 0
 
+        # The driver reads start_fd as a C int and answers READ_FAIL for any
+        # negative value other than AT_FDCWD. Callers routinely pass such
+        # values -- syscalls_logger resolves every argument named "fd", and
+        # mmap(fd=-1) or the portalcall magic fd arrive here as raw unsigned
+        # register values -- so ask the guest only when it can answer.
+        fd32 = int(start_fd) & 0xFFFFFFFF
+        if fd32 >= 0x80000000 and fd32 - 0x100000000 != AT_FDCWD:
+            return []
+
         self.logger.debug(
             f"get_fds called: start_fd={start_fd}, pid={pid}, count={count}")
         fds = []
