@@ -8,20 +8,5 @@
 # Fields (see console_scan.py): kind, match (regex on the report's headline
 # lines), trace (regex on the whole report), arch, kernel, reason.
 
-# The x86_64 6.13 kernel is the only CI kernel with preemptible RCU, which is
-# what notices a sleep inside rcu_read_lock(). Older igloo_driver releases read
-# guest strings for syscall string filters (strncpy_from_user, which can fault
-# and sleep) inside rcu_read_lock(). penguin's own anonfs_test plugin registers
-# such a filter, so every x86_64 6.13 run on those drivers prints this once,
-# usually in the first anonfs test. Fixed in igloo_driver v0.0.102
-# (rehosting/igloo_driver#112). Delete this entry when penguin pins v0.0.102
-# or later.
-- kind: locking
-  match: "Voluntary context switch within RCU read-side critical section"
-  trace: "strncpy_from_user"
-  arch: [x86_64]
-  kernel: ["6.13"]
-  reason: >-
-    igloo_driver before v0.0.102 copies guest strings for syscall string
-    filters under rcu_read_lock (rehosting/igloo_driver#112). Delete when
-    penguin pins igloo_driver v0.0.102 or later.
+# Empty: penguin pins an igloo_driver with no known splats on the CI cells.
+[]
