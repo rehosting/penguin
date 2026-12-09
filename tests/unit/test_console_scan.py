@@ -400,3 +400,232 @@ def test_untimestamped_splat_is_marked():
     assert splats[0]["untimestamped"] and "no timestamp" in cs._one_line(splats[0])
     splats, _ = cs.scan_text(SYNTH["warn only"][0])
     assert "untimestamped" not in splats[0]
+
+
+# ---- --warn-report-only: warnings are listed but do not fail the run
+
+WARN_AND_TAINT = (SYNTH["warn only"][0] + "\ntest_target kernel taint mask: 4608\n" + END)
+
+
+def test_warn_report_only(tmp_path):
+    r = _scan(tmp_path, WARN_AND_TAINT, [], "x86_64", "6.13")
+    assert r["summary"]["unallowed"] == 2           # default: WARN and taint W both fail
+    c = tmp_path / "console.log"
+    r = cs.scan_console(c, [], "x86_64", "6.13", warn_report_only=True)
+    assert (r["summary"]["unallowed"], r["summary"]["report_only"], r["summary"]["kinds"]) == (0, 2, [])
+    assert [s["kind"] for s in r["splats"] if s.get("report_only")] == ["warn", "taint"]
+    txt = cs.format_text(r, "x")
+    assert txt.startswith("Kernel console scan clean for x (apart from 2 report-only warning(s))")
+    assert "2 warning(s), report only" in txt and "sysfs_warn_dup" in txt
+    md = cs.format_markdown(r, "x")
+    assert "clean, **2 warning(s)** (report only)" in md and md.count("| report only |") == 2
+    xml = tmp_path / "console_scan.xml"
+    cs.write_junit(r, xml, "x")
+    root = ET.parse(xml).getroot()
+    assert root.get("failures") == "0" and "sysfs_warn_dup" in ET.tostring(root, encoding="unicode")
+    assert cs.main([str(c), "--allow", ""]) == 1
+    assert cs.main([str(c), "--allow", "", "--warn-report-only"]) == 0
+
+
+@pytest.mark.parametrize("name", ["x86 6.13 BUG unable", "kasan", "soft lockup", "lockdep circular",
+                                  "ubsan", "slub debug", "generic BUG", "init sigsegv"])
+def test_warn_report_only_keeps_the_rest_fatal(tmp_path, name):
+    _scan(tmp_path, SYNTH[name][0], [], "x86_64", "6.13")
+    r = cs.scan_console(tmp_path / "console.log", [], "x86_64", "6.13", warn_report_only=True)
+    assert r["summary"]["unallowed"] >= 1 and r["summary"]["report_only"] == 0
+
+
+def test_warn_report_only_keeps_other_taint_fatal(tmp_path):
+    # D (an oops) next to W: W is report-only, D still fails the run
+    c = tmp_path / "console.log"
+    c.write_text("test_target kernel taint mask: %d\n" % (1 << 7 | 1 << 9 | 1 << 12))
+    r = cs.scan_console(c, [], warn_report_only=True)
+    assert [(s["flag"], bool(s.get("report_only"))) for s in r["splats"]] == [("D", False), ("W", True)]
+    assert r["summary"]["unallowed"] == 1 and r["summary"]["kinds"] == ["taint"]
+
+
+# ---- ConsoleWatch: stop a run whose guest is wedged after a crash
+
+CRASH = SYNTH["x86 6.13 BUG unable"][0]
+BOOT = k("Linux version 6.13.0", "Run /init as init process") + "\nRunning test a.sh\n/tests/a.sh PASS\n"
+
+
+def _feed(watch, steps, after=300):
+    """steps: (seconds since start, console text). Returns the first time
+    watch.wedged() fires, polling every 2 s up to the last step + ``after``."""
+    steps = list(steps)
+    t, text = 0.0, ""
+    end = steps[-1][0] + after
+    while t <= end:
+        while steps and steps[0][0] <= t:
+            text = steps.pop(0)[1]
+        watch.update(text, t)
+        if watch.wedged(t):
+            return t
+        t += 2
+    return None
+
+
+def test_watch_crash_then_silence_stops():
+    w = cs.ConsoleWatch(quiet=120)
+    fired = _feed(w, [(0, BOOT), (30, BOOT + CRASH)])
+    assert fired is not None and 150 <= fired <= 154
+    assert w.crash["kind"] == "crash"
+    line = cs.describe_wedge(w.crash, w.quiet)
+    assert line.startswith("guest wedged after crash splat during test a.sh")
+    assert "unable to handle page fault" in line and "quiet for 120 s" in line
+
+
+def test_watch_crash_then_output_does_not_stop():
+    # Output keeps coming after the crash: the guest is alive, never stop.
+    steps = [(0, BOOT), (30, BOOT + CRASH)]
+    text = BOOT + CRASH
+    for t in range(60, 1200, 60):
+        text += f"\nRunning test t{t}.sh\n/tests/t{t}.sh PASS"
+        steps.append((t, text))
+    w = cs.ConsoleWatch(quiet=120)
+    assert _feed(w, steps, after=0) is None and w.crash["kind"] == "crash"
+    # ...nor when it then ends normally, however long penguin's own shutdown
+    # keeps the console quiet
+    w = cs.ConsoleWatch(quiet=120)
+    assert _feed(w, steps[:-1] + [(steps[-1][0], text + END)], after=600) is None
+    # ...but once that output stops, the quiet period runs from the last line
+    w = cs.ConsoleWatch(quiet=120)
+    fired = _feed(w, steps)
+    assert fired is not None and 1140 + 120 <= fired <= 1140 + 124
+
+
+def test_watch_crash_then_output_resets_quiet_period():
+    w = cs.ConsoleWatch(quiet=120)
+    for t, text in [(0, BOOT + CRASH), (100, BOOT + CRASH + "\nmore"), (200, BOOT + CRASH + "\nmore\nmore")]:
+        w.update(text, t)
+        assert not w.wedged(t)
+    assert not w.wedged(319) and w.wedged(320)
+
+
+def test_watch_no_crash_never_stops():
+    # A slow, silent guest (no splat, or only report-level ones) is never stopped.
+    for text in [BOOT, BOOT + SYNTH["warn only"][0], BOOT + SYNTH["lockdep circular"][0],
+                 BOOT + SYNTH["ubsan"][0], SYNTH["FP end-of-run dump"][0], WARN_AND_TAINT]:
+        w = cs.ConsoleWatch(quiet=120)
+        assert _feed(w, [(0, text)]) is None, text
+
+
+def test_watch_normal_end_never_stops():
+    w = cs.ConsoleWatch(quiet=1)
+    assert _feed(w, [(0, BOOT + END)]) is None
+
+
+@pytest.mark.parametrize("name", ["kasan", "soft lockup", "hung task", "non-end panic", "init sigsegv",
+                                  "slub debug", "generic BUG", "arm unable to handle"])
+def test_watch_crash_class_kinds(name):
+    w = cs.ConsoleWatch(quiet=60)
+    assert _feed(w, [(0, BOOT + SYNTH[name][0])]) is not None
+
+
+def test_watch_respects_the_allowlist(tmp_path):
+    allow = _allow(tmp_path, '- kind: crash\n  match: "unable to handle page fault"\n  reason: test\n')
+    assert _feed(cs.ConsoleWatch(60, allow, "x86_64", "6.13"), [(0, BOOT + CRASH)]) is None
+    assert _feed(cs.ConsoleWatch(60, allow, "x86_64", "6.13"),
+                 [(0, BOOT + CRASH + "\n" + SYNTH["kasan"][0])]) is not None
+
+
+def test_wedge_in_reports(tmp_path):
+    r = _scan(tmp_path, BOOT + CRASH, [], "x86_64", "6.13")
+    w = cs.ConsoleWatch(quiet=120)
+    w.update(BOOT + CRASH, 0)
+    r["summary"]["wedged"] = cs.describe_wedge(w.wedged(120), 120)
+    assert "guest wedged after crash" in cs.format_text(r, "x")
+    assert "**guest wedged after crash" in cs.format_markdown(r, "x")
+    xml = tmp_path / "console_scan.xml"
+    cs.write_junit(r, xml, "x")
+    total = ET.parse(xml).getroot().find("testcase")
+    assert "guest wedged after crash" in total.find("failure").get("message")
+
+
+# ---- test.py's watcher thread: runs `penguin down` on a wedge, and only then
+
+@pytest.fixture
+def ttpy(monkeypatch):
+    pytest.importorskip("click")
+    monkeypatch.syspath_prepend(str(TT))
+    spec = importlib.util.spec_from_file_location("test_target_test_py", TT / "test.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class FakeProc:
+    """A run that lasts until stopped, or until `life` polls have passed."""
+
+    def __init__(self, life=None):
+        self.life = life
+        self.polls = 0
+        self.stopped = False
+
+    def poll(self):
+        self.polls += 1
+        if self.stopped or (self.life is not None and self.polls > self.life):
+            return 1
+        return None
+
+
+def _run_watcher(ttpy, monkeypatch, tmp_path, console_steps, life=None):
+    """Drive _watch_console with a fake clock (2 s per poll) and a console
+    that changes as console_steps says ({poll number: text})."""
+    run = tmp_path / "results" / "1"
+    run.mkdir(parents=True)
+    console = run / "console.log"
+    clock = {"t": 0.0, "n": 0}
+    proc = FakeProc(life)
+    downs = []
+
+    def sleep(s):
+        clock["t"] += s
+        clock["n"] += 1
+        if clock["n"] in console_steps:
+            console.write_text(console_steps[clock["n"]])
+
+    def stop(p, name):
+        downs.append((name, clock["t"]))
+        p.stopped = True
+
+    monkeypatch.setattr(ttpy.time, "sleep", sleep)
+    monkeypatch.setattr(ttpy.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(ttpy, "latest_results", lambda: run)
+    monkeypatch.setattr(ttpy, "_stop_run", stop)
+    wedge = []
+    ttpy._watch_console(proc, tmp_path / "results" / "0", cs.ConsoleWatch(quiet=120), "test_target", wedge)
+    return downs, wedge
+
+
+def test_watcher_stops_wedged_run(ttpy, monkeypatch, tmp_path):
+    downs, wedge = _run_watcher(ttpy, monkeypatch, tmp_path, {1: BOOT, 10: BOOT + CRASH})
+    assert len(downs) == 1 and downs[0][0] == "test_target"
+    assert 20 + 120 <= downs[0][1] <= 20 + 124
+    assert wedge and wedge[0].startswith("guest wedged after crash")
+
+
+def test_watcher_leaves_live_runs_alone(ttpy, monkeypatch, tmp_path):
+    # crash then steady output, and a slow run with no crash: never stopped
+    steps = {1: BOOT, 10: BOOT + CRASH}
+    for n in range(20, 600, 20):
+        steps[n] = steps[max(steps)] + f"\nline {n}"
+    assert _run_watcher(ttpy, monkeypatch, tmp_path, steps, life=600) == ([], [])
+    assert _run_watcher(ttpy, monkeypatch, tmp_path / "b", {1: BOOT}, life=600) == ([], [])
+
+
+def test_stop_run_sends_sigterm_to_the_named_container(ttpy, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ttpy.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+
+    class P:
+        def wait(self, timeout=None):
+            return 1
+
+    monkeypatch.delenv("PENGUIN_NAME_SUFFIX", raising=False)
+    ttpy._stop_run(P(), "test_target")
+    monkeypatch.setenv("PENGUIN_NAME_SUFFIX", "pod7")
+    ttpy._stop_run(P(), "test_target")
+    assert calls == [["docker", "stop", "-t", "60", "test_target"],
+                     ["docker", "stop", "-t", "60", "test_target-pod7"]]
