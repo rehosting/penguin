@@ -249,6 +249,10 @@ class Mem(Plugin):
                 ok = yield PortalCmd(hop.HYPER_OP_WRITE, addr, total_len, pid, data)
                 if ok is False:
                     written = 0
+        elif not direct and defer:
+            # Queued whole: the portal splits it into regions, or hands it
+            # over in the guest's bounce buffer in one go.
+            self._deferred.append((addr, bytes(view)))
         else:
             # Multi-chunk write
             num_chunks = (total_len + rsize - 1) // rsize
@@ -310,8 +314,12 @@ class Mem(Plugin):
         if q:
             pending = q[:]
             del q[:]
+            rsize = self._get_rsize()
             for a, d in pending:
-                yield PortalCmd(hop.HYPER_OP_WRITE, a, len(d), None, d)
+                # A large write is queued whole; send it a region at a time.
+                for off in range(0, max(len(d), 1), rsize):
+                    chunk = d[off:off + rsize]
+                    yield PortalCmd(hop.HYPER_OP_WRITE, a + off, len(chunk), None, chunk)
 
     def write_bytes_panda(self, cpu, addr: Union[int, Ptr], data: bytes) -> None:
         '''

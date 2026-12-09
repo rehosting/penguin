@@ -82,6 +82,16 @@ def test_user_write_is_queued_while_the_portal_defers(tmp_path, igloo_ko_isf):
     assert m._deferred == [(USER, b"ab")] and m.direct == []
 
 
+def test_large_user_write_is_queued_whole_while_the_portal_defers(tmp_path, igloo_ko_isf):
+    # The portal splits it, or hands it over in the guest's bounce buffer.
+    m, _ = _load(tmp_path, igloo_ko_isf)
+    m._deferred = []
+    data = bytes(range(256)) * 40
+    cmds, n = _drive(m.write_bytes(USER, data))
+    assert (cmds, n) == ([], len(data))
+    assert m._deferred == [(USER, data)] and m.direct == []
+
+
 def test_write_with_an_explicit_pid_is_not_queued(tmp_path, igloo_ko_isf):
     m, hop = _load(tmp_path, igloo_ko_isf)
     m._deferred = []
@@ -100,3 +110,15 @@ def test_a_read_sends_the_queue_first(tmp_path, igloo_ko_isf):
         (hop.HYPER_OP_READ, USER),
     ]
     assert m._deferred == []
+
+
+def test_a_read_sends_a_large_queued_write_a_region_at_a_time(tmp_path, igloo_ko_isf):
+    m, hop = _load(tmp_path, igloo_ko_isf)
+    data = bytes(range(256)) * 40  # 10240 bytes, three regions
+    m._deferred = [(USER, data)]
+    m.try_panda = False
+    cmds, _ = _drive(m.read_bytes(USER, 2), [None, None, None, b"ab"])
+    writes = [c for c in cmds if c.op == hop.HYPER_OP_WRITE]
+    assert [c.addr for c in writes] == [USER, USER + 4072, USER + 8144]
+    assert all(c.size <= 4072 for c in writes) and b"".join(c.data for c in writes) == data
+    assert cmds[-1].op == hop.HYPER_OP_READ
