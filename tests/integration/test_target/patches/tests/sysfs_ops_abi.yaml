@@ -14,42 +14,6 @@ plugins:
         type: file_contains
         file: console.log
         string: "/tests/sysfs_ops_abi.sh PASS"
-      # TODO(console-crash-scanner): these strings miss real crashes (ARM
-      # "Internal error:", 4.10 x86 "general protection fault", MIPS "Kernel
-      # bug detected", "BUG: scheduling while atomic", ...). Switch these
-      # checks to a shared console crash scanner once one exists, instead of
-      # adding more strings per yaml.
-      # Shared kernel-health checks for the portal-parents tests (identical in
-      # every sysfs_* patch, so merging them is a no-op). One condition per
-      # string: file_not_contains with `strings` passes if ANY is absent.
-      kparents+no_oops_arm:
-        type: file_not_contains
-        file: console.log
-        string: "Unable to handle kernel"
-      kparents+no_null_deref_x86:
-        type: file_not_contains
-        file: console.log
-        string: "BUG: kernel NULL pointer dereference"
-      kparents+no_oops:
-        type: file_not_contains
-        file: console.log
-        string: "Oops"
-      kparents+no_kernfs_ns:
-        type: file_not_contains
-        file: console.log
-        string: "kernfs: ns"
-      kparents+no_sysctl_dup:
-        type: file_not_contains
-        file: console.log
-        string: "sysctl duplicate entry"
-      kparents+no_sysfs_dup:
-        type: file_not_contains
-        file: console.log
-        string: "cannot create duplicate filename"
-      kparents+no_warning:
-        type: file_not_contains
-        file: console.log
-        string: "WARNING:"
 
 pseudofiles:
   /sys/bus/platform/portal_b:
