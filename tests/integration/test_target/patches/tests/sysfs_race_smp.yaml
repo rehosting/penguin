@@ -21,9 +21,7 @@
 # portal kills the task holding the portal mutex, and every later op hangs),
 # and a control bridge added after the churn gets all its files (the portal
 # still works and still hears netdev events).
-# TODO(console-crash-scanner): kernel splats are caught by the shared
-# kparents+* string checks below. Replace them with the central console crash
-# scanner once one exists; don't add more strings here.
+# Kernel splats are caught by test.py's console scan (console_scan.py).
 core:
   smp: 2
 plugins:
@@ -33,34 +31,6 @@ plugins:
         type: file_contains
         file: console.log
         string: "/tests/sysfs_race_smp.sh PASS"
-      kparents+no_oops_arm:
-        type: file_not_contains
-        file: console.log
-        string: "Unable to handle kernel"
-      kparents+no_null_deref_x86:
-        type: file_not_contains
-        file: console.log
-        string: "BUG: kernel NULL pointer dereference"
-      kparents+no_oops:
-        type: file_not_contains
-        file: console.log
-        string: "Oops"
-      kparents+no_kernfs_ns:
-        type: file_not_contains
-        file: console.log
-        string: "kernfs: ns"
-      kparents+no_sysctl_dup:
-        type: file_not_contains
-        file: console.log
-        string: "sysctl duplicate entry"
-      kparents+no_sysfs_dup:
-        type: file_not_contains
-        file: console.log
-        string: "cannot create duplicate filename"
-      kparents+no_warning:
-        type: file_not_contains
-        file: console.log
-        string: "WARNING:"
 
 pseudofiles:
   /sys/class/net/br71/kp_a:
