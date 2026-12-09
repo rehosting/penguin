@@ -1038,8 +1038,18 @@ penguin_run() {
         stop_timeout=$(penguin_stop_timeout) || exit 2
         local all_dangling=false
         for ((i=1; i<${#cmd[@]}; i++)); do
-            [ "${cmd[$i]}" = "--all-dangling" ] && all_dangling=true
+            case "${cmd[$i]}" in
+                --all-dangling) all_dangling=true ;;
+                -*)
+                    echo "${BOLD}ERROR:${RESET} unknown option for down: ${cmd[$i]} (known: --all-dangling)" >&2
+                    exit 2 ;;
+            esac
         done
+        # The same CI suffix `run` appends to --name (see above), so
+        # `--name X down` finds the container `--name X run` started.
+        if [ -n "$down_name" ] && [ -n "${PENGUIN_NAME_SUFFIX:-}" ]; then
+            down_name="${down_name}-${PENGUIN_NAME_SUFFIX}"
+        fi
 
         # If no --name, resolve via the penguin.root label of the target dir.
         # Target dir is a path arg if given, else cwd. Include stopped containers

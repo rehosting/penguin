@@ -1039,6 +1039,30 @@ def test_down_all_dangling_is_the_explicit_sweep(tmp_path):
     assert "Reaped 2 dangling penguin network(s)." in out
 
 
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_name_gets_the_ci_name_suffix(tmp_path):
+    # Review: run, compose, guest_cmd and shell append PENGUIN_NAME_SUFFIX to
+    # --name, but down did not, so `--name X down` missed the container.
+    state = {"containers": {"proj-ctr-pod7": [], "proj-ctr": []}, "networks": {}}
+    after, out = _down(tmp_path, state, "--name", "proj-ctr", "down", PENGUIN_NAME_SUFFIX="pod7")
+    assert list(after["containers"]) == ["proj-ctr"]
+    assert "Removed container: proj-ctr-pod7" in out
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_rejects_an_unknown_option(tmp_path):
+    # Review: a typo such as --all-danglin was silently ignored.
+    import json
+    state = {"containers": {"proj-ctr": []}, "networks": {}}
+    with pytest.raises(AssertionError, match="unknown option for down: --all-danglin"):
+        _down(tmp_path, state, "--name", "proj-ctr", "down", "--all-danglin")
+    after = json.loads((tmp_path / "bin" / "fake-engine.json").read_text())
+    assert list(after["containers"]) == ["proj-ctr"]
+    assert after["log"] == []
+
+
 # A stand-in for `penguin run` typed into a shell session: on SIGTERM it takes
 # a moment to write its final results, then exits.
 SESSION_RUN = r"""
