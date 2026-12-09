@@ -100,7 +100,7 @@
   # is the first release built against linux_builder v4.0.4 (46f2f2c); every
   # earlier one records v4.0.1. The two pins move together.
   inputs.igloo-driver = {
-    url = "https://github.com/rehosting/igloo_driver/releases/download/v0.0.104/igloo_driver.tar.gz";
+    url = "https://github.com/rehosting/igloo_driver/releases/download/v0.0.105/igloo_driver.tar.gz";
     flake = false;
   };
   # v0.0.25 is the slimmed penguin-tools: it no longer ships the forked guest
