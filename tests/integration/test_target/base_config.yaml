@@ -14,6 +14,13 @@ core:
   # netbinds always reports (so the gdbserver bind check still passes) and shell
   # coverage self-gates in busybox via IGLOO_NO_SHELL_COV.
   analysis_scope: firmware
+  # Print every kernel message on the console, so console_scan.py sees the
+  # KERN_WARNING reports (WARN(), lockdep, "suspicious RCU usage") that
+  # `quiet` (console_loglevel 4) hides. This must not depend on which test
+  # patches are applied: `test.py -t` drops all of them. ignore_loglevel also
+  # holds if something in the guest lowers /proc/sys/kernel/printk.
+  kernel_quiet: false
+  kernel_cmdline_append: ignore_loglevel
 
 env:
   igloo_init: /run_tests.sh
