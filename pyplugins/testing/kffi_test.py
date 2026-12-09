@@ -18,6 +18,32 @@ CALLBACK_ARGS = [
 ]
 
 
+# igloo_test_call_cb's callback arguments (struct igloo_cb_vals): int, u64,
+# int, int, u64, int, u64, int, int, int, int, u64. On a 32-bit kernel that is
+# 18 argument words (pads in front of b and g), so the trampoline's host reads
+# stack words past the sixteenth.
+CB12_VALS = {
+    "a": -7, "b": 0x0123456789abcdef, "c": 0x7fffffff, "d": -0x80000000,
+    "e": 0xfedcba9876543210, "f": 12345, "g": 0x8000000000000001, "h": -1,
+    "i": 9, "j": 10, "k": 11, "l": 0x1122334455667788,
+}
+CB12_RET = 0xa5a5a5a55a5a5a5a
+
+# igloo_test_mixed16(int, u64, int, int, u64, int, u64, int, u64): 16 words on
+# arm and mips o32 (pads at words 1, 9 and 13).
+MIXED16_ARGS = [-3, 0x1111111122222222, 0x7ffffff0, -0x12345678, 0x5555555566666666,
+                6, 0x7777777788888888, -8, 0x99999999aaaaaaaa]
+
+# The port the guest's IPv6 listener holds while the host calls inet6_lookup.
+INET6_PORT = 8431
+M64 = 0xFFFFFFFFFFFFFFFF
+
+
+def _s32(v):
+    v &= 0xFFFFFFFF
+    return v - (1 << 32) if v & 0x80000000 else v
+
+
 class KFFITest(Plugin):
     def __init__(self):
         self.outdir = self.get_arg("outdir")
@@ -41,6 +67,122 @@ class KFFITest(Plugin):
         with open(join(self.outdir, "kffi_test.txt"), "a") as f:
             f.write("Callback called with expected values!\n")
         return 42
+
+    def callback16(self, pt_regs, a0, a1, a2, a3, a4, a5, a6, a7,
+                   a8, a9, a10, a11, a12, a13, a14, a15):
+        # (named parameters: kffi reads as many arguments as the callback takes)
+        args = [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15]
+        want = [0x100 + i for i in range(16)]
+        got = [a & 0xFFFFFFFF if a is not None else None for a in args]
+        if got != want:
+            raise ValueError(f"callback16: expected {want}, got {got}")
+        self.write_result("16-word trampoline call passed")
+        return 42
+
+    def callback12(self, pt_regs, a, b, c, d, e, f, g, h, i, j, k, last):
+        got = dict(a=a, b=b, c=c, d=d, e=e, f=f, g=g, h=h, i=i, j=j, k=k, l=last)
+        for name, want in CB12_VALS.items():
+            mask = M64 if name in ("b", "e", "g", "l") else 0xFFFFFFFF
+            if got[name] is None or (got[name] & mask) != (want & mask):
+                raise ValueError(f"callback12: {name} expected {want:#x}, got {got[name]!r}")
+        self.write_result("12-argument typed callback passed")
+        return CB12_RET
+
+    def write_result(self, line):
+        with open(join(self.outdir, "kffi_test.txt"), "a") as f:
+            f.write(line + "\n")
+
+    def wide_tests(self):
+        """More than eight argument words, both directions. A driver in word
+        mode (PORTAL_FFI_MAX_WORDS) takes up to 16 words on kffi.call, and one
+        with PORTAL_TRAMP_STACK_ARGS any number on a callback; with an older
+        driver, check that kffi refuses what it cannot pass."""
+        word_mode = kffi._ffi_max_words() is not None
+        stack_args = kffi._tramp_stack_args()
+
+        # A real variadic kernel function: 11 ints and a u64 after buf, size
+        # and fmt are 16 words on a 32-bit kernel, the u64 pair at words 14-15.
+        buf = yield from kffi.kmalloc(128)
+        ints = [0x10 + i for i in range(11)]
+        big = 0x123456789a
+        fmt = " ".join(["%x"] * 11) + " %llx"
+        if word_mode:
+            n = yield from kffi.call("snprintf", buf, 128, fmt, *ints, big)
+            text = yield from mem.read_str(buf)
+            want = " ".join(f"{x:x}" for x in ints) + f" {big:x}"
+            assert text == want, f"snprintf wrote {text!r}, expected {want!r}"
+            assert n == len(want), f"snprintf returned {n}, expected {len(want)}"
+        else:
+            try:
+                yield from kffi.call("snprintf", buf, 128, fmt, *ints, big)
+                assert False, "an 8-argument driver accepted a 15-argument call"
+            except ValueError:
+                pass
+        yield from kffi.kfree(buf)
+
+        if word_mode:
+            # Driver functions whose arguments the compiler decodes.
+            args16 = [1, -2, 3, 0x10000, -0x7fffffff, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0x7fff0000]
+            val = yield from kffi.call("igloo_test_function16", *args16)
+            assert val == _s32(sum(args16)), f"igloo_test_function16: {val} != {_s32(sum(args16))}"
+
+            val = yield from kffi.call("igloo_test_mixed16", *MIXED16_ARGS)
+            want = sum((k + 1) * v for k, v in enumerate(MIXED16_ARGS)) & M64
+            assert val == want, f"igloo_test_mixed16: {val:#x} != {want:#x}"
+
+        if stack_args:
+            # The kernel side of a wide callback: the driver calls a trampoline
+            # with 12 typed arguments.
+            fn = kffi.ffi.get_function("igloo_test_call_cb")
+            assert fn is not None, "no signature for igloo_test_call_cb in igloo.ko's ISF"
+            cb_type = fn.parameters[0].type_info
+            tramp = yield from kffi.callback(self.callback12, func_type=cb_type)
+            vals = kffi.new("struct igloo_cb_vals", {k: v & (M64 if k in "begl" else 0xFFFFFFFF)
+                                                     for k, v in CB12_VALS.items()})
+            ret = yield from kffi.call("igloo_test_call_cb", tramp, vals)
+            assert ret == CB12_RET, f"igloo_test_call_cb returned {ret!r}, expected {CB12_RET:#x}"
+
+        if stack_args and word_mode:
+            # Both ends ours: kffi.call a trampoline with 16 words.
+            tramp = yield from kffi.callback(self.callback16)
+            ret = yield from kffi.call(tramp, *[0x100 + i for i in range(16)])
+            assert ret == 42, f"16-word trampoline call returned {ret}"
+        elif not stack_args:
+            try:
+                yield from kffi.callback(self.callback16)
+                assert False, "an 8-word driver accepted a 16-word callback"
+            except ValueError:
+                pass
+
+        mode = "word mode" if word_mode and stack_args else "8-word driver fallback"
+        self.write_result(f"Wide kffi tests passed ({mode})")
+
+    @syscalls.syscall("on_sys_ioctl_return", arg_filters=[0x14, 0x15, 0x17])
+    def test_inet6_lookup(self, regs, proto, syscall, fd, op, arg):
+        """A real named function of nine parameters (the last four on the stack
+        on x86_64 and 32-bit arm/mips): find the guest's listener on
+        [::1]:INET6_PORT. A wrong daddr or dport -- stack words -- finds none."""
+        if kffi._ffi_max_words() is None:
+            try:
+                yield from kffi.call("inet6_lookup", 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                assert False, "an 8-argument driver accepted a 9-argument call"
+            except ValueError:
+                pass
+            self.write_result("inet6_lookup: ok (refused by the 8-argument driver)")
+            return
+        init_net = kffi.get_function_address("init_net")
+        hashinfo = kffi.get_function_address("tcp_hashinfo")
+        assert init_net and hashinfo, f"init_net {init_net}, tcp_hashinfo {hashinfo}"
+        be = getattr(self.panda, "endianness", "little") == "big"
+        dport = INET6_PORT if be else ((INET6_PORT & 0xff) << 8) | (INET6_PORT >> 8)
+        any_addr = b"\x00" * 16
+        loopback = b"\x00" * 15 + b"\x01"
+        sk = yield from kffi.call("inet6_lookup", init_net, hashinfo, 0, 0,
+                                  any_addr, 0, loopback, dport, 0)
+        sk = getattr(sk, "address", sk)
+        assert sk, "inet6_lookup found no listener on [::1]:%d" % INET6_PORT
+        yield from kffi.call("sock_gen_put", sk)
+        self.write_result("inet6_lookup: ok (found the listener)")
 
     @syscalls.syscall("on_sys_ioctl_return", arg_filters=[0x14, 0x15, 0x16])
     def test_kffi(self, regs, proto, syscall, fd, op, arg):
@@ -182,6 +324,8 @@ class KFFITest(Plugin):
 
         with open(join(self.outdir, "kffi_test.txt"), "a") as f:
             f.write(f"Calling program is {exe_path}\n")
+
+        yield from self.wide_tests()
 
         self.logger.info("All KFFI & DWARFFI tests passed successfully!")
         # we've commented this out for now since it needs to be updated for 4.10

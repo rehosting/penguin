@@ -20,6 +20,16 @@ plugins:
         type: file_contains
         file: kffi_test.txt
         string: "Calling program is /igloo/utils/send_syscall"
+      # More than eight argument words both ways (word mode), or the refusals
+      # of a driver that predates it.
+      kffi+wide:
+        type: file_contains
+        file: kffi_test.txt
+        string: "Wide kffi tests passed"
+      kffi+inet6_lookup:
+        type: file_contains
+        file: kffi_test.txt
+        string: "inet6_lookup: ok"
 
 static_files:
   /tests/kffi_test.sh:
@@ -30,4 +40,18 @@ static_files:
       # Test standard network interface ioctl
       /igloo/utils/send_syscall ioctl 0x14 0x15 0x16
       exit 0
+    mode: 73
+  /tests/kffi_inet6_test.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/python3
+      # Hold an IPv6 listener while the host's kffi test calls inet6_lookup
+      # (it runs on the return of this ioctl).
+      import socket
+      import subprocess
+      s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+      s.bind(("::1", 8431))
+      s.listen(1)
+      subprocess.call(["/igloo/utils/send_syscall", "ioctl", "0x14", "0x15", "0x17"])
+      s.close()
     mode: 73
