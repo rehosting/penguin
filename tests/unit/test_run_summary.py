@@ -369,3 +369,37 @@ def test_init_exit_false_when_console_read_and_null_when_not(tmp_path):
     assert summary["init_exit"] is False
     summary = build_run_summary(str(tmp_path), SCORES, have_console=False)
     assert summary["init_exit"] is None
+
+
+# igloo_driver's ratelimited warnings for portal calls it dropped (no region
+# page). Each carries the running total; the last ones may be suppressed.
+CONSOLE_WITH_DROPS = """\
+[    1.000000] igloo: loaded
+[   12.345678] igloo: portal call proc_exit (0x133c) dropped: no region page (per-CPU slots in use, GFP_ATOMIC failed); 1 dropped so far
+[   12.345700] igloo: portal call kprobe_enter (0x6903) dropped: no region page (per-CPU slots in use, GFP_ATOMIC failed); 2 dropped so far
+[   13.000000] portal_warn: 40 callbacks suppressed
+[   19.100000] igloo: portal call syscall_enter (0x1338) dropped: no region page (GFP_KERNEL failed); 57 dropped so far
+"""
+
+
+def test_portal_drops_from_console(tmp_path):
+    (tmp_path / "console.log").write_text(CONSOLE_WITH_DROPS)
+    summary = build_run_summary(str(tmp_path), SCORES)
+    assert summary["portal_dropped"] == 57
+
+
+def test_portal_drops_zero_when_console_has_none(tmp_path):
+    (tmp_path / "console.log").write_text("[    1.000000] igloo: loaded\n")
+    summary = build_run_summary(str(tmp_path), SCORES)
+    assert summary["portal_dropped"] == 0
+
+
+def test_portal_drops_null_without_console(tmp_path):
+    summary = build_run_summary(str(tmp_path), SCORES)
+    assert summary["portal_dropped"] is None
+
+
+def test_portal_drops_null_when_scored_without_console(tmp_path):
+    (tmp_path / "console.log").write_text(CONSOLE_WITH_DROPS)
+    summary = build_run_summary(str(tmp_path), SCORES, have_console=False)
+    assert summary["portal_dropped"] is None
