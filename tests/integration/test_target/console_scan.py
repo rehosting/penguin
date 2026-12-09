@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Kernel console crash scanner for test_target.
 
-    console_scan.py [--allow FILE] [--arch ARCH] [--kernel VER] [--taint-ok FLAGS] [--json]
-                    <console.log>...
+    console_scan.py [--allow FILE] [--arch ARCH] [--kernel VER] [--taint-ok FLAGS]
+                    [--warn-report-only] [--json] <console.log>...
 
 test.py runs this on results/latest/console.log after every guest. The run
 fails if the console holds any kernel crash or warning that the allowlist
@@ -67,8 +67,19 @@ A report that taints the kernel (a WARN sets W, an oops D) also fails the
 run through its taint flag, so allowing it takes a second entry for that
 flag: `kind: taint`, `match: "kernel taint W:"`.
 
-Exit status of the CLI: 0 clean (or every splat allowed), 1 at least one
-splat not allowed, 2 usage error.
+Warnings as report-only (--warn-report-only, test.py's flag of the same
+name): splats of kind "warn" and the taint flag W (which only a warning sets)
+are still listed in every report, marked "report only", but do not fail the
+run. Every other kind stays fatal. Penguin's own CI passes it; the driver CI
+does not, so a new WARN in igloo_driver still fails there.
+
+Wedged guests (ConsoleWatch, used by test.py while the guest runs): after a
+crash-class splat (WEDGE_KINDS) the run is stopped once the console has been
+quiet for a while. A run with no crash-class splat is never stopped, however
+slow or quiet it is.
+
+Exit status of the CLI: 0 clean (or every splat allowed or report-only), 1 at
+least one splat that fails the run, 2 usage error.
 """
 import argparse
 import json
@@ -141,6 +152,16 @@ SIGS = [
     ("warn", re.compile(r"WARNING: |WARNING:$|kernfs: ns required|sysctl duplicate entry|"
                         r"cannot create duplicate filename|------------\[ cut here \]------------")),
 ]
+# Kinds that usually leave the guest dead or stuck. ConsoleWatch stops a run
+# whose console goes quiet after one of these. "warn", "ubsan" and "locking"
+# reports let the kernel carry on, so they never stop a run.
+WEDGE_KINDS = frozenset({"panic", "init-death", "crash", "bug", "kasan", "memory", "stall"})
+# Splat kinds --warn-report-only reports without failing, and the taint flag
+# that only a warning sets.
+WARN_KINDS = frozenset({"warn"})
+WARN_TAINT_FLAGS = frozenset({"W"})
+DEFAULT_WEDGE_QUIET = 120.0
+
 # do_ade (MIPS address error) is only a frame name; count it only on its own.
 DO_ADE = re.compile(r"\bdo_ade\b")
 WHERE = re.compile(r"(PC is at \S+|pc : \S+|RIP: [0-9a-f]+:\S+|RIP: \S+|epc\s*:\s*\S+(\s+\S+)?|"
@@ -304,8 +325,8 @@ def scan_text(text, taint_ok=DEFAULT_TAINT_OK):
             bit = next((b for b, (lt, _) in TAINT_FLAGS.items() if lt == f), None)
             desc = TAINT_FLAGS[bit][1] if bit is not None else "unknown taint bit"
             text = f"kernel taint {f}: {desc} (/proc/sys/kernel/tainted={taint}, flags {flags})"
-            out.append({"kind": "taint", "line": taint_line, "test": "end-of-run", "text": text,
-                        "also": [], "body": [text], "severity": SEVERITY["taint"]})
+            out.append({"kind": "taint", "flag": f, "line": taint_line, "test": "end-of-run",
+                        "text": text, "also": [], "body": [text], "severity": SEVERITY["taint"]})
     summary = {"normal_end": normal_end, "init_exit": init_exit,
                "tests_seen": tests_seen, "last_test": ctx, "lines": len(lines),
                "taint": taint, "taint_flags": flags, "taint_ok": taint_ok}
@@ -365,8 +386,26 @@ def _allowed_by(s, allow, arch, kernel):
     return None
 
 
-def scan_console(path, allow=(), arch=None, kernel=None, taint_ok=DEFAULT_TAINT_OK):
-    """Scan one console.log. Returns a dict: summary + splats (each marked allowed or not)."""
+def is_warn_class(s):
+    """True for a splat --warn-report-only does not fail on: a WARN, or the
+    taint flag W."""
+    return s["kind"] in WARN_KINDS or (s["kind"] == "taint" and s.get("flag") in WARN_TAINT_FLAGS)
+
+
+def fails_run(s):
+    """True if this splat fails the run (not allowed, not report-only)."""
+    return not s["allowed"] and not s.get("report_only")
+
+
+def scan_console(path, allow=(), arch=None, kernel=None, taint_ok=DEFAULT_TAINT_OK,
+                 warn_report_only=False):
+    """Scan one console.log. Returns a dict: summary + splats.
+
+    Each splat is marked ``allowed`` (by the allowlist) and, with
+    ``warn_report_only``, a warning that is not allowed is marked
+    ``report_only``. ``summary["unallowed"]`` counts only the splats that fail
+    the run; ``summary["report_only"]`` counts the rest that are not allowed.
+    """
     p = Path(path)
     splats, summary = scan_text(p.read_text(errors="replace"), taint_ok)
     for s in splats:
@@ -374,13 +413,67 @@ def scan_console(path, allow=(), arch=None, kernel=None, taint_ok=DEFAULT_TAINT_
         s["allowed"] = e is not None
         if e is not None:
             s["allowed_reason"] = e["reason"]
+        elif warn_report_only and is_warn_class(s):
+            s["report_only"] = True
     summary.update({
         "console": str(p), "arch": arch, "kernel": kernel,
+        "warn_report_only": warn_report_only,
         "splats": len(splats),
-        "unallowed": sum(1 for s in splats if not s["allowed"]),
-        "kinds": sorted({s["kind"] for s in splats}),
+        "unallowed": sum(1 for s in splats if fails_run(s)),
+        "report_only": sum(1 for s in splats if s.get("report_only")),
+        "kinds": sorted({s["kind"] for s in splats if fails_run(s)}),
     })
     return {"summary": summary, "splats": splats}
+
+
+class ConsoleWatch:
+    """Spot a wedged guest from its console while it runs.
+
+    Call ``update(text, now)`` with the whole console so far, then
+    ``wedged(now)``. The guest counts as wedged once the console holds a
+    crash-class splat (WEDGE_KINDS, not covered by the allowlist) and then has
+    not grown for ``quiet`` seconds. Any new console output restarts the quiet
+    period. With no crash-class splat, ``wedged`` is always None, and so it is
+    once the normal end of the run is on the console (penguin may then spend a
+    while on its own shutdown with a quiet console).
+    """
+
+    def __init__(self, quiet=DEFAULT_WEDGE_QUIET, allow=(), arch=None, kernel=None):
+        self.quiet = quiet
+        self.allow = allow
+        self.arch = arch
+        self.kernel = kernel
+        self.size = None
+        self.last_change = None
+        self.crash = None
+        self.ended = False
+
+    def update(self, text, now):
+        if self.size is not None and len(text) == self.size:
+            return
+        self.size = len(text)
+        self.last_change = now
+        if NORMAL_END.search(text):
+            self.ended = True
+        if self.crash is None:
+            # The taint flags only appear at the end of the run; skip them.
+            splats, _ = scan_text(text, taint_ok="")
+            for s in splats:
+                if s["kind"] in WEDGE_KINDS and not _allowed_by(s, self.allow, self.arch, self.kernel):
+                    self.crash = s
+                    break
+
+    def wedged(self, now):
+        """The crash-class splat the guest is wedged after, or None."""
+        if self.crash is None or self.ended or now - self.last_change < self.quiet:
+            return None
+        return self.crash
+
+
+def describe_wedge(s, quiet):
+    """One line for a wedged run, e.g. for logs and the scan report."""
+    return (f"guest wedged after {s['kind']} splat during test {s['test']} "
+            f"(console.log:{s['line']}: {s['text'][:120]}); console quiet for {quiet:.0f} s, run stopped")
 
 
 def _one_line(s):
@@ -401,13 +494,20 @@ def format_text(result, label=None):
     summ = result["summary"]
     label = label or summ["console"]
     out = []
-    bad = [s for s in result["splats"] if not s["allowed"]]
+    bad = [s for s in result["splats"] if fails_run(s)]
+    warn = [s for s in result["splats"] if s.get("report_only")]
     ok = [s for s in result["splats"] if s["allowed"]]
     if bad:
         out.append(f"Kernel console scan FAILED for {label}: {len(bad)} splat(s) not in the allowlist")
         out += ["  " + _one_line(s) for s in bad]
     else:
-        out.append(f"Kernel console scan clean for {label}")
+        out.append(f"Kernel console scan clean for {label}"
+                   + (f" (apart from {len(warn)} report-only warning(s))" if warn else ""))
+    if summ.get("wedged"):
+        out.append(f"  {summ['wedged']}")
+    if warn:
+        out.append(f"  {len(warn)} warning(s), report only (--warn-report-only), not failing the run:")
+        out += ["    " + _one_line(s) for s in warn]
     if ok:
         out.append(f"  {len(ok)} allowed splat(s):")
         out += ["    " + _one_line(s) + f"\n      allowed: {s['allowed_reason']}" for s in ok]
@@ -421,37 +521,47 @@ def format_text(result, label=None):
 def format_markdown(result, label):
     """A short Markdown section for a CI job summary."""
     summ = result["summary"]
-    bad = [s for s in result["splats"] if not s["allowed"]]
+    bad = [s for s in result["splats"] if fails_run(s)]
+    warn = [s for s in result["splats"] if s.get("report_only")]
+    ok = [s for s in result["splats"] if s["allowed"]]
     head = f"### Kernel console, {label}: "
     head += (f"**{len(bad)} splat(s) not allowed**" if bad else "clean")
-    if summ["splats"] - len(bad):
-        head += f", {summ['splats'] - len(bad)} allowed"
-    rows = ["", head, "", _taint_note(summ), ""]
+    if warn:
+        head += f", **{len(warn)} warning(s)** (report only)"
+    if ok:
+        head += f", {len(ok)} allowed"
+    rows = ["", head, ""]
+    if summ.get("wedged"):
+        rows += [f"**{summ['wedged']}**", ""]
+    rows += [_taint_note(summ), ""]
     if result["splats"]:
         rows += ["| kind | test | console.log line | first line | where | allowed |",
                  "|---|---|---|---|---|---|"]
         for s in result["splats"]:
             text = s["text"].replace("|", "\\|")
+            verdict = "yes" if s["allowed"] else ("report only" if s.get("report_only") else "**no**")
             rows.append(f"| {s['kind']} | {s['test']} | {s['line']} | {text} | {s.get('where', '')} "
-                        f"| {'yes' if s['allowed'] else '**no**'} |")
+                        f"| {verdict} |")
     return "\n".join(rows) + "\n"
 
 
 def write_junit(result, path, label):
     """JUnit XML: one testcase per test that had splats, plus one overall case."""
-    bad = [s for s in result["splats"] if not s["allowed"]]
+    bad = [s for s in result["splats"] if fails_run(s)]
+    wedged = result["summary"].get("wedged")
     by_test = {}
     for s in result["splats"]:
         by_test.setdefault(s["test"], []).append(s)
     suite = ET.Element("testsuite", name=f"console_scan {label}")
     total = ET.SubElement(suite, "testcase", classname="console_scan", name="kernel_console_clean")
-    if bad:
-        f = ET.SubElement(total, "failure", message=f"{len(bad)} kernel splat(s) not in the allowlist")
-        f.text = "\n".join(_one_line(s) for s in bad)
-    failures = 1 if bad else 0
+    if bad or wedged:
+        msg = f"{len(bad)} kernel splat(s) not in the allowlist" + (f"; {wedged}" if wedged else "")
+        f = ET.SubElement(total, "failure", message=msg)
+        f.text = "\n".join(([wedged] if wedged else []) + [_one_line(s) for s in bad])
+    failures = 1 if bad or wedged else 0
     for test, splats in by_test.items():
         tc = ET.SubElement(suite, "testcase", classname="console_scan", name=f"kernel_console:{test}")
-        t_bad = [s for s in splats if not s["allowed"]]
+        t_bad = [s for s in splats if fails_run(s)]
         detail = "\n\n".join(_one_line(s) + "\n" + "\n".join(s["body"][:40]) for s in splats)
         if t_bad:
             failures += 1
@@ -478,6 +588,8 @@ def main(argv=None):
     ap.add_argument("--kernel", help="kernel version (4.10, 6.13), for kernel-scoped entries")
     ap.add_argument("--taint-ok", default=DEFAULT_TAINT_OK,
                     help="taint letters a clean run may have (default %(default)s)")
+    ap.add_argument("--warn-report-only", action="store_true",
+                    help="report warnings (kind warn, taint W) without failing")
     ap.add_argument("--json", action="store_true", help="print one JSON object per console")
     a = ap.parse_args(argv)
     try:
@@ -490,7 +602,7 @@ def main(argv=None):
         if not Path(c).is_file():
             print(f"console_scan: {c}: no such file", file=sys.stderr)
             return 2
-        result = scan_console(c, allow, a.arch, a.kernel, a.taint_ok)
+        result = scan_console(c, allow, a.arch, a.kernel, a.taint_ok, a.warn_report_only)
         if result["summary"]["unallowed"]:
             rc = 1
         if a.json:
