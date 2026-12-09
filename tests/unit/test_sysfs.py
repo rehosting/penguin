@@ -93,15 +93,15 @@ class _Portal:
 
 
 def _load(tmp_path, isf, portal=None):
-    doubles = {"kffi": _KFFI([isf])}
+    doubles = {"kffi": _KFFI(isf)}
     if portal is not None:
         doubles["portal"] = portal
     return load_pyplugin(SYSFS, outdir=tmp_path, real_isf=isf, doubles=doubles)
 
 
 # --- register_sysfs: the queue/dedup handoff ------------------------------- #
-def test_register_sysfs_queues_file_with_mode(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_register_sysfs_queues_file_with_mode(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     f = _FakeSysFile("class/net/eth0/foo")
     lp.plugin.register_sysfs(f, mode=0o600)
     assert lp.plugin._pending_sysfs == [("class/net/eth0/foo", f, 0o600)]
@@ -109,23 +109,23 @@ def test_register_sysfs_queues_file_with_mode(tmp_path, igloo_ko_isf):
     assert any("portal.queue_interrupt" in c[0] for c in lp.calls)
 
 
-def test_register_sysfs_uses_explicit_path_arg(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_register_sysfs_uses_explicit_path_arg(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     f = _FakeSysFile(None)
     lp.plugin.register_sysfs(f, path="devices/foo")
     assert f.PATH == "devices/foo"
     assert lp.plugin._sysfs["devices/foo"] is f
 
 
-def test_register_sysfs_requires_a_path(tmp_path, igloo_ko_isf):
+def test_register_sysfs_requires_a_path(tmp_path, portal_isf):
     import pytest
-    lp = _load(tmp_path, igloo_ko_isf)
+    lp = _load(tmp_path, portal_isf)
     with pytest.raises(ValueError):
         lp.plugin.register_sysfs(_FakeSysFile(None))
 
 
-def test_register_sysfs_deduplicates(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_register_sysfs_deduplicates(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     lp.plugin.register_sysfs(_FakeSysFile("dir/dup"))
     lp.plugin.register_sysfs(_FakeSysFile("dir/dup"))
     # second registration is not re-queued (dedup), only the map is refreshed
@@ -133,14 +133,14 @@ def test_register_sysfs_deduplicates(tmp_path, igloo_ko_isf):
 
 
 # --- _get_or_create_sysfs_dir: the dir portal command ---------------------- #
-def test_root_dir_is_zero_without_portal(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_root_dir_is_zero_without_portal(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     ret, yielded = drive(lp.plugin._get_or_create_sysfs_dir(""), collect=True)
     assert ret == 0 and yielded == []
 
 
-def test_nested_dir_creation_emits_command_per_level(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_nested_dir_creation_emits_command_per_level(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     import hyper.consts as consts
 
     ret, yielded = drive(lp.plugin._get_or_create_sysfs_dir("class/net"),
@@ -152,16 +152,16 @@ def test_nested_dir_creation_emits_command_per_level(tmp_path, igloo_ko_isf):
     assert lp.plugin._sysfs_dirs == {"class": 3, "class/net": 8}
 
 
-def test_dir_creation_failure_raises(tmp_path, igloo_ko_isf):
+def test_dir_creation_failure_raises(tmp_path, portal_isf):
     import pytest
-    lp = _load(tmp_path, igloo_ko_isf)
+    lp = _load(tmp_path, portal_isf)
     with pytest.raises(RuntimeError):
         drive(lp.plugin._get_or_create_sysfs_dir("bad"), responses=[0])
 
 
 # --- _register_sysfs: the file-create portal command ----------------------- #
-def test_directory_backed_file_emits_create_file_command(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_directory_backed_file_emits_create_file_command(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     import hyper.consts as consts
 
     _ret, yielded = drive(
@@ -173,8 +173,8 @@ def test_directory_backed_file_emits_create_file_command(tmp_path, igloo_ko_isf)
     assert yielded[-1].data == _KFFI.REQ
 
 
-def test_root_level_file_is_rejected(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_root_level_file_is_rejected(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     # a name with no directory level is skipped (sysfs requires foo/bar) -> no command
     _ret, yielded = drive(
         lp.plugin._register_sysfs([("toplevel", _FakeSysFile("toplevel"), 0o644)]),
@@ -183,9 +183,9 @@ def test_root_level_file_is_rejected(tmp_path, igloo_ko_isf):
 
 
 # --- the interrupt handler drains the pending queue ------------------------ #
-def test_interrupt_handler_drains_pending(tmp_path, igloo_ko_isf):
+def test_interrupt_handler_drains_pending(tmp_path, portal_isf):
     portal = _Portal()
-    lp = _load(tmp_path, igloo_ko_isf, portal=portal)
+    lp = _load(tmp_path, portal_isf, portal=portal)
     lp.plugin.register_sysfs(_FakeSysFile("dir/a"))
     lp.plugin.register_sysfs(_FakeSysFile("dir/b"))
     assert len(lp.plugin._pending_sysfs) == 2
@@ -250,7 +250,7 @@ class _Netdevs:
 
 
 def _load_ev(tmp_path, isf, portal=None, netdevs=None, kffi_cls=None):
-    doubles = {"kffi": (kffi_cls or _AbiKFFI)([isf]), "portal": portal or _EventPortal()}
+    doubles = {"kffi": (kffi_cls or _AbiKFFI)(isf), "portal": portal or _EventPortal()}
     if netdevs is not None:
         doubles["netdevs"] = netdevs
     lp = load_pyplugin(SYSFS, outdir=tmp_path, real_isf=isf, doubles=doubles)
@@ -266,8 +266,8 @@ def _ops(yielded):
     return [names.get(getattr(c, "op", None), c) for c in yielded]
 
 
-def test_refused_dir_is_skipped_with_warning_and_batch_continues(tmp_path, igloo_ko_isf):
-    lp = _load_ev(tmp_path, igloo_ko_isf)
+def test_refused_dir_is_skipped_with_warning_and_batch_continues(tmp_path, portal_isf):
+    lp = _load_ev(tmp_path, portal_isf)
     batch = [("bus/platform/drivers/x/f", _FakeSysFile("bus/platform/drivers/x/f"), 0o644),
              ("kernel/ok/a", _FakeSysFile("kernel/ok/a"), 0o644)]
     # bus=1 platform=2 drivers=3 x -> ENOTDIR ; kernel=4 ok=5 file=6
@@ -280,25 +280,25 @@ def test_refused_dir_is_skipped_with_warning_and_batch_continues(tmp_path, igloo
     assert lp.plugin._deferred_sysfs == {}
 
 
-def test_refused_dir_warns_once_per_dir(tmp_path, igloo_ko_isf):
-    lp = _load_ev(tmp_path, igloo_ko_isf)
+def test_refused_dir_warns_once_per_dir(tmp_path, portal_isf):
+    lp = _load_ev(tmp_path, portal_isf)
     batch = [(f"bus/platform/{n}", _FakeSysFile(f"bus/platform/{n}"), 0o644) for n in "ab"]
     drive(lp.plugin._register_sysfs(batch),
           responses=[1, _u64(-EOPNOTSUPP), _u64(-EOPNOTSUPP)])
     assert len(lp.plugin.logger.at("warning")) == 1
 
 
-def test_refused_file_is_a_warning_not_an_error(tmp_path, igloo_ko_isf):
-    lp = _load_ev(tmp_path, igloo_ko_isf)
+def test_refused_file_is_a_warning_not_an_error(tmp_path, portal_isf):
+    lp = _load_ev(tmp_path, portal_isf)
     drive(lp.plugin._register_sysfs([("bus/platform/f", _FakeSysFile("bus/platform/f"), 0o644)]),
           responses=[1, 2, _u64(-EOPNOTSUPP)])
     log = lp.plugin.logger
     assert any("EOPNOTSUPP" in m for m in log.at("warning")) and log.at("error") == []
 
 
-def test_old_driver_failure_is_an_error_and_batch_continues(tmp_path, igloo_ko_isf):
+def test_old_driver_failure_is_an_error_and_batch_continues(tmp_path, portal_isf):
     # Old drivers answer WRITE_FAIL -> None: an error, but no abort.
-    lp = _load_ev(tmp_path, igloo_ko_isf)
+    lp = _load_ev(tmp_path, portal_isf)
     batch = [("a/f", _FakeSysFile("a/f"), 0o644), ("b/g", _FakeSysFile("b/g"), 0o644)]
     _r, y = drive(lp.plugin._register_sysfs(batch), responses=[None, 7, 8], collect=True)
     assert _ops(y) == ["dir", "dir", "file"]
@@ -306,8 +306,8 @@ def test_old_driver_failure_is_an_error_and_batch_continues(tmp_path, igloo_ko_i
     assert "a" not in lp.plugin._sysfs_dirs and lp.plugin._sysfs_dirs["b"] == 7
 
 
-def test_unexpected_exception_in_one_entry_does_not_stop_the_batch(tmp_path, igloo_ko_isf):
-    lp = _load_ev(tmp_path, igloo_ko_isf)
+def test_unexpected_exception_in_one_entry_does_not_stop_the_batch(tmp_path, portal_isf):
+    lp = _load_ev(tmp_path, portal_isf)
 
     class _Boom(_FakeSysFile):
         pass
@@ -325,9 +325,9 @@ def test_unexpected_exception_in_one_entry_does_not_stop_the_batch(tmp_path, igl
     assert any("bad model" in m for m in lp.plugin.logger.at("error"))
 
 
-def test_eagain_defers_until_a_netdev_event(tmp_path, igloo_ko_isf):
+def test_eagain_defers_until_a_netdev_event(tmp_path, portal_isf):
     portal = _EventPortal()
-    lp = _load_ev(tmp_path, igloo_ko_isf, portal=portal)
+    lp = _load_ev(tmp_path, portal_isf, portal=portal)
     f = _FakeSysFile("class/net/br0/bridge/portal_z")
     lp.plugin.register_sysfs(f)
     # class=1 net=2 br0 -> EAGAIN
@@ -352,9 +352,9 @@ def test_eagain_defers_until_a_netdev_event(tmp_path, igloo_ko_isf):
     assert "sysfs" not in portal.subscribed
 
 
-def test_deferral_is_bounded(tmp_path, igloo_ko_isf):
+def test_deferral_is_bounded(tmp_path, portal_isf):
     portal = _EventPortal()
-    lp = _load_ev(tmp_path, igloo_ko_isf, portal=portal)
+    lp = _load_ev(tmp_path, portal_isf, portal=portal)
     max_attempts = type(lp.plugin).__init__.__globals__["SYSFS_DEFER_MAX_ATTEMPTS"]
     lp.plugin._sysfs_dirs.update({"class": 1, "class/net": 2})
     lp.plugin.register_sysfs(_FakeSysFile("class/net/never0/x"))
@@ -368,10 +368,10 @@ def test_deferral_is_bounded(tmp_path, igloo_ko_isf):
     assert any("Giving up" in m for m in lp.plugin.logger.at("warning"))
 
 
-def test_enoent_parent_gone_forgets_cache_and_defers(tmp_path, igloo_ko_isf):
+def test_enoent_parent_gone_forgets_cache_and_defers(tmp_path, portal_isf):
     # S8: the borrowed netdev was deleted, the cached dir id is stale.
     portal = _EventPortal()
-    lp = _load_ev(tmp_path, igloo_ko_isf, portal=portal)
+    lp = _load_ev(tmp_path, portal_isf, portal=portal)
     lp.plugin._sysfs_dirs.update({"devices": 1, "devices/virtual": 2,
                                   "devices/virtual/net": 3,
                                   "devices/virtual/net/n2": 4,
@@ -390,9 +390,9 @@ def test_enoent_parent_gone_forgets_cache_and_defers(tmp_path, igloo_ko_isf):
     assert lp.plugin._sysfs_dirs["devices/virtual/net/n2"] == 14
 
 
-def test_enoent_on_dir_op_forgets_the_parent(tmp_path, igloo_ko_isf):
+def test_enoent_on_dir_op_forgets_the_parent(tmp_path, portal_isf):
     portal = _EventPortal()
-    lp = _load_ev(tmp_path, igloo_ko_isf, portal=portal)
+    lp = _load_ev(tmp_path, portal_isf, portal=portal)
     lp.plugin._sysfs_dirs.update({"class": 1, "class/net": 2, "class/net/eth9": 3})
     lp.plugin.register_sysfs(_FakeSysFile("class/net/eth9/newdir/f"))
     drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[_u64(-ENOENT)])
@@ -400,17 +400,17 @@ def test_enoent_on_dir_op_forgets_the_parent(tmp_path, igloo_ko_isf):
     assert lp.plugin._sysfs_dirs["class/net"] == 2
 
 
-def test_other_errno_is_an_error_not_deferred(tmp_path, igloo_ko_isf):
-    lp = _load_ev(tmp_path, igloo_ko_isf)
+def test_other_errno_is_an_error_not_deferred(tmp_path, portal_isf):
+    lp = _load_ev(tmp_path, portal_isf)
     lp.plugin.register_sysfs(_FakeSysFile("a/f"))
     drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[1, _u64(-ENOMEM)])
     assert lp.plugin._deferred_sysfs == {}
     assert any("ENOMEM" in m for m in lp.plugin.logger.at("error"))
 
 
-def test_handler_drains_pending_netdevs_first(tmp_path, igloo_ko_isf):
+def test_handler_drains_pending_netdevs_first(tmp_path, portal_isf):
     netdevs = _Netdevs(["netauto1"])
-    lp = _load_ev(tmp_path, igloo_ko_isf, netdevs=netdevs)
+    lp = _load_ev(tmp_path, portal_isf, netdevs=netdevs)
     lp.plugin.register_sysfs(_FakeSysFile("class/net/netauto1/portal_q"))
     _r, y = drive(lp.plugin._hypersysfs_interrupt_handler(),
                   responses=[None, 1, 2, 3, 4], collect=True)
@@ -418,9 +418,9 @@ def test_handler_drains_pending_netdevs_first(tmp_path, igloo_ko_isf):
     assert _ops(y[1:]) == ["dir", "dir", "dir", "file"]
 
 
-def test_handler_honours_budget_and_requeues(tmp_path, igloo_ko_isf):
+def test_handler_honours_budget_and_requeues(tmp_path, portal_isf):
     portal = _EventPortal(budget=1)
-    lp = _load_ev(tmp_path, igloo_ko_isf, portal=portal)
+    lp = _load_ev(tmp_path, portal_isf, portal=portal)
     lp.plugin.register_sysfs(_FakeSysFile("a/x"))
     lp.plugin.register_sysfs(_FakeSysFile("a/y"))
     portal.interrupts.clear()
@@ -428,8 +428,8 @@ def test_handler_honours_budget_and_requeues(tmp_path, igloo_ko_isf):
     assert len(lp.plugin._pending_sysfs) == 1 and portal.interrupts == ["sysfs"]
 
 
-def test_uninit_lists_entries_still_deferred(tmp_path, igloo_ko_isf):
-    lp = _load_ev(tmp_path, igloo_ko_isf)
+def test_uninit_lists_entries_still_deferred(tmp_path, portal_isf):
+    lp = _load_ev(tmp_path, portal_isf)
     lp.plugin.register_sysfs(_FakeSysFile("class/net/br9/x"))
     drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[1, 2, _u64(-EAGAIN)])
     lp.plugin.uninit()
@@ -437,9 +437,9 @@ def test_uninit_lists_entries_still_deferred(tmp_path, igloo_ko_isf):
 
 
 # --- host_abi handshake ----------------------------------------------------- #
-def test_requests_carry_host_abi_when_the_driver_has_the_field(tmp_path, igloo_ko_isf):
+def test_requests_carry_host_abi_when_the_driver_has_the_field(tmp_path, portal_isf):
     from hyper.portal import PORTAL_PSEUDOFILE_ABI
-    lp = _load_ev(tmp_path, igloo_ko_isf)
+    lp = _load_ev(tmp_path, portal_isf)
     drive(lp.plugin._register_sysfs([("kernel/ok/a", _FakeSysFile("kernel/ok/a"), 0o644)]),
           responses=[4, 5, 6])
     kffi = lp.kffi
@@ -449,8 +449,8 @@ def test_requests_carry_host_abi_when_the_driver_has_the_field(tmp_path, igloo_k
     assert lp.plugin.logger.at("error") == []
 
 
-def test_old_driver_without_host_abi_is_named_once_and_still_works(tmp_path, igloo_ko_isf):
-    lp = _load_ev(tmp_path, igloo_ko_isf, kffi_cls=_KFFI)
+def test_old_driver_without_host_abi_is_named_once_and_still_works(tmp_path, portal_isf):
+    lp = _load_ev(tmp_path, portal_isf, kffi_cls=_KFFI)
     batch = [(f"kernel/ok/{n}", _FakeSysFile(f"kernel/ok/{n}"), 0o644) for n in "ab"]
     drive(lp.plugin._register_sysfs(batch), responses=[4, 5, 6, 7])
     kffi = lp.kffi
@@ -460,8 +460,8 @@ def test_old_driver_without_host_abi_is_named_once_and_still_works(tmp_path, igl
     assert lp.plugin._sysfs_dirs == {"kernel": 4, "kernel/ok": 5}
 
 
-def test_out_of_range_result_is_never_cached_as_a_dir_id(tmp_path, igloo_ko_isf):
-    lp = _load_ev(tmp_path, igloo_ko_isf)
+def test_out_of_range_result_is_never_cached_as_a_dir_id(tmp_path, portal_isf):
+    lp = _load_ev(tmp_path, portal_isf)
     # Not an errno, not a C int: garbage (e.g. a mis-decoded reply).
     drive(lp.plugin._register_sysfs([("kernel/x/a", _FakeSysFile("kernel/x/a"), 0o644)]),
           responses=[1 << 40])

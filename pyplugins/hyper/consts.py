@@ -33,6 +33,8 @@ Exposed Enums
 - portal_type
 - igloo_hypercall_constants
 - value_filter_type
+- portal_errno, portal_pseudofile_abi, portal_event_bit (optional: empty when
+  the driver predates them)
 
 Implementation Details
 ----------------------
@@ -58,3 +60,21 @@ for name in enum_names:
     hyperconsts: dict[str, int] = plugins.kffi.get_enum_dict(name)
     assert len(hyperconsts.items()) > 0, f"Failed to get enum {name}"
     globals()[name] = ConstDictWrapper(hyperconsts)
+
+# The portal's pseudofile contract (igloo_driver portal/portal_abi.h): the
+# errnos the ops reply with, in the guest arch's numbering, the handshake
+# version and the guest event bits. Optional, unlike the enums above: a driver
+# that predates the contract has none of them and never sends an errno or an
+# event, so an empty wrapper is the right answer for it.
+optional_enum_names: list[str] = [
+    "portal_errno",
+    "portal_pseudofile_abi",
+    "portal_event_bit",
+]
+
+for name in optional_enum_names:
+    try:
+        _t = plugins.kffi.ffi.get_type(name)
+    except Exception:
+        _t = None
+    globals()[name] = ConstDictWrapper(dict(getattr(_t, "constants", None) or {}))

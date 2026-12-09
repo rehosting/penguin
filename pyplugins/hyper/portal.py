@@ -39,8 +39,9 @@ from penguin import plugins, Plugin
 from collections.abc import Iterator
 from hyper.consts import igloo_hypercall_constants as iconsts
 from hyper.consts import HYPER_OP as hop
+from hyper.consts import portal_errno as portal_errno_consts
+from hyper.consts import portal_pseudofile_abi, portal_event_bit
 from typing import Union, Callable, Optional, Any
-import errno
 import struct
 import functools
 
@@ -133,40 +134,48 @@ PORTAL_INSTALL_BUDGET_PER_WINDOW = 32
 # adopt it) answer success with HYPER_RESP_READ_NUM and a positive id. A
 # refusal or error is HYPER_RESP_READ_NUM with header.size = (u64)-errno, the
 # encoding handle_op_exec already uses. ids are small positive ints, so a value
-# in the top 4095 of the range (Linux's IS_ERR_VALUE window, where no id or
-# kernel pointer can be) is an errno. The driver sends arch-independent
-# (asm-generic) numbers, so these constants are fixed rather than taken from
-# the guest arch. Older drivers answer HYPER_RESP_WRITE_FAIL, which reaches the
-# generator as None: "failed, no reason given".
+# in the top PORTAL_MAX_ERRNO of the range (Linux's IS_ERR_VALUE window, where
+# no id or kernel pointer can be) is an errno. Older drivers answer
+# HYPER_RESP_WRITE_FAIL, which reaches the generator as None: "failed, no
+# reason given".
+#
+# Every value below comes from the driver's ISF (igloo_driver
+# portal/portal_abi.h, through hyper.consts), resolved once here at load. The
+# errnos are the guest architecture's own numbers (EOPNOTSUPP is 95 on x86 and
+# arm, 122 on MIPS). A driver that predates the contract has none of these
+# enums; it never sends an errno or an event bit, so the empty defaults
+# (nothing decodes as an errno, no event bits) are exactly right for it.
 # ---------------------------------------------------------------------------
-PORTAL_ENOENT = 2
-PORTAL_EAGAIN = 11
-PORTAL_EEXIST = 17
-PORTAL_ENOTDIR = 20
-PORTAL_EOPNOTSUPP = 95
+_perr = dict(portal_errno_consts.__dict__)
+_PORTAL_MAX_ERRNO = _perr.get("PORTAL_MAX_ERRNO", 0)
+PORTAL_ENOENT = _perr.get("PORTAL_ENOENT")
+PORTAL_EAGAIN = _perr.get("PORTAL_EAGAIN")
 # Refused by design: warn once and skip, it will never work for this path.
-PORTAL_REFUSAL_ERRNOS = frozenset({PORTAL_EOPNOTSUPP, PORTAL_ENOTDIR, PORTAL_EEXIST})
-_PORTAL_MAX_ERRNO = 4095
+PORTAL_REFUSAL_ERRNOS = frozenset(
+    _perr[n] for n in ("PORTAL_EOPNOTSUPP", "PORTAL_ENOTDIR", "PORTAL_EEXIST")
+    if n in _perr)
+# errno -> name, for logs ('EOPNOTSUPP', ...), in the guest's numbering.
+_PORTAL_ERRNO_NAMES = {v: k[len("PORTAL_"):] for k, v in _perr.items()
+                       if k != "PORTAL_MAX_ERRNO"}
 # Ids are positive C ints (atomic_inc_return in the driver). Anything else that
 # is not an errno is garbage, never an id to cache.
 _PORTAL_MAX_ID = (1 << 31) - 1
 
-# Version handshake (igloo_driver portal_internal.h PORTAL_PSEUDOFILE_ABI).
-# Requests of a driver that speaks the errno contract carry an `int host_abi`
-# field; the host sets it to this value to say "I decode errnos". A driver
-# without the field predates the contract (see pseudofile_abi_fields()). A
-# driver that has the field but gets 0 (an older Penguin) answers failures with
-# WRITE_FAIL instead of an errno and logs the mismatch in the guest.
-PORTAL_PSEUDOFILE_ABI = 1
+# Version handshake: requests of a driver that speaks the errno contract carry
+# an `int host_abi` field; the host sets it to PORTAL_PSEUDOFILE_ABI to say "I
+# decode errnos" (see pseudofile_abi_fields()). A driver that has the field but
+# gets 0 (an older Penguin) answers failures with WRITE_FAIL instead of an
+# errno and logs the mismatch in the guest. None: the driver predates it.
+PORTAL_PSEUDOFILE_ABI = getattr(portal_pseudofile_abi, "PORTAL_PSEUDOFILE_ABI", None)
 
-# The portal interrupt word is written only by the host (PENDING asks for a
+# The portal interrupt word is written only by the host (non-zero asks for a
 # window, 0 when it opens). Guest events travel the other way, without a
 # shared read-modify-write: the driver sets bits in a word of its own with
 # atomic ops, takes them with xchg() when it opens the window, and passes them
-# as the IGLOO_HYPER_PORTAL_INTERRUPT hypercall's second argument
-# (igloo_driver portal.c / portal_internal.h PORTAL_EVENT_*_BIT).
-PORTAL_INTERRUPT_PENDING = 0x1
-PORTAL_EVENT_NETDEV = 0x2  # a netdev was registered or renamed in init_net
+# as the IGLOO_HYPER_PORTAL_INTERRUPT hypercall's second argument. The ISF
+# gives bit numbers; this is the mask (0 when the driver has no such event).
+_netdev_bit = getattr(portal_event_bit, "PORTAL_EVENT_NETDEV_BIT", None)
+PORTAL_EVENT_NETDEV = 0 if _netdev_bit is None else 1 << _netdev_bit
 
 # A handler that raises is re-queued this many times in a row before the
 # portal stops re-queueing it (so a persistent bug can't cost a window per
@@ -198,9 +207,8 @@ def portal_errno_name(err: Optional[int]) -> str:
     """Human-readable name for a wire errno ('EOPNOTSUPP', ...)."""
     if err is None:
         return "no errno (old driver)"
-    if err == PORTAL_EOPNOTSUPP:
-        return "EOPNOTSUPP"  # errno.errorcode says ENOTSUP (same value)
-    return errno.errorcode.get(err, f"errno {err}")
+    name = _PORTAL_ERRNO_NAMES.get(err)
+    return name if name is not None else f"errno {err}"
 
 
 def portal_result_kind(result: Any) -> str:
@@ -251,13 +259,14 @@ def pseudofile_abi_fields(kffi: Any, struct_name: str, logger: Any) -> dict:
         members = getattr(t, "members", None) or {}
     except Exception as e:  # unknown type, no ISF: treat as an old driver
         logger.debug(f"Could not read {struct_name} from the driver ISF: {e}")
-    if "host_abi" in members:
+    if "host_abi" in members and PORTAL_PSEUDOFILE_ABI is not None:
         fields = {"host_abi": PORTAL_PSEUDOFILE_ABI}
     else:
         fields = {}
         logger.error(
-            f"The igloo driver's {struct_name} has no host_abi field: the driver "
-            f"is older than this Penguin (pseudofile ABI {PORTAL_PSEUDOFILE_ABI}). "
+            f"The igloo driver's {struct_name} has no host_abi field (or its ISF "
+            f"has no enum portal_pseudofile_abi): the driver is older than this "
+            f"Penguin. "
             f"Refusals arrive as plain failures, nothing is deferred, and paths "
             f"under namespaced kernel dirs (e.g. /sys/class/net/<missing>) can "
             f"crash the guest kernel. Use the driver this Penguin pins.")
@@ -660,7 +669,7 @@ class Portal(Plugin):
 
         **Returns:** None
         """
-        self._portal_set_interrupt_value(PORTAL_INTERRUPT_PENDING)
+        self._portal_set_interrupt_value(1)
 
     def _portal_clear_interrupt(self) -> None:
         """

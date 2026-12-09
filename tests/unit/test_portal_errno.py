@@ -49,14 +49,14 @@ class _KFFI(RealKffi):
 def _load_portal(tmp_path, isf, mem):
     lp = load_pyplugin(PORTAL, outdir=tmp_path, real_isf=isf,
                        args={"conf": {"core": {"smp": 1}}},
-                       doubles={"mem": mem, "kffi": _KFFI([isf])})
+                       doubles={"mem": mem, "kffi": _KFFI(isf)})
     lp.plugin.portal_interrupt = 0x1000
     return lp
 
 
 @pytest.fixture
-def portal_mod(tmp_path, igloo_ko_isf):
-    lp = _load_portal(tmp_path, igloo_ko_isf, _Mem())
+def portal_mod(tmp_path, portal_isf):
+    lp = _load_portal(tmp_path, portal_isf, _Mem())
     return _module_of(lp.plugin)
 
 
@@ -110,12 +110,34 @@ def test_result_kind(portal_mod, value, kind):
     assert portal_mod.portal_result_kind(value) == kind
 
 
-def test_wire_constants_are_asm_generic(portal_mod):
-    # The driver normalises to these regardless of guest arch (MIPS EOPNOTSUPP
-    # is 122 natively); the host must not use arch-specific values.
-    assert (portal_mod.PORTAL_ENOENT, portal_mod.PORTAL_EAGAIN,
-            portal_mod.PORTAL_EEXIST, portal_mod.PORTAL_ENOTDIR,
-            portal_mod.PORTAL_EOPNOTSUPP) == (2, 11, 17, 20, 95)
+def test_contract_values_come_from_the_driver_isf(portal_mod):
+    # Nothing is declared in portal.py: every value is the ISF's.
+    assert (portal_mod.PORTAL_ENOENT, portal_mod.PORTAL_EAGAIN) == (2, 11)
+    assert portal_mod.PORTAL_REFUSAL_ERRNOS == {95, 20, 17}
+    assert portal_mod.PORTAL_PSEUDOFILE_ABI == 1
+    assert portal_mod.PORTAL_EVENT_NETDEV == 0x2
+
+
+def test_mips_errnos_come_from_a_mips_isf(tmp_path, igloo_ko_isf, portal_abi_fragment):
+    # The driver sends the guest arch's own numbers: EOPNOTSUPP is 122 on MIPS.
+    lp = _load_portal(tmp_path, [portal_abi_fragment("mips"), igloo_ko_isf], _Mem())
+    m = _module_of(lp.plugin)
+    assert m.portal_result_kind(_u64(-122)) == "refused"
+    assert m.portal_errno_name(122) == "EOPNOTSUPP"
+    assert m.portal_result_kind(_u64(-95)) == "error"
+
+
+def test_driver_without_the_enums_decodes_no_errnos(tmp_path, igloo_ko_isf):
+    # A driver that predates the contract never sends errnos or event bits.
+    from dwarffi.dffi import DFFI
+    if DFFI([igloo_ko_isf]).get_type("portal_errno") is not None:
+        pytest.skip("the pinned driver already has the portal enums")
+    lp = _load_portal(tmp_path, [igloo_ko_isf], _Mem())
+    m = _module_of(lp.plugin)
+    assert m.portal_errno(_u64(-95)) is None
+    assert m.portal_result_kind(_u64(-11)) == "error"
+    assert m.portal_result_kind(5) == "ok"
+    assert m.PORTAL_EVENT_NETDEV == 0 and m.PORTAL_PSEUDOFILE_ABI is None
 
 
 def test_errno_names(portal_mod):
@@ -155,9 +177,9 @@ def _handler(calls, name, exc=None, cmds=0):
     return fn
 
 
-def test_one_handler_raising_does_not_drop_the_batch(tmp_path, igloo_ko_isf):
+def test_one_handler_raising_does_not_drop_the_batch(tmp_path, portal_isf):
     mem = _Mem()
-    lp = _load_portal(tmp_path, igloo_ko_isf, mem)
+    lp = _load_portal(tmp_path, portal_isf, mem)
     p = lp.plugin
     calls = []
     p.register_interrupt_handler("bad", _handler(calls, "bad", RuntimeError("boom"), cmds=1))
@@ -169,9 +191,9 @@ def test_one_handler_raising_does_not_drop_the_batch(tmp_path, igloo_ko_isf):
     assert p._pending_interrupts == {"bad"}
 
 
-def test_failing_handler_requeue_is_bounded(tmp_path, igloo_ko_isf):
+def test_failing_handler_requeue_is_bounded(tmp_path, portal_isf):
     mem = _Mem()
-    lp = _load_portal(tmp_path, igloo_ko_isf, mem)
+    lp = _load_portal(tmp_path, portal_isf, mem)
     p = lp.plugin
     max_retries = _module_of(p).PORTAL_HANDLER_MAX_RETRIES
     calls = []
@@ -183,9 +205,9 @@ def test_failing_handler_requeue_is_bounded(tmp_path, igloo_ko_isf):
     assert "bad" not in p._pending_interrupts
 
 
-def test_success_resets_failure_count(tmp_path, igloo_ko_isf):
+def test_success_resets_failure_count(tmp_path, portal_isf):
     mem = _Mem()
-    lp = _load_portal(tmp_path, igloo_ko_isf, mem)
+    lp = _load_portal(tmp_path, portal_isf, mem)
     p = lp.plugin
     outcomes = [RuntimeError("1"), None, RuntimeError("2")]
 
@@ -223,9 +245,9 @@ def _with_events(p, events):
 CPU = object()
 
 
-def test_netdev_event_wakes_subscribers_and_bumps_seq(tmp_path, igloo_ko_isf):
+def test_netdev_event_wakes_subscribers_and_bumps_seq(tmp_path, portal_isf):
     mem = _Mem(word=0x1)
-    lp = _load_portal(tmp_path, igloo_ko_isf, mem)
+    lp = _load_portal(tmp_path, portal_isf, mem)
     p = lp.plugin
     _with_events(p, 0x2)  # PORTAL_EVENT_NETDEV from the guest
     calls = []
@@ -237,9 +259,9 @@ def test_netdev_event_wakes_subscribers_and_bumps_seq(tmp_path, igloo_ko_isf):
     assert mem.word == 0  # cleared
 
 
-def test_no_netdev_bit_no_wakeup(tmp_path, igloo_ko_isf):
+def test_no_netdev_bit_no_wakeup(tmp_path, portal_isf):
     mem = _Mem(word=0x1)
-    lp = _load_portal(tmp_path, igloo_ko_isf, mem)
+    lp = _load_portal(tmp_path, portal_isf, mem)
     p = lp.plugin
     arch = _with_events(p, 0)
     calls = []
@@ -253,10 +275,10 @@ def test_no_netdev_bit_no_wakeup(tmp_path, igloo_ko_isf):
     assert calls == [] and p.netdev_event_seq == 1
 
 
-def test_event_bits_in_the_word_are_ignored(tmp_path, igloo_ko_isf):
+def test_event_bits_in_the_word_are_ignored(tmp_path, portal_isf):
     """The word is host-only: a stray 0x2 there is not a guest event."""
     mem = _Mem(word=0x2)
-    lp = _load_portal(tmp_path, igloo_ko_isf, mem)
+    lp = _load_portal(tmp_path, portal_isf, mem)
     p = lp.plugin
     _with_events(p, 0)
     p.subscribe_netdev_events("sysfs")
@@ -265,22 +287,22 @@ def test_event_bits_in_the_word_are_ignored(tmp_path, igloo_ko_isf):
     assert p.netdev_event_seq == 0
 
 
-def test_set_interrupt_never_reads_the_word(tmp_path, igloo_ko_isf):
+def test_set_interrupt_never_reads_the_word(tmp_path, portal_isf):
     class _WriteOnly(_Mem):
         def read_bytes_panda(self, cpu, addr, size):
             raise AssertionError("the host must not read-modify-write the word")
 
     mem = _WriteOnly(word=0)
-    lp = _load_portal(tmp_path, igloo_ko_isf, mem)
+    lp = _load_portal(tmp_path, portal_isf, mem)
     lp.plugin._portal_set_interrupt()
     lp.plugin._portal_set_interrupt()
     assert mem.writes == [0x1, 0x1]
 
 
-def test_clear_happens_before_the_pending_snapshot(tmp_path, igloo_ko_isf):
+def test_clear_happens_before_the_pending_snapshot(tmp_path, portal_isf):
     """Work queued by a handler during the window must leave the word set."""
     mem = _Mem(word=0x1)
-    lp = _load_portal(tmp_path, igloo_ko_isf, mem)
+    lp = _load_portal(tmp_path, portal_isf, mem)
     p = lp.plugin
     _with_events(p, 0)
 

@@ -60,69 +60,69 @@ class _Portal:
 
 
 def _load(tmp_path, isf, portal=None):
-    doubles = {"kffi": _KFFI([isf])}
+    doubles = {"kffi": _KFFI(isf)}
     if portal is not None:
         doubles["portal"] = portal
     return load_pyplugin(SYSCTL, outdir=tmp_path, real_isf=isf, doubles=doubles)
 
 
 # --- _reject_reason: the panic guard (must not regress) -------------------- #
-def test_binfmt_misc_subtree_is_rejected(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_binfmt_misc_subtree_is_rejected(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     assert lp.plugin._reject_reason("fs/binfmt_misc") is not None
     assert lp.plugin._reject_reason("fs/binfmt_misc/status") is not None
 
 
-def test_empty_and_malformed_paths_are_rejected(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_empty_and_malformed_paths_are_rejected(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     assert lp.plugin._reject_reason("") is not None
     assert lp.plugin._reject_reason("net//ipv4") is not None  # empty component
 
 
-def test_ordinary_sysctl_path_is_accepted(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_ordinary_sysctl_path_is_accepted(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     assert lp.plugin._reject_reason("net/ipv4/ip_forward") is None
 
 
 # --- register_sysctl: reject path is queued nowhere ------------------------ #
-def test_register_rejected_path_does_not_queue(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_register_rejected_path_does_not_queue(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     lp.plugin.register_sysctl(_FakeSysctlFile("fs/binfmt_misc/register"))
     assert lp.plugin._pending_sysctls == []
     assert lp.plugin._sysctls == {}
 
 
-def test_register_ordinary_path_queues(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_register_ordinary_path_queues(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     f = _FakeSysctlFile("net/ipv4/ip_forward")
     lp.plugin.register_sysctl(f)
     assert lp.plugin._pending_sysctls == [("net/ipv4/ip_forward", f)]
     assert any("portal.queue_interrupt" in c[0] for c in lp.calls)
 
 
-def test_register_requires_a_path(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_register_requires_a_path(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     with pytest.raises(ValueError):
         lp.plugin.register_sysctl(_FakeSysctlFile(None))
 
 
-def test_register_rejects_duplicate(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_register_rejects_duplicate(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     lp.plugin.register_sysctl(_FakeSysctlFile("net/x"))
     with pytest.raises(ValueError):
         lp.plugin.register_sysctl(_FakeSysctlFile("net/x"))
 
 
 # --- _split_sysctl_path: pure helper --------------------------------------- #
-def test_split_sysctl_path(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_split_sysctl_path(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     assert lp.plugin._split_sysctl_path("net/ipv4/ip_forward") == ("net/ipv4", "ip_forward")
     assert lp.plugin._split_sysctl_path("hostname") == ("", "hostname")
 
 
 # --- _register_sysctls: the create-file portal command --------------------- #
-def test_register_emits_create_file_command(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_register_emits_create_file_command(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     import hyper.consts as consts
 
     _ret, yielded = drive(
@@ -135,8 +135,8 @@ def test_register_emits_create_file_command(tmp_path, igloo_ko_isf):
     assert cmd.data == _KFFI.REQ and cmd.size == len(_KFFI.REQ)
 
 
-def test_register_reports_failure_and_continues(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_register_reports_failure_and_continues(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     # kernel returns <= 0 -> logged as failure, generator still completes cleanly
     ret, yielded = drive(
         lp.plugin._register_sysctls([("net/x", _FakeSysctlFile("net/x"))]),
@@ -145,9 +145,9 @@ def test_register_reports_failure_and_continues(tmp_path, igloo_ko_isf):
 
 
 # --- the interrupt handler drains the pending queue ------------------------ #
-def test_interrupt_handler_drains_pending(tmp_path, igloo_ko_isf):
+def test_interrupt_handler_drains_pending(tmp_path, portal_isf):
     portal = _Portal()
-    lp = _load(tmp_path, igloo_ko_isf, portal=portal)
+    lp = _load(tmp_path, portal_isf, portal=portal)
     lp.plugin.register_sysctl(_FakeSysctlFile("net/a"))
     lp.plugin.register_sysctl(_FakeSysctlFile("net/b"))
     assert len(lp.plugin._pending_sysctls) == 2
@@ -180,8 +180,8 @@ def _neg(err):
 
 @pytest.mark.parametrize("result,level", [(_neg(95), "warning"), (_neg(11), "warning"),
                                           (None, "error"), (_neg(5), "error")])
-def test_register_failure_levels(tmp_path, igloo_ko_isf, result, level):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_register_failure_levels(tmp_path, portal_isf, result, level):
+    lp = _load(tmp_path, portal_isf)
     lp.plugin.logger = _RecLogger()
     drive(lp.plugin._register_sysctls([("net/x", _FakeSysctlFile("net/x"))]),
           responses=[result])

@@ -70,15 +70,15 @@ class _Portal:
 
 
 def _load(tmp_path, isf, portal=None):
-    doubles = {"kffi": _KFFI([isf])}
+    doubles = {"kffi": _KFFI(isf)}
     if portal is not None:
         doubles["portal"] = portal
     return load_pyplugin(PROCFS, outdir=tmp_path, real_isf=isf, doubles=doubles)
 
 
 # --- register_proc: the queue/dedup/validation handoff --------------------- #
-def test_register_proc_queues_file(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_register_proc_queues_file(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     f = _FakeProcFile("foo")
     lp.plugin.register_proc(f)
     assert lp.plugin._pending_procs == [("foo", f)]
@@ -86,44 +86,44 @@ def test_register_proc_queues_file(tmp_path, igloo_ko_isf):
     assert any("portal.queue_interrupt" in c[0] for c in lp.calls)
 
 
-def test_register_proc_uses_explicit_path_arg(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_register_proc_uses_explicit_path_arg(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     f = _FakeProcFile(None)
     lp.plugin.register_proc(f, path="net/dev")
     assert f.PATH == "net/dev"
     assert lp.plugin._procs["net/dev"] is f
 
 
-def test_register_proc_requires_a_path(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_register_proc_requires_a_path(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     with pytest.raises(ValueError):
         lp.plugin.register_proc(_FakeProcFile(None))
 
 
-def test_register_proc_rejects_duplicate(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_register_proc_rejects_duplicate(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     lp.plugin.register_proc(_FakeProcFile("dup"))
     with pytest.raises(ValueError):
         lp.plugin.register_proc(_FakeProcFile("dup"))
 
 
 # --- _get_or_create_proc_dir: the dir portal command ----------------------- #
-def test_root_dir_is_zero_without_portal(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_root_dir_is_zero_without_portal(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     ret, yielded = drive(lp.plugin._get_or_create_proc_dir(""), collect=True)
     assert ret == 0 and yielded == []
 
 
-def test_pid_dir_is_parent_sentinel_without_portal(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_pid_dir_is_parent_sentinel_without_portal(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     # "self" and numeric pid dirs resolve to the shared PID-parent id, no command
     for part in ("self", "1234"):
         ret, yielded = drive(lp.plugin._get_or_create_proc_dir(part), collect=True)
         assert ret == -1 and yielded == []
 
 
-def test_nested_dir_creation_emits_command_per_level(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_nested_dir_creation_emits_command_per_level(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     import hyper.consts as consts
 
     ret, yielded = drive(lp.plugin._get_or_create_proc_dir("a/b"),
@@ -136,23 +136,23 @@ def test_nested_dir_creation_emits_command_per_level(tmp_path, igloo_ko_isf):
     assert lp.plugin._proc_dirs == {"a": 10, "a/b": 20}
 
 
-def test_dir_creation_is_cached_no_second_command(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_dir_creation_is_cached_no_second_command(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     lp.plugin._proc_dirs["net"] = 7
     ret, yielded = drive(lp.plugin._get_or_create_proc_dir("net"),
                          responses=[99], collect=True)
     assert ret == 7 and yielded == []
 
 
-def test_dir_creation_failure_raises(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_dir_creation_failure_raises(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     with pytest.raises(RuntimeError):
         drive(lp.plugin._get_or_create_proc_dir("bad"), responses=[-1])
 
 
 # --- _register_procs: the file-create portal command ----------------------- #
-def test_root_file_emits_create_file_command(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_root_file_emits_create_file_command(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     import hyper.consts as consts
 
     _ret, yielded = drive(lp.plugin._register_procs([("foo", _FakeProcFile("foo"))]),
@@ -163,8 +163,8 @@ def test_root_file_emits_create_file_command(tmp_path, igloo_ko_isf):
     assert cmd.data == _KFFI.REQ and cmd.size == len(_KFFI.REQ)
 
 
-def test_nested_file_creates_dir_then_file(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_nested_file_creates_dir_then_file(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     import hyper.consts as consts
 
     _ret, yielded = drive(
@@ -176,9 +176,9 @@ def test_nested_file_creates_dir_then_file(tmp_path, igloo_ko_isf):
 
 
 # --- the interrupt handler drains the pending queue ------------------------ #
-def test_interrupt_handler_drains_pending(tmp_path, igloo_ko_isf):
+def test_interrupt_handler_drains_pending(tmp_path, portal_isf):
     portal = _Portal()
-    lp = _load(tmp_path, igloo_ko_isf, portal=portal)
+    lp = _load(tmp_path, portal_isf, portal=portal)
     lp.plugin.register_proc(_FakeProcFile("foo"))
     lp.plugin.register_proc(_FakeProcFile("bar"))
     assert len(lp.plugin._pending_procs) == 2
@@ -209,16 +209,16 @@ def _neg(err):
     return (-err) & 0xFFFFFFFFFFFFFFFF
 
 
-def test_dir_errno_raises_portal_op_error(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_dir_errno_raises_portal_op_error(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     with pytest.raises(RuntimeError) as ei:
         drive(lp.plugin._get_or_create_proc_dir("net"), responses=[_neg(20)])
     assert ei.value.errno == 20 and ei.value.kind == "refused"
     assert "net" not in lp.plugin._proc_dirs
 
 
-def test_refused_dir_is_a_warning_and_the_batch_continues(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_refused_dir_is_a_warning_and_the_batch_continues(tmp_path, portal_isf):
+    lp = _load(tmp_path, portal_isf)
     lp.plugin.logger = _RecLogger()
     batch = [("net/a", _FakeProcFile("net/a")), ("b", _FakeProcFile("b"))]
     _ret, yielded = drive(lp.plugin._register_procs(batch),
@@ -230,8 +230,8 @@ def test_refused_dir_is_a_warning_and_the_batch_continues(tmp_path, igloo_ko_isf
 
 @pytest.mark.parametrize("result,level", [(_neg(17), "warning"), (None, "error"),
                                           (0, "error"), (_neg(12), "error")])
-def test_file_failure_levels(tmp_path, igloo_ko_isf, result, level):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_file_failure_levels(tmp_path, portal_isf, result, level):
+    lp = _load(tmp_path, portal_isf)
     lp.plugin.logger = _RecLogger()
     drive(lp.plugin._register_procs([("foo", _FakeProcFile("foo"))]), responses=[result])
     assert len(lp.plugin.logger.at(level)) == 1
