@@ -801,8 +801,15 @@ class VPN(Plugin):
 
         if hasattr(self, "host_vpn"):
             self.host_vpn.terminate()
-            self.host_vpn.wait(timeout=2)  # Wait for logged packets to flush
+            try:
+                self.host_vpn.wait(timeout=2)  # Wait for logged packets to flush
+            except subprocess.TimeoutExpired:
+                self.logger.warning("Host VPN did not exit within 2 s of SIGTERM; killing it")
             self.host_vpn.kill()
+            try:
+                self.host_vpn.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.logger.warning("Host VPN did not exit after SIGKILL")
         # Drop both from the atexit registry now that they're handled here (both
         # were registered at launch); kill_vpn tolerates already-dead procs.
         handled = {id(getattr(self, "host_vsock_bridge", None)), id(getattr(self, "host_vpn", None))}
