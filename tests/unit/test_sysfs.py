@@ -352,20 +352,20 @@ def test_eagain_defers_until_a_netdev_event(tmp_path, portal_isf):
     assert "sysfs" not in portal.subscribed
 
 
-def test_deferral_is_bounded(tmp_path, portal_isf):
-    portal = _EventPortal()
+def test_deferral_outlasts_many_unrelated_netdev_events(tmp_path, portal_isf):
+    # Other interfaces' events (e.g. a firmware's netdev churn) must not use
+    # up the entry's retries: it is created whenever its parent appears.
+    portal = _EventPortal(budget=10_000)  # the double's budget never refills
     lp = _load_ev(tmp_path, portal_isf, portal=portal)
-    max_attempts = type(lp.plugin).__init__.__globals__["SYSFS_DEFER_MAX_ATTEMPTS"]
     lp.plugin._sysfs_dirs.update({"class": 1, "class/net": 2})
-    lp.plugin.register_sysfs(_FakeSysFile("class/net/never0/x"))
-    windows = 0
-    while lp.plugin._pending_sysfs or lp.plugin._deferred_sysfs:
+    lp.plugin.register_sysfs(_FakeSysFile("class/net/late0/x"))
+    for _ in range(500):
         drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[_u64(-EAGAIN)])
         portal.netdev_event_seq += 1
-        windows += 1
-        assert windows <= max_attempts + 2
-    assert windows == max_attempts + 1
-    assert any("Giving up" in m for m in lp.plugin.logger.at("warning"))
+    assert "class/net/late0/x" in lp.plugin._deferred_sysfs
+    drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[3, 4, 5])
+    assert lp.plugin._deferred_sysfs == {} and lp.plugin._defer_attempts == {}
+    assert not any("Giving up" in m for m in lp.plugin.logger.at("warning"))
 
 
 def test_enoent_parent_gone_forgets_cache_and_defers(tmp_path, portal_isf):
