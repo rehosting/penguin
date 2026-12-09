@@ -96,6 +96,9 @@ class Mem(Plugin):
         Whether to attempt PANDA-based memory access.
     """
 
+    # Class defaults so a Mem built without __init__ (unit tests) still works.
+    kernel_floor = 0
+
     def __init__(self) -> None:
         """
         Initialize the Mem plugin.
@@ -109,6 +112,13 @@ class Mem(Plugin):
             self.endian_format = '>'
             self.endian_str = 'big'
         self.try_panda = True if self.panda.arch != "riscv64" else False
+        # Lowest kernel address. Direct host writes (a QEMU debug write through
+        # the current MMU) skip the guest's write-fault handling, so a write to
+        # a *user* page would bypass copy-on-write, the zero page, read-only
+        # mappings and dirty tracking. User addresses therefore always go
+        # through HYPER_OP_WRITE (guest copy_to_user). Erring towards "user"
+        # is safe: the guest handler classifies kernel addresses itself.
+        self.kernel_floor = self._kernel_floor()
         self.ptr_typ = f'uint{self.panda.bits}_t'
 
         # Cache specific FFI types and functions to avoid dot-lookup overhead
@@ -131,6 +141,23 @@ class Mem(Plugin):
         else:
             self.read_ptr = self.read_long
             self.write_ptr = self.write_long
+
+    def _kernel_floor(self) -> int:
+        """Lowest address that is certainly kernel space for this arch."""
+        if self.panda.bits == 64:
+            # x86_64, aarch64, ppc64, mips64, riscv64, loongarch64: kernel
+            # addresses have the top bit set; user addresses never do.
+            return 1 << 63
+        name = (getattr(self.panda, "arch_name", None) or self.panda.arch or "").lower()
+        if name.startswith("arm"):
+            return 0xbf000000  # TASK_SIZE: modules start here, PAGE_OFFSET 0xc0000000
+        if name.startswith("ppc") or name.startswith("powerpc"):
+            return 0xc0000000
+        return 0x80000000      # mips32 kseg0; also the safe default
+
+    def is_kernel_addr(self, addr: int) -> bool:
+        """True if ``addr`` is a kernel address (safe for a direct host write)."""
+        return (addr & self.addr_mask) >= self.kernel_floor
 
     def _get_rsize(self) -> int:
         """
@@ -192,9 +219,11 @@ class Mem(Plugin):
         written = total_len
 
         # Handle single chunk (Fast Path)
+        direct = self.try_panda and self.is_kernel_addr(addr)
+
         if total_len <= rsize:
             done = False
-            if self.try_panda:
+            if direct:
                 if cpu is None:
                     cpu = self._get_cpu()
                 try:
@@ -221,7 +250,7 @@ class Mem(Plugin):
                 chunk_len = len(chunk_view)
 
                 success = False
-                if self.try_panda:
+                if direct:
                     if cpu is None:
                         cpu = self._get_cpu()
                     try:
