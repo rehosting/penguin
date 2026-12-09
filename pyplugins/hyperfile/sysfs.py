@@ -6,11 +6,6 @@ from hyper.consts import HYPER_OP as hop
 from typing import List, Dict, Generator, Optional, Tuple
 from hyperfile.models.base import SysFile
 
-# An entry whose parent doesn't exist yet (-EAGAIN: e.g. /sys/class/net/br0/...
-# before the firmware creates br0) is retried after guest netdev events, at most
-# this many times, then dropped with a warning.
-SYSFS_DEFER_MAX_ATTEMPTS = 64
-
 
 class SysfsDirError(PortalOpError):
     """A sysfs dir component could not be looked up or created."""
@@ -152,14 +147,12 @@ class Sysfs(Plugin):
                 del self._sysfs_dirs[p]
 
     def _defer(self, fname: str, sysfs_file: SysFile, mode: int, why: str) -> None:
+        # Retried once per guest netdev event, for the whole run, with no cap:
+        # a cap counts other interfaces' events (a firmware that brings up
+        # many interfaces before br0 would exhaust it), and a retry costs one
+        # portal op per deferred entry per event.
         attempts = self._defer_attempts.get(fname, 0) + 1
         self._defer_attempts[fname] = attempts
-        if attempts > SYSFS_DEFER_MAX_ATTEMPTS:
-            self.logger.warning(
-                f"Giving up on sysfs '{fname}' after {SYSFS_DEFER_MAX_ATTEMPTS} "
-                f"retries: {why}")
-            self._defer_attempts.pop(fname, None)
-            return
         if attempts == 1:
             self.logger.info(
                 f"Deferring sysfs '{fname}': {why}; will retry when the guest "
