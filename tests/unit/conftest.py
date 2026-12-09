@@ -28,3 +28,53 @@ def igloo_ko_isf():
         pytest.skip("no igloo.ko ISF available (offline; set "
                     "PENGUIN_TEST_IGLOO_KO_ISF or PENGUIN_TEST_ISF_CACHE)")
     return path
+
+
+# igloo_driver's portal/portal_abi.h enums, as an ISF fragment, for a pinned
+# driver that predates them. Penguin reads these values from the driver's ISF
+# at load (hyper.consts); the copies here are test data only, so host tests of
+# the errno contract can run before the pin carries the enums. The errnos are
+# per architecture: "generic" is x86/arm/aarch64, "mips" is MIPS.
+_PORTAL_ERRNOS = {
+    "generic": {"PORTAL_ENOENT": 2, "PORTAL_EIO": 5, "PORTAL_EAGAIN": 11,
+                "PORTAL_ENOMEM": 12, "PORTAL_EEXIST": 17, "PORTAL_ENOTDIR": 20,
+                "PORTAL_EINVAL": 22, "PORTAL_ENAMETOOLONG": 36,
+                "PORTAL_EOPNOTSUPP": 95, "PORTAL_MAX_ERRNO": 4095},
+}
+_PORTAL_ERRNOS["mips"] = dict(_PORTAL_ERRNOS["generic"],
+                              PORTAL_ENAMETOOLONG=78, PORTAL_EOPNOTSUPP=122)
+
+
+def portal_abi_isf_fragment(arch: str = "generic") -> dict:
+    """An ISF dict with the portal contract enums for ``arch``. dwarffi lets
+    the first ISF in a list win, so put it first to override a real one."""
+    def enum(consts):
+        return {"base": "int", "size": 4, "constants": dict(consts)}
+    return {
+        "metadata": {"format": "6.2.0"},
+        "base_types": {"int": {"kind": "int", "size": 4, "signed": True,
+                               "endian": "little"}},
+        "user_types": {},
+        "symbols": {},
+        "enums": {
+            "portal_errno": enum(_PORTAL_ERRNOS[arch]),
+            "portal_pseudofile_abi": enum({"PORTAL_PSEUDOFILE_ABI": 1}),
+            "portal_event_bit": enum({"PORTAL_EVENT_NETDEV_BIT": 1}),
+        },
+    }
+
+
+@pytest.fixture(scope="session")
+def portal_isf(igloo_ko_isf):
+    """The pinned driver's ISF (a list, for ``real_isf=``), plus the portal
+    contract enums when that driver predates them."""
+    from dwarffi.dffi import DFFI
+    if DFFI([igloo_ko_isf]).get_type("portal_errno") is not None:
+        return [igloo_ko_isf]
+    return [portal_abi_isf_fragment(), igloo_ko_isf]
+
+
+@pytest.fixture(scope="session")
+def portal_abi_fragment():
+    """portal_abi_isf_fragment, for tests that build their own ISF list."""
+    return portal_abi_isf_fragment
