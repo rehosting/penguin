@@ -7,7 +7,8 @@ and core logic for the penguin emulation environment. It is responsible for:
 
 - Validating required arguments at initialization.
 - Writing configuration and loaded plugin information to the output directory.
-- Handling SIGUSR1 for graceful shutdown of emulation.
+- Handling SIGUSR1 for graceful shutdown of emulation (TCG only; `penguin run`
+  stops the emulation with SIGTERM, which QEMU handles).
 - Creating a `.ran` file in the output directory after a non-crash shutdown.
 - Optionally enforcing a timeout for emulation and shutting down after the specified period.
 - Setting up environment variables for features like root shell, graphics, shared directory, strace, ltrace, and forced WWW.
@@ -39,6 +40,7 @@ import signal
 import threading
 import time
 from penguin import Plugin, yaml, plugins, common
+from penguin.common import EMULATION_STOP
 from penguin.defaults import vnc_password
 
 
@@ -230,10 +232,12 @@ class Core(Plugin):
                               sort_keys=False, default_flow_style=False, width=None,
                               Dumper=common.CoreDumper))
 
+        # SIGTERM is not handled here: `penguin run` stops the emulation with a
+        # SIGTERM, which QEMU's own handler (installed by qemu_init) turns into
+        # a shutdown, and penguin_run defers one that arrives before that.
+        # SIGUSR1 is the older stop request; QEMU uses it as SIG_IPI under
+        # KVM, so it works only with TCG.
         signal.signal(signal.SIGUSR1, self.graceful_shutdown)
-        # A direct SIGTERM (e.g. to the emulation process itself) gets the same
-        # graceful path, so plugin uninit still writes the final result files.
-        signal.signal(signal.SIGTERM, self.graceful_shutdown)
         self._start_signal_watcher()
 
         # Load the "timeout" plugin which is a misnomer - it's just going
@@ -303,18 +307,19 @@ class Core(Plugin):
             # During shutdown, stdout might be closed!
             pass
 
-        open(os.path.join(self.outdir, ".ran"), "w").close()
-
-        # Unload all plugins explicitly before ending analysis
-        # to ensure our uninit methods are called
-        plugins.unload_all()
-        time.sleep(1)
-
-        self.panda.end_analysis()
+        # Unload all plugins explicitly before ending analysis to ensure our
+        # uninit methods are called. End the run whatever happens in them, and
+        # mark it as run only after they have written their files.
+        try:
+            plugins.unload_all()
+            open(os.path.join(self.outdir, ".ran"), "w").close()
+            time.sleep(1)
+        finally:
+            self.panda.end_analysis()
 
     def _start_signal_watcher(self) -> None:
         """
-        Act on SIGUSR1 / SIGTERM from a helper thread.
+        Act on SIGUSR1 from a helper thread.
 
         Python runs signal handlers only on the main thread, between bytecodes.
         Here the main thread sits inside the emulator's C main loop, so for a
@@ -325,12 +330,19 @@ class Core(Plugin):
         graceful shutdown (as the timeout thread already does off the main
         thread).
         """
+        self._watcher = None
         try:
             r, w = os.pipe()
+        except OSError as e:
+            self.logger.debug(f"Signal watcher not started: {e}")
+            return
+        try:
             os.set_blocking(w, False)
             signal.set_wakeup_fd(w, warn_on_full_buffer=False)
         except (ValueError, OSError) as e:
-            # Not the main thread, or no pipe: the plain handlers still apply.
+            # Not the main thread: the plain handler still applies.
+            os.close(r)
+            os.close(w)
             self.logger.debug(f"Signal watcher not started: {e}")
             return
 
@@ -343,16 +355,45 @@ class Core(Plugin):
                 if not data:
                     return
                 for signum in data:
-                    if signum in (signal.SIGUSR1, signal.SIGTERM):
-                        self.graceful_shutdown(signum, None)
+                    if signum == signal.SIGUSR1:
+                        try:
+                            self.graceful_shutdown(signum, None)
+                        except Exception as e:
+                            # Keep watching: a later request must still work.
+                            self.logger.exception(f"Graceful stop failed: {e}")
 
-        threading.Thread(target=watch, name="core-signal-watcher", daemon=True).start()
+        thread = threading.Thread(target=watch, name="core-signal-watcher", daemon=True)
+        thread.start()
+        self._watcher = (thread, r, w)
+
+    def _stop_signal_watcher(self) -> None:
+        """Stop the watcher thread and close its pipe. Main thread only."""
+        watcher, self._watcher = getattr(self, "_watcher", None), None
+        if watcher is None:
+            return
+        thread, r, w = watcher
+        old = signal.set_wakeup_fd(-1)
+        if old not in (w, -1):
+            # Someone else's fd was installed after ours: put it back and
+            # leave ours open, as their owner may restore it later.
+            signal.set_wakeup_fd(old)
+            self._watcher = watcher
+            return
+        os.close(w)  # the reader sees EOF
+        thread.join(timeout=5)
+        os.close(r)
 
     def graceful_shutdown(self, sig: int, frame) -> None:
         """
-        Handle SIGUSR1 / SIGTERM for graceful shutdown.
+        Handle SIGUSR1 for graceful shutdown.
 
-        Runs at most once: it can be reached both from the signal watcher
+        Asks QEMU to shut down; its main loop then returns and the run's
+        pre-shutdown callback unloads every plugin on the main thread (plugin
+        uninit writes the final result files, this plugin's writes ``.ran``).
+        A request while plugins are still loading is kept until QEMU is up
+        (see penguin.common.EmulationStop), so unloading never races loading.
+
+        Acts at most once: it can be reached both from the signal watcher
         thread and, later, from the Python-level handler on the main thread.
 
         Args:
@@ -363,10 +404,8 @@ class Core(Plugin):
             if self._graceful_started:
                 return
             self._graceful_started = True
+        EMULATION_STOP.request(signal.Signals(sig).name)
         self.logger.info(f"Caught {signal.Signals(sig).name} - gracefully shutdown emulation")
-        open(os.path.join(self.outdir, ".ran"), "w").close()
-        plugins.unload_all()
-        self.panda.end_analysis()
 
     def uninit(self) -> None:
         """

@@ -1,7 +1,9 @@
 """A run that is stopped (not killed) still unloads its plugins.
 
-- ``penguin run`` turns SIGTERM into the existing graceful SIGUSR1 stop of the
-  emulation child, once.
+- ``penguin run`` turns SIGTERM and the first Ctrl+C into a SIGTERM to the
+  emulation child alone, once; QEMU shuts down on it. A second Ctrl+C kills.
+- The emulation child starts with the stop signals blocked and holds a stop
+  request until QEMU is up.
 - A run with no timeout says how to stop it without losing results.
 - The wrapper's ``down`` stops the container gracefully before removing it.
 """
@@ -23,20 +25,71 @@ WRAPPER = REPO_ROOT / "penguin"
 
 
 def _stop(monkeypatch):
+    """A GracefulStop whose signals are recorded: (pid, sig) for a signal to
+    one process, (-pgid, sig) for one to a process group."""
     sent = []
-    monkeypatch.setattr(manager.os, "getpgid", lambda pid: pid + 1000)
-    monkeypatch.setattr(manager.os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
+    monkeypatch.setattr(manager.os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    monkeypatch.setattr(manager.os, "killpg", lambda pgid, sig: sent.append((-pgid, sig)))
     return manager.GracefulStop(), sent
 
 
 def test_sigterm_is_forwarded_once_to_every_running_emulation(monkeypatch):
-    # compose runs one emulation per device, from worker threads
+    # compose runs one emulation per device, from worker threads. Each child
+    # alone gets SIGTERM (QEMU's shutdown, TCG and KVM); its helpers in the
+    # same process group are left to it.
     stop, sent = _stop(monkeypatch)
     stop.register(SimpleNamespace(pid=42))
     stop.register(SimpleNamespace(pid=43))
     stop._handler(signal.SIGTERM, None)
     stop._handler(signal.SIGTERM, None)   # a second TERM does not escalate
-    assert sorted(sent) == [(1042, signal.SIGUSR1), (1043, signal.SIGUSR1)]
+    assert sorted(sent) == [(42, signal.SIGTERM), (43, signal.SIGTERM)]
+
+
+def test_ctrl_c_stops_gracefully_and_a_second_one_kills(monkeypatch):
+    # Review found that Ctrl+C sent SIGINT to the child's whole group, so the
+    # helpers (vsock bridge, VPN, gateways) died before plugin uninit().
+    stop, sent = _stop(monkeypatch)
+    stop.register(SimpleNamespace(pid=42))
+    stop._handler(signal.SIGINT, None)
+    assert sent == [(42, signal.SIGTERM)]
+    stop._handler(signal.SIGINT, None)
+    assert sent == [(42, signal.SIGTERM), (-42, signal.SIGKILL)]
+
+
+def test_ctrl_c_after_sigterm_still_needs_a_second_one_to_kill(monkeypatch):
+    stop, sent = _stop(monkeypatch)
+    stop.register(SimpleNamespace(pid=42))
+    stop._handler(signal.SIGTERM, None)
+    stop._handler(signal.SIGINT, None)
+    assert sent == [(42, signal.SIGTERM)]
+    stop._handler(signal.SIGINT, None)
+    assert sent[-1] == (-42, signal.SIGKILL)
+
+
+def test_ctrl_c_with_no_emulation_running_interrupts(monkeypatch):
+    stop, sent = _stop(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        stop._handler(signal.SIGINT, None)
+    p = SimpleNamespace(pid=42)
+    stop.register(p)
+    stop.unregister(p)
+    with pytest.raises(KeyboardInterrupt):   # scoring: Ctrl+C works as usual
+        stop._handler(signal.SIGINT, None)
+    assert sent == []
+
+
+def test_signals_are_sent_before_anything_is_logged(monkeypatch):
+    # Review: a log write in the handler that fails or is interrupted must
+    # not keep the children from being told.
+    stop, sent = _stop(monkeypatch)
+    stop.register(SimpleNamespace(pid=42))
+
+    def boom(*a, **kw):
+        raise OSError("stderr gone")
+    monkeypatch.setattr(stop.logger, "warning", boom)
+    with pytest.raises(OSError):
+        stop._handler(signal.SIGTERM, None)
+    assert sent == [(42, signal.SIGTERM)]
 
 
 def test_sigterm_before_any_emulation_exits_at_once(monkeypatch):
@@ -65,7 +118,7 @@ def test_after_a_stop_request_no_emulation_starts(monkeypatch):
         stop.check_not_stopped()
     # one spawned in the window between the check and the request still stops
     stop.register(SimpleNamespace(pid=50))
-    assert (1050, signal.SIGUSR1) in sent
+    assert (50, signal.SIGTERM) in sent
 
 
 GRACEFUL_CHILD = r"""
@@ -77,19 +130,20 @@ open(os.path.join(out, "ready"), "w").close()
 if mode == "prep":
     time.sleep(60)
     sys.exit(0)
-# a stand-in emulation per device: on SIGUSR1 it writes its final file
+# a stand-in emulation per device: on SIGTERM it writes its final file. It
+# starts with SIGTERM blocked (GracefulStop.spawn) and unblocks it once its
+# handler is in place, as penguin_run does.
 emu = ("import signal, sys, time\n"
        "def h(s, f):\n"
        "    open(sys.argv[1], 'w').write('done')\n"
        "    sys.exit(0)\n"
-       "signal.signal(signal.SIGUSR1, h)\n"
+       "signal.signal(signal.SIGTERM, h)\n"
        "open(sys.argv[1] + '.up', 'w').close()\n"
+       "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})\n"
        "time.sleep(60)\n")
 def device(i):
     GRACEFUL_STOP.check_not_stopped()
-    p = subprocess.Popen([sys.executable, "-c", emu, os.path.join(out, f"final{i}")],
-                         preexec_fn=os.setsid)
-    GRACEFUL_STOP.register(p)
+    p = GRACEFUL_STOP.spawn([sys.executable, "-c", emu, os.path.join(out, f"final{i}")])
     p.wait()
     GRACEFUL_STOP.unregister(p)
 threads = [threading.Thread(target=device, args=(i,)) for i in range(2)]
@@ -122,6 +176,19 @@ def test_sigterm_stops_compose_style_workers_gracefully(tmp_path):
     try:
         assert _wait_for(tmp_path / "final0.up") and _wait_for(tmp_path / "final1.up")
         proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=20) == 0
+    finally:
+        proc.kill()
+    assert (tmp_path / "final0").read_text() == "done"
+    assert (tmp_path / "final1").read_text() == "done"
+    assert (tmp_path / "summary").exists()
+
+
+def test_ctrl_c_stops_compose_style_workers_gracefully(tmp_path):
+    proc = _graceful_child(tmp_path, "devices")
+    try:
+        assert _wait_for(tmp_path / "final0.up") and _wait_for(tmp_path / "final1.up")
+        proc.send_signal(signal.SIGINT)
         assert proc.wait(timeout=20) == 0
     finally:
         proc.kill()
@@ -190,11 +257,16 @@ class _Conf(dict):
 @pytest.fixture
 def initialised_core(tmp_path, monkeypatch):
     """The core plugin after its real __init__ (no timeout), with the run's
-    end and unload recorded instead of performed. Restores the process's
-    signal handlers and wakeup fd afterwards."""
+    end and unload recorded instead of performed, and a fresh stop request.
+    Stops the watcher thread and restores the process's signal handlers and
+    wakeup fd afterwards."""
+    import threading
+    from penguin.common import EmulationStop
     from penguin.testing import load_pyplugin
 
     saved = {s: signal.getsignal(s) for s in (signal.SIGUSR1, signal.SIGTERM)}
+    fds_before = set(os.listdir("/proc/self/fd"))
+    core = None
     try:
         lp = load_pyplugin(str(REPO_ROOT / "pyplugins" / "core" / "core.py"),
                            outdir=tmp_path,
@@ -203,43 +275,120 @@ def initialised_core(tmp_path, monkeypatch):
         core = lp.plugin
         ended, unloads = [], []
         core.panda = SimpleNamespace(end_analysis=lambda: ended.append(True))
-        monkeypatch.setattr(type(core).graceful_shutdown.__globals__["plugins"], "unload_all",
-                            lambda: unloads.append(True), raising=False)
-        yield core, ended, unloads
+        g = type(core).graceful_shutdown.__globals__
+        stop = EmulationStop()
+        monkeypatch.setitem(g, "EMULATION_STOP", stop)
+        monkeypatch.setattr(g["plugins"], "unload_all", lambda: unloads.append(True), raising=False)
+        yield SimpleNamespace(core=core, ended=ended, unloads=unloads, stop=stop)
     finally:
-        signal.set_wakeup_fd(-1)
+        if core is not None:
+            core._stop_signal_watcher()
         for s, h in saved.items():
             signal.signal(s, h)
+    assert not any(t.name == "core-signal-watcher" for t in threading.enumerate())
+    assert set(os.listdir("/proc/self/fd")) <= fds_before
 
 
-def test_core_init_handles_sigusr1_and_sigterm(initialised_core):
-    core, _, _ = initialised_core
-    assert signal.getsignal(signal.SIGUSR1) == core.graceful_shutdown
-    assert signal.getsignal(signal.SIGTERM) == core.graceful_shutdown
-
-
-@pytest.mark.parametrize("sig", [signal.SIGUSR1, signal.SIGTERM], ids=["SIGUSR1", "SIGTERM"])
-def test_core_stops_on_signal_without_the_main_thread(initialised_core, tmp_path, sig):
-    """The emulation's main thread sits in C, so the Python-level handler may
-    never run; the watcher thread that core's __init__ starts must do the
-    graceful stop on its own."""
+def _wait_until(cond, seconds=5):
     import time
+    deadline = time.monotonic() + seconds
+    while not cond() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return cond()
 
-    core, ended, unloads = initialised_core
+
+def test_core_init_handles_sigusr1_and_leaves_sigterm_to_qemu(initialised_core):
+    # SIGTERM is QEMU's (installed by qemu_init, it would replace core's
+    # handler anyway); before that penguin_run holds it.
+    assert signal.getsignal(signal.SIGUSR1) == initialised_core.core.graceful_shutdown
+    assert signal.getsignal(signal.SIGTERM) != initialised_core.core.graceful_shutdown
+
+
+def test_core_stops_on_sigusr1_without_the_main_thread(initialised_core, tmp_path):
+    """The emulation's main thread sits in C, so the Python-level handler may
+    never run; the watcher thread that core's __init__ starts must request
+    the stop on its own. The stop is QEMU's shutdown: plugins unload in its
+    pre-shutdown callback on the main thread, not here."""
+    t = initialised_core
+    t.stop.machine_up(lambda: t.ended.append(True))
     # Stand in for a main thread that never gets to run Python handlers: a
     # no-op handler keeps the C-level wakeup write but does nothing itself.
-    signal.signal(sig, lambda s, f: None)
-    os.kill(os.getpid(), sig)
-    deadline = time.monotonic() + 5
-    while not ended and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert ended == [True], "no graceful stop within 5 s without the main-thread handler"
-    assert unloads == [True]
-    assert (tmp_path / ".ran").exists()
-
+    signal.signal(signal.SIGUSR1, lambda s, f: None)
+    os.kill(os.getpid(), signal.SIGUSR1)
+    assert _wait_until(lambda: t.ended), "no graceful stop within 5 s without the main-thread handler"
+    assert t.ended == [True] and t.unloads == []
+    assert t.stop.reason == "SIGUSR1"
     # A second delivery (e.g. the main-thread handler, late) is a no-op.
-    core.graceful_shutdown(signal.SIGTERM, None)
-    assert ended == [True] and unloads == [True]
+    t.core.graceful_shutdown(signal.SIGUSR1, None)
+    assert t.ended == [True]
+
+
+def test_core_holds_a_stop_until_qemu_is_up(initialised_core):
+    # Review: a stop while plugins were still loading ran unload_all()
+    # concurrently with the loading.
+    t = initialised_core
+    t.core.graceful_shutdown(signal.SIGUSR1, None)
+    assert t.ended == [] and t.unloads == []
+    t.stop.machine_up(lambda: t.ended.append(True))
+    assert t.ended == [True]
+
+
+def test_core_timeout_ends_the_run_even_if_unloading_raises(initialised_core, tmp_path, monkeypatch):
+    # Review: the timeout path ran unload_all() and end_analysis() with no
+    # try/finally, and wrote .ran before unloading.
+    import threading
+    t = initialised_core
+
+    def unload_all():
+        raise RuntimeError("uninit failed")
+    monkeypatch.setattr(type(t.core).graceful_shutdown.__globals__["plugins"], "unload_all", unload_all)
+    with pytest.raises(RuntimeError):
+        t.core.shutdown_after_timeout(0, threading.Event())
+    assert t.ended == [True]
+    assert not (tmp_path / ".ran").exists()
+
+
+def test_emulation_stop_before_and_after_the_machine_is_up():
+    from penguin.common import EmulationStop
+    ends = []
+    early = EmulationStop()
+    early.request("SIGTERM")
+    early.request("SIGUSR1")
+    assert early.reason == "SIGTERM" and ends == []
+    early.machine_up(lambda: ends.append("early"))
+    late = EmulationStop()
+    late.machine_up(lambda: ends.append("late"))
+    assert ends == ["early"]
+    late.request("SIGTERM")
+    assert ends == ["early", "late"]
+
+
+def test_vpn_uninit_survives_a_vpn_that_ignores_sigterm(monkeypatch):
+    # Review: host_vpn.wait(timeout=2) raised TimeoutExpired out of uninit().
+    import types
+    import sys
+    import importlib.util
+    sys.modules.setdefault("jc", types.ModuleType("jc"))
+    spec = importlib.util.spec_from_file_location(
+        "vpn_plugin_uninit", str(REPO_ROOT / "pyplugins" / "actuation" / "vpn.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    stubborn = subprocess.Popen(["sh", "-c", 'trap "" TERM; while :; do sleep 0.1; done'])
+    bridge = subprocess.Popen(["sleep", "30"])
+    try:
+        import time
+        time.sleep(0.2)   # let sh install its trap
+        vpn = mod.VPN.__new__(mod.VPN)
+        vpn.logger = logging.getLogger("test-vpn")
+        vpn.host_vpn, vpn.host_vsock_bridge = stubborn, bridge
+        monkeypatch.setattr(mod, "running_vpns", [stubborn, bridge])
+        vpn.uninit()
+        assert stubborn.poll() == -signal.SIGKILL
+        assert mod.running_vpns == []
+    finally:
+        for p in (stubborn, bridge):
+            p.kill()
+            p.wait()
 
 
 def test_pid1_exits_on_sigterm_until_the_graceful_handler_is_installed(monkeypatch):
@@ -254,6 +403,15 @@ def test_pid1_exits_on_sigterm_until_the_graceful_handler_is_installed(monkeypat
     assert e.value.code == 143
 
 
+def test_pid1_import_from_a_thread_does_not_fail(monkeypatch):
+    import penguin
+
+    def not_main_thread(sig, h):
+        raise ValueError("signal only works in main thread of the main interpreter")
+    monkeypatch.setattr(penguin._signal, "signal", not_main_thread)
+    assert penguin._exit_on_sigterm_while_starting(pid=1) is False
+
+
 def test_sigterm_while_spawning_stops_the_child_once_registered(monkeypatch):
     # Review found: a SIGTERM after Popen() returned but before register()
     # took the "nothing started" branch, exited 143, and left the emulation
@@ -263,7 +421,7 @@ def test_sigterm_while_spawning_stops_the_child_once_registered(monkeypatch):
         p = SimpleNamespace(pid=42)       # the child exists...
         stop._handler(signal.SIGTERM, None)  # ...and the stop arrives: no exit
         stop.register(p)
-    assert sent == [(1042, signal.SIGUSR1)]
+    assert sent == [(42, signal.SIGTERM)]
 
 
 def test_sigterm_after_a_failed_spawn_still_exits(monkeypatch):
@@ -296,18 +454,105 @@ def test_run_spawns_and_registers_inside_the_guard(tmp_path, monkeypatch):
         return child
 
     monkeypatch.setattr(manager.subprocess, "Popen", popen)
-    monkeypatch.setattr(manager.PandaRunner, "catch_and_forward_sigint", lambda self, p: None)
     conf = tmp_path / "config.yaml"
     conf.write_text("")
     manager.PandaRunner().run(str(conf), str(tmp_path), str(tmp_path))
-    assert sent == [(1042, signal.SIGUSR1)]
+    assert sent == [(42, signal.SIGTERM)]
 
 
-# The graceful stop is a SIGUSR1 to the emulation's whole process group
-# (penguin run's forwarder, and coreutils timeout, which signals its group).
-# Review found that the helpers the emulation spawns took SIGUSR1's default
-# action and died before plugin uninit(), so the VPN's pcap/log could not
-# flush. They now start with SIGUSR1 ignored and are stopped by their owners.
+def test_run_backstop_stops_then_kills_the_group(tmp_path, monkeypatch):
+    # Review: in the old timeout branch the second wait could raise uncaught,
+    # and p.kill() missed the helpers in the child's group.
+    stop, sent = _stop(monkeypatch)
+    monkeypatch.setattr(manager, "GRACEFUL_STOP", stop)
+    monkeypatch.setattr(stop, "install", lambda: True)
+    waits = []
+
+    class HungChild:
+        pid = 42
+        returncode = -9
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("penguin_run", timeout)
+            return -9
+
+    monkeypatch.setattr(manager.subprocess, "Popen", lambda cmd, **kw: HungChild())
+    conf = tmp_path / "config.yaml"
+    conf.write_text("")
+    with pytest.raises(RuntimeError, match="Missing"):
+        manager.PandaRunner().run(str(conf), str(tmp_path), str(tmp_path), timeout=30)
+    assert waits == [150, 120, None]
+    assert sent == [(42, signal.SIGTERM), (-42, signal.SIGKILL)]
+
+
+def test_run_command_has_no_timeout_wrapper(tmp_path, monkeypatch):
+    # The backstop is in PandaRunner, so the child it signals is penguin_run
+    # itself (coreutils timeout would have passed SIGTERM to the whole group).
+    stop, sent = _stop(monkeypatch)
+    monkeypatch.setattr(manager, "GRACEFUL_STOP", stop)
+    monkeypatch.setattr(stop, "install", lambda: True)
+    cmds = []
+
+    class Child:
+        pid = 42
+        returncode = 0
+
+        def wait(self, timeout=None):
+            (tmp_path / ".ran").touch()
+            return 0
+
+    def popen(cmd, **kw):
+        cmds.append((cmd, kw))
+        return Child()
+    monkeypatch.setattr(manager.subprocess, "Popen", popen)
+    conf = tmp_path / "config.yaml"
+    conf.write_text("")
+    manager.PandaRunner().run(str(conf), str(tmp_path), str(tmp_path), timeout=30)
+    (cmd, kw), = cmds
+    assert cmd[1:3] == ["-m", "penguin.penguin_run"]
+    assert kw.get("start_new_session") is True
+
+
+SPAWNED = r"""
+import os, signal, sys, time
+blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+print(sorted(int(s) for s in blocked), flush=True)
+time.sleep(1)   # a stop sent now must not kill this process...
+from penguin.penguin_run import _defer_stop_signals
+from penguin.common import EMULATION_STOP
+_defer_stop_signals()
+time.sleep(0.2)
+print(EMULATION_STOP.reason, flush=True)   # ...it is held for QEMU
+"""
+
+
+def test_emulation_child_holds_a_stop_sent_while_it_starts(monkeypatch):
+    """Review: a stop that reached the child before its handler was installed
+    killed it (default action), and the run then exited 0 with no results."""
+    import sys
+    stop = manager.GracefulStop()
+    env = dict(os.environ, PYTHONPATH=str(REPO_ROOT / "src") + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    p = stop.spawn([sys.executable, "-c", SPAWNED], env=env, stdout=subprocess.PIPE, text=True)
+    try:
+        assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == before
+        os.kill(p.pid, signal.SIGTERM)
+        out, _ = p.communicate(timeout=60)
+    finally:
+        p.kill()
+    assert p.returncode == 0
+    blocked, reason = out.split("\n")[:2]
+    assert {int(signal.SIGTERM), int(signal.SIGUSR1)} <= set(eval(blocked))
+    assert reason == "SIGTERM"
+
+
+# The core plugin's older graceful stop is a SIGUSR1, which callers may send to
+# the emulation's whole process group (e.g. coreutils timeout signals its
+# group). Review found that the helpers the emulation spawns took SIGUSR1's
+# default action and died before plugin uninit(), so the VPN's pcap/log could
+# not flush. They now start with SIGUSR1 ignored and are stopped by their owners.
 
 def _alive_after_sigusr1(proc):
     import time

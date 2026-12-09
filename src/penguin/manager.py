@@ -178,41 +178,61 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
     return score
 
 
-def _sigusr1_group(pid: int) -> bool:
-    """Send SIGUSR1 (the core plugin's graceful stop) to ``pid``'s process group."""
+def _signal_pid(pid: int, sig: int) -> bool:
     try:
-        os.killpg(os.getpgid(pid), signal.SIGUSR1)
+        os.kill(pid, sig)
         return True
     except ProcessLookupError:
         return False
 
 
+def _kill_group(pid: int) -> bool:
+    """SIGKILL the emulation child's process group (its session: the child
+    calls setsid, so the group id is its pid), helpers included."""
+    try:
+        os.killpg(pid, signal.SIGKILL)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+#: Blocked in an emulation child from its first instruction; penguin_run
+#: installs handlers that keep a stop request until QEMU is up, then unblocks.
+CHILD_DEFERRED_SIGNALS = frozenset({signal.SIGTERM, signal.SIGUSR1})
+
+
 class GracefulStop:
     """
-    Process-wide SIGTERM handling for ``penguin run`` and ``penguin compose``.
+    Process-wide SIGTERM / SIGINT handling for ``penguin run`` and ``penguin compose``.
 
     ``docker stop`` / ``penguin down`` send SIGTERM to the container's main
     process, which is this one (PID 1, so without a handler the signal is
-    ignored and the container is killed when the grace period ends). The
-    handler must be installed from the main thread, before any preparation
-    starts, and must cover every emulation child the process runs: compose
-    starts one per device from worker threads.
+    ignored and the container is killed when the grace period ends). Ctrl+C
+    sends SIGINT to it. The handler must be installed from the main thread,
+    before any preparation starts, and must cover every emulation child the
+    process runs: compose starts one per device from worker threads.
 
-    - Emulation children running: each gets SIGUSR1, which the core plugin
-      handles by unloading plugins (writing the final result files) and
-      ending the analysis. The process then finishes normally.
+    - Emulation children running: each gets SIGTERM, to its own pid only.
+      QEMU handles it by shutting down; the run then unloads its plugins
+      (writing the final result files) and exits. This works under TCG and
+      KVM. The helpers a child started (vsock bridge, VPN, gateways) are not
+      signalled; the child stops them after its plugins unload. The process
+      then finishes normally.
     - No emulation started yet (config checks, image generation): there are
-      no results to keep, so the process exits at once (SystemExit 143)
-      instead of waiting out the grace period.
-    - Emulations already finished (scoring, summary): the process finishes.
+      no results to keep, so the process exits at once (SystemExit 143 for
+      SIGTERM, KeyboardInterrupt for SIGINT) instead of waiting out the
+      grace period.
+    - Emulations already finished (scoring, summary): SIGTERM lets the
+      process finish; SIGINT interrupts it as usual.
+    - A second Ctrl+C SIGKILLs every running child's process group. A repeated
+      SIGTERM does not escalate.
 
-    Children registered after the stop request get SIGUSR1 straight away, and
-    :meth:`check_not_stopped` keeps new ones from starting. Spawn and
-    register inside :meth:`spawning`: a SIGTERM that arrives after the child
-    exists but before it is registered then counts as "emulation running"
-    and the child is stopped when it registers, instead of the process
-    exiting and leaving the child (in its own session) running. A repeated
-    SIGTERM does not escalate.
+    Children registered after the stop request get SIGTERM straight away, and
+    :meth:`check_not_stopped` keeps new ones from starting. Start children
+    with :meth:`spawn`: a SIGTERM that arrives after the child exists but
+    before it is registered then counts as "emulation running" and the child
+    is stopped when it registers, instead of the process exiting and leaving
+    the child (in its own session) running.
     """
 
     def __init__(self) -> None:
@@ -223,38 +243,55 @@ class GracefulStop:
         self._children: set = set()
         self._spawning = 0
         self.requested = False
+        self._sigints = 0
         self._started = False
         self.installed = False
 
     def install(self) -> bool:
-        """Install the SIGTERM handler. Must be called from the main thread."""
+        """Install the SIGTERM and SIGINT handlers. Must be called from the main thread."""
         try:
             signal.signal(signal.SIGTERM, self._handler)
+            signal.signal(signal.SIGINT, self._handler)
         except ValueError:
             return self.installed
         self.installed = True
         return True
 
     def _handler(self, signum, frame) -> None:
-        if self.requested:
-            self.logger.warning("SIGTERM received again; graceful stop already requested")
-            return
-        self.requested = True
+        # Signals first, logging after: a log write that is interrupted or
+        # fails must not keep the children from being told.
         with self._lock:
             children = list(self._children)
             started = self._started
             spawning = self._spawning
-        if children:
-            self.logger.warning(
-                f"SIGTERM received, stopping {len(children)} emulation(s) gracefully "
-                "(plugins unload, results are written)")
-            for pid in children:
-                _sigusr1_group(pid)
-        if spawning:
-            self.logger.warning(
-                "SIGTERM received while an emulation is starting; it will be "
-                "stopped gracefully once started")
+        if signum == signal.SIGINT:
+            self._sigints += 1
+            if self._sigints > 1 and children:
+                for pid in children:
+                    _kill_group(pid)
+                self.logger.error("Second Ctrl+C: killed the emulation(s); final result files are lost")
+                return
+            if not (children or spawning):
+                # Nothing to stop gracefully: interrupt as usual.
+                raise KeyboardInterrupt
+        repeated = self.requested
+        self.requested = True
         if children or spawning:
+            if repeated:
+                self.logger.warning(f"{signal.Signals(signum).name} received again; graceful stop already requested"
+                                    + (" (Ctrl+C again to kill)" if signum == signal.SIGINT else ""))
+                return
+            for pid in children:
+                _signal_pid(pid, signal.SIGTERM)
+            if children:
+                self.logger.warning(
+                    f"{signal.Signals(signum).name} received, stopping {len(children)} emulation(s) gracefully "
+                    "(plugins unload, results are written"
+                    + ("; Ctrl+C again to kill" if signum == signal.SIGINT else "") + ")")
+            if spawning:
+                self.logger.warning(
+                    f"{signal.Signals(signum).name} received while an emulation is starting; it will be "
+                    "stopped gracefully once started")
             return
         if not started:
             self.logger.warning("SIGTERM received before the emulation started; exiting")
@@ -264,7 +301,7 @@ class GracefulStop:
     def check_not_stopped(self) -> None:
         """Raise if a stop was requested, so no new emulation starts."""
         if self.requested:
-            raise RuntimeError("Stop requested (SIGTERM) before this emulation started; not starting it")
+            raise RuntimeError("Stop requested before this emulation started; not starting it")
 
     @contextlib.contextmanager
     def spawning(self):
@@ -277,13 +314,30 @@ class GracefulStop:
             with self._lock:
                 self._spawning -= 1
 
+    def spawn(self, cmd, **kwargs) -> subprocess.Popen:
+        """Start an emulation child in its own session and register it.
+
+        The child starts with :data:`CHILD_DEFERRED_SIGNALS` blocked (the
+        calling thread's signal mask is inherited), so a stop sent while it is
+        still starting up stays pending rather than killing it. penguin_run
+        then holds the request until QEMU is up (common.EmulationStop).
+        """
+        with self.spawning():
+            old = signal.pthread_sigmask(signal.SIG_BLOCK, CHILD_DEFERRED_SIGNALS)
+            try:
+                p = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, old)
+            self.register(p)
+        return p
+
     def register(self, p: subprocess.Popen) -> None:
         with self._lock:
             self._children.add(p.pid)
             self._started = True
         if self.requested:
             # The request came between check_not_stopped() and the spawn.
-            _sigusr1_group(p.pid)
+            _signal_pid(p.pid, signal.SIGTERM)
 
     def unregister(self, p: subprocess.Popen) -> None:
         with self._lock:
@@ -308,52 +362,6 @@ class PandaRunner:
         Initialize the PandaRunner.
         """
         self.logger = getColoredLogger("penguin.run_manager")
-
-    def _send_sigusr1(self, pid: int) -> bool:
-        """
-        Send SIGUSR1 to the process group of the given PID.
-
-        :param pid: Process ID.
-        :type pid: int
-        :return: True if successful, False otherwise.
-        :rtype: bool
-        """
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGUSR1)
-            return True
-        except ProcessLookupError:
-            self.logger.warning(f"Process {pid} not found when trying to send SIGUSR1")
-            return False
-
-    def catch_and_forward_sigint(self, p: subprocess.Popen) -> None:
-        """
-        Install a SIGINT handler that escalates to SIGKILL on repeated Ctrl+C.
-
-        :param p: Subprocess to forward signals to.
-        :type p: subprocess.Popen
-        """
-        self._sigint_count = 0
-
-        def handler(signum, frame):
-            self._sigint_count += 1
-            if self._sigint_count == 1:
-                self.logger.warning("SIGINT received, forwarding to subprocess group (Ctrl+C again to force kill)...")
-                try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGINT)
-                except Exception as e:
-                    self.logger.error(f"Failed to send SIGINT to process group: {e}")
-            else:
-                self.logger.error("Second SIGINT received, force killing subprocess group!")
-                try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-                except Exception as e:
-                    self.logger.error(f"Failed to send SIGKILL to process group: {e}")
-        try:
-            signal.signal(signal.SIGINT, handler)
-        except ValueError:
-            # compose runs each device in a worker thread; SIGINT forwarding is only
-            # installable from the main thread, so Ctrl+C escalation is skipped there.
-            pass
 
     def run(
         self,
@@ -396,28 +404,16 @@ class PandaRunner:
         # So we run it in an isolated process through penguin.penguin_run
         # which is a wrapper to call that script with: run_config(config=argv[1], out=argv[2], qcows=argv[3])
 
-        # Let's call via system instead of subprocess
-        timeout_s = None
-        timeout_cmd = []
+        # The run stops itself at its timeout (core plugin). As a backstop, if
+        # it is still running 2 minutes later it is asked to stop gracefully
+        # (SIGTERM), and 2 minutes after that its process group is killed.
+        # (This was `timeout -s SIGUSR1 -k 120`; the stop is now a SIGTERM to
+        # the child alone, which QEMU handles under TCG and KVM, and timeout
+        # would have signalled the whole group, helpers included.)
+        timeout_s = timeout + 120 if timeout else None
+        kill_after_s = 120
 
-        if timeout:
-            # We'll give 3x run time to account for startup and shutdown processing time?
-            timeout_s = timeout + 120  # First send singal 2 minutes after timeout
-            timeout_ks = 120  # If signal is ignored, kill 2 minutes later
-            timeout_cmd = [
-                "timeout",
-                "-s",
-                "SIGUSR1",
-                "-k",
-                str(timeout_ks),
-                str(timeout_s),
-            ]
-
-        # SYSTEM() - not my favorite, but we need to kill the subprocess if it hangs.
         # Qemu output goes into out_dir/../qemu_std{out,err}.txt
-        # Some initial python output will be returned in the system() call, so let's print it
-        # full_cmd = f"{timeout_cmd}python3 -m penguin.penguin_run {conf_yaml} {out_dir} {proj_dir}/qcows"
-        # print(system(full_cmd))
 
         # Python subprocess. No pipe (pipes can get full and deadlock the child!)
         assert os.path.isfile(conf_yaml), f"Config file {conf_yaml} not found"
@@ -429,7 +425,7 @@ class PandaRunner:
         # the packaged environment. sys.executable is the same interpreter that
         # imported penguin here, so the child always finds it (and this is
         # equally correct on the Docker image).
-        cmd = timeout_cmd + [
+        cmd = [
             sys.executable,
             "-m",
             "penguin.penguin_run",
@@ -479,21 +475,20 @@ class PandaRunner:
         p = None
         try:
             # Without stdout argument, the output will be printed to the console - great
-            with GRACEFUL_STOP.spawning():
-                p = subprocess.Popen(cmd, preexec_fn=os.setsid, env=popen_env)
-                GRACEFUL_STOP.register(p)
-            self.catch_and_forward_sigint(p)
-            p.wait(timeout=timeout_s + 10 if timeout_s else None)
-        except subprocess.TimeoutExpired:
-            self.logger.info(
-                f"Timeout expired for {conf_yaml} after {timeout_s} seconds"
-            )
-            self._send_sigusr1(p.pid)
-            p.wait(timeout=10)
-            if p:
-                p.kill()
-        except subprocess.CalledProcessError as e:
-            self.logger.error(f"Error running {conf_yaml}: {e}")
+            p = GRACEFUL_STOP.spawn(cmd, env=popen_env)
+            try:
+                p.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                self.logger.warning(
+                    f"{conf_yaml} still running {timeout_s} s after start; stopping it gracefully")
+                _signal_pid(p.pid, signal.SIGTERM)
+                try:
+                    p.wait(timeout=kill_after_s)
+                except subprocess.TimeoutExpired:
+                    self.logger.error(
+                        f"{conf_yaml} did not stop within {kill_after_s} s; killing it")
+                    _kill_group(p.pid)
+                    p.wait()
         finally:
             if p is not None:
                 GRACEFUL_STOP.unregister(p)

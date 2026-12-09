@@ -623,7 +623,7 @@ def run_compose(
     except ImportError:
         pass
 
-    # On the main thread, before the device workers start: a SIGTERM then
+    # On the main thread, before the device workers start: a SIGTERM or Ctrl+C then
     # stops every running device gracefully, and devices not yet started
     # do not start (see manager.GracefulStop).
     from .manager import GRACEFUL_STOP
