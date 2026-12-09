@@ -75,8 +75,12 @@ does not, so a new WARN in igloo_driver still fails there.
 
 Wedged guests (ConsoleWatch, used by test.py while the guest runs): after a
 crash-class splat (WEDGE_KINDS) the run is stopped once the console has been
-quiet for a while. A run with no crash-class splat is never stopped, however
-slow or quiet it is.
+quiet for a while (``quiet``, 120 s by default).
+
+Stalled guests (ConsoleWatch ``stall``): a guest whose console has been
+silent for ``stall`` seconds before the suite finished counts as stalled, crash
+or no crash. test.py then records diagnostics and stops the run. A run that
+is slow but still printing is never stopped by either check.
 
 Exit status of the CLI: 0 clean (or every splat allowed or report-only), 1 at
 least one splat that fails the run, 2 usage error.
@@ -161,6 +165,11 @@ WEDGE_KINDS = frozenset({"panic", "init-death", "crash", "bug", "kasan", "memory
 WARN_KINDS = frozenset({"warn"})
 WARN_TAINT_FLAGS = frozenset({"W"})
 DEFAULT_WEDGE_QUIET = 120.0
+# Console silence before a guest counts as stalled, crash or no crash. The
+# longest silences in passing local TCG runs of the whole suite were 28-58 s
+# (owned_iface.sh, which sleeps 30 s); CI runners under load run the suite up
+# to ~1.5x slower than that. 180 s leaves about 3x on the longest seen.
+DEFAULT_STALL_QUIET = 180.0
 
 # do_ade (MIPS address error) is only a frame name; count it only on its own.
 DO_ADE = re.compile(r"\bdo_ade\b")
@@ -438,8 +447,9 @@ class ConsoleWatch:
     while on its own shutdown with a quiet console).
     """
 
-    def __init__(self, quiet=DEFAULT_WEDGE_QUIET, allow=(), arch=None, kernel=None):
+    def __init__(self, quiet=DEFAULT_WEDGE_QUIET, allow=(), arch=None, kernel=None, stall=0):
         self.quiet = quiet
+        self.stall = stall
         self.allow = allow
         self.arch = arch
         self.kernel = kernel
@@ -447,14 +457,36 @@ class ConsoleWatch:
         self.last_change = None
         self.crash = None
         self.ended = False
+        # The suite printed its last line (the taint line run_tests.sh prints
+        # after the last test, or the normal end): what follows is shutdown.
+        self.finished = False
+        self.test = "boot"
+        self.last_line = ""
+        # Longest console silence so far while the suite ran, and its test.
+        self.longest = (0.0, "boot")
 
     def update(self, text, now):
         if self.size is not None and len(text) == self.size:
             return
+        if self.last_change is not None and not self.finished:
+            gap = now - self.last_change
+            if gap > self.longest[0]:
+                self.longest = (gap, self.test)
+        # The new output, from the start of the line it continues.
+        start = text.rfind("\n", 0, self.size) + 1 if self.size is not None and len(text) > self.size else 0
+        new = text[start:]
         self.size = len(text)
         self.last_change = now
+        tests = TEST_MARKER.findall(new)
+        if tests:
+            self.test = tests[-1]
+        lines = [ln for ln in ANSI.sub("", new).splitlines() if ln.strip()]
+        if lines:
+            self.last_line = lines[-1].strip()
         if NORMAL_END.search(text):
             self.ended = True
+        if self.ended or TAINT_LINE.search(new):
+            self.finished = True
         if self.crash is None:
             # The taint flags only appear at the end of the run; skip them.
             splats, _ = scan_text(text, taint_ok="")
@@ -468,6 +500,19 @@ class ConsoleWatch:
         if self.crash is None or self.ended or now - self.last_change < self.quiet:
             return None
         return self.crash
+
+    def stalled(self, now):
+        """True once the console has been silent ``stall`` seconds before the
+        suite finished (0 disables)."""
+        return bool(self.stall and self.last_change is not None and not self.finished
+                    and now - self.last_change >= self.stall)
+
+
+def describe_stall(watch, now):
+    """One line for a stalled run, naming the test that was running."""
+    crash = f"; earlier {watch.crash['kind']} splat at console.log:{watch.crash['line']}" if watch.crash else ""
+    return (f"guest console silent for {now - watch.last_change:.0f} s during test {watch.test} "
+            f"(last line: {watch.last_line[:120]!r}{crash}); run stopped, see stall_diagnostics.txt")
 
 
 def describe_wedge(s, quiet):

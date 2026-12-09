@@ -331,18 +331,23 @@ jobs:
 
       - name: Test for ${{ matrix.arch }} kernel ${{ matrix.kernel }}
         if: ${{ needs.changes.outputs.run_tests == 'true' }}
-        # 20m (was 10m): the test_target suite now drives full CPython per
-        # python test instead of micropython, which pushes slow-emulated arches
-        # (powerpc64, loongarch64) past the old 10m budget. Now single-kernel per
-        # job (see the matrix), so this is a generous upper bound.
+        # 12m (was 20m). Passing runs of this step took 2.4-9.2 min in the
+        # merge queue over 2026-10..12 (25 runs x 17 cells), the slow end when
+        # several queue runs share the runner nodes. A guest that stops
+        # printing is stopped well before this: test.py's --stall-timeout
+        # (180 s of console silence before the suite finished, crash or not)
+        # and --wedge-timeout (120 s after a crash splat) first write
+        # results/latest/stall_diagnostics.txt (vCPU registers over QMP,
+        # console tail) and name the running test in the job summary, then
+        # stop the run. This timeout is left for a guest that is slow but
+        # still printing.
         #
         # --warn-report-only: kernel WARNs (and the W taint flag) are listed
         # in the job summary and console_scan.xml but do not fail penguin's
         # CI; crashes, BUG, KASAN, lockups etc. still do. The driver CI runs
         # test.py without it, so a new WARN still fails there. Also passed to
-        # the isolated fixtures below. A crashed guest that goes quiet is
-        # stopped after test.py's --wedge-timeout (120 s), not this timeout.
-        run: timeout 20m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} --warn-report-only
+        # the isolated fixtures below.
+        run: timeout 12m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} --warn-report-only
 
       # Fixtures that cannot live in the merged suite, run standalone on one
       # combo. `test.py -t` strips every other patches/tests entry, so each of
