@@ -14,4 +14,8 @@ for f in /tests/*; do
     echo "$f FAIL"
   fi
 done
+# console_scan.py fails the run on unexpected kernel taint flags (W, D, B, L,
+# ...), which the kernel sets even when a report's text never reaches the
+# console or is garbled there.
+echo "test_target kernel taint mask: $(/igloo/utils/busybox cat /proc/sys/kernel/tainted)"
 exit 0

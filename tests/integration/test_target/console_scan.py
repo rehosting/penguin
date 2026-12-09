@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Kernel console crash scanner for test_target.
 
-    console_scan.py [--allow FILE] [--arch ARCH] [--kernel VER] [--json] <console.log>...
+    console_scan.py [--allow FILE] [--arch ARCH] [--kernel VER] [--taint-ok FLAGS] [--json]
+                    <console.log>...
 
 test.py runs this on results/latest/console.log after every guest. The run
 fails if the console holds any kernel crash or warning that the allowlist
@@ -32,8 +33,21 @@ What counts as a splat (first match per line wins, see SIGS):
               entry" and "sysfs: cannot create duplicate filename", which
               4.10 prints without a WARNING: line
 
-Only kernel lines count: a line must carry a printk timestamp ("[   1.234]"),
-unless the console has none at all. Test output (no timestamp) never matches.
+  taint       a kernel taint flag outside --taint-ok (default "OE": igloo.ko
+              is out of tree and unsigned) in the "test_target kernel taint
+              mask: N" line scripts/run_tests.sh prints after the last test;
+              one entry per flag, e.g. W (a WARN fired), D (an oops), B (bad
+              page), L (soft lockup). It needs no report text, so it catches
+              reports that were garbled on the console or printed below the
+              console loglevel. Not every report taints: lockdep and RCU
+              lockdep reports do not.
+
+Only kernel lines count: a line must carry a printk timestamp ("[   1.234]")
+anywhere on it, unless the console has none at all. Test output (no
+timestamp) never matches. A signature line with no timestamp, which happens
+when guest output lands in the middle of a kernel line, still counts when the
+next timestamped line, within a few lines, is part of a report (Modules
+linked in, CPU/PID, a register or stack dump, ...).
 Everything from the normal end-of-run panic on is ignored (its stack dump is
 expected). Consecutive lines of one report are grouped into one splat, which
 records the test that was running ("Running test <name>" from
@@ -49,6 +63,10 @@ Allowlist (YAML, a list of entries; every given field must match):
     kernel: ["6.13"]               # optional
     reason: "why this is known, and when to delete the entry"
 
+A report that taints the kernel (a WARN sets W, an oops D) also fails the
+run through its taint flag, so allowing it takes a second entry for that
+flag: `kind: taint`, `match: "kernel taint W:"`.
+
 Exit status of the CLI: 0 clean (or every splat allowed), 1 at least one
 splat not allowed, 2 usage error.
 """
@@ -63,10 +81,26 @@ ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 TS = re.compile(r"\[\s*\d+\.\d+\]")
 NORMAL_END = re.compile(r"Kernel panic - not syncing: Attempted to kill init! exitcode=0x0*0\b")
 INIT_DEATH = re.compile(r"Attempted to kill init! exitcode=(0x[0-9a-fA-F]+)")
-TEST_MARKER = re.compile(r"Running test (\S+)")
+TEST_MARKER = re.compile(r"Running test ([^\s\[]+)")
+TAINT_LINE = re.compile(r"test_target kernel taint mask: (\d+)")
+# Bit -> (letter, meaning), from kernel/panic.c taint_flags.
+TAINT_FLAGS = {
+    0: ("P", "proprietary module loaded"), 1: ("F", "module force-loaded"),
+    2: ("S", "SMP with CPUs not designed for it / out-of-spec system"),
+    3: ("R", "module force-unloaded"), 4: ("M", "machine check"),
+    5: ("B", "bad page reference or unexpected page flags"),
+    6: ("U", "taint requested by userspace"), 7: ("D", "kernel died (oops or BUG)"),
+    8: ("A", "ACPI table overridden"), 9: ("W", "kernel issued a warning"),
+    10: ("C", "staging driver loaded"), 11: ("I", "firmware bug workaround"),
+    12: ("O", "out-of-tree module loaded"), 13: ("E", "unsigned module loaded"),
+    14: ("L", "soft lockup"), 15: ("K", "kernel live-patched"),
+    16: ("X", "auxiliary taint"), 17: ("T", "struct randomization plugin"),
+    18: ("N", "in-kernel test run"),
+}
+DEFAULT_TAINT_OK = "OE"
 
 SEVERITY = {"panic": 9, "init-death": 9, "crash": 8, "kasan": 7, "memory": 7,
-            "ubsan": 6, "locking": 6, "stall": 5, "bug": 5, "warn": 3}
+            "ubsan": 6, "locking": 6, "stall": 5, "bug": 5, "taint": 4, "warn": 3}
 
 # (kind, regex). Order matters: the first match wins for a line.
 SIGS = [
@@ -119,13 +153,52 @@ CUT_HERE = re.compile(r"\[ cut here \]")
 # a new report, even when it comes within GROUP_LINES of the last one.
 STACK = re.compile(r"Call Trace:|Call trace:|Backtrace:|\((unwind|dump)_backtrace\)|^Stack : |"
                    r"^\[<[0-9a-f]+>\]|^\[[0-9a-f]{8,16}\] \[[0-9a-f]{8,16}\]")
+# Lines that follow a report's first line. An untimestamped signature line
+# counts only when the next timestamped line is one of these.
+REPORT_FOLLOW = re.compile(r"Modules linked in:|CPU: \d+ (UID: \d+ )?PID: \d+|Hardware name:|"
+                           r"PC is at|LR is at|pc : |RIP: |epc\s*:|NIP[: ]|era\s*:|"
+                           r"WARNING: CPU: \d+ PID:|---\[ end trace|in_atomic\(\)|"
+                           r"Read of size|Write of size|\[ cut here \]")
+FOLLOW_LINES = 4     # how far after an untimestamped signature to look for that
 GROUP_LINES = 15     # a new signature this close to an open splat belongs to it
 DETAIL_LINES = 60    # lines after a splat's start searched for where/comm/trace
 BODY_LINES = 80      # lines kept per splat for allowlist `trace` matching
 
 
-def scan_text(text):
-    """Return (splats, summary) for one console's text."""
+def _signature(ln):
+    for kind, rx in SIGS:
+        if rx.search(ln):
+            return kind
+    return None
+
+
+def _followed_by_report(lines, i):
+    """True if the first timestamped line within FOLLOW_LINES after lines[i-1]
+    is part of a report (and not the normal end-of-run panic)."""
+    for nxt in lines[i:i + FOLLOW_LINES]:
+        t = TS.search(nxt)
+        if not t:
+            continue
+        rest = nxt[t.end():]
+        return bool(not NORMAL_END.search(nxt) and (REPORT_FOLLOW.search(rest) or STACK.search(rest.strip())))
+    return False
+
+
+def _taint_letters(mask):
+    out = [TAINT_FLAGS.get(b, (f"bit{b}", ""))[0] for b in range(mask.bit_length()) if mask >> b & 1]
+    return sorted(out, key=lambda f: (len(f), f))
+
+
+def taint_flags(mask):
+    """Letters for the bits set in a /proc/sys/kernel/tainted value, e.g. 4608 -> "OW"."""
+    return "".join(_taint_letters(mask))
+
+
+def scan_text(text, taint_ok=DEFAULT_TAINT_OK):
+    """Return (splats, summary) for one console's text.
+
+    ``taint_ok`` is the set of taint letters a clean run may have.
+    """
     lines = [ANSI.sub("", ln).replace("\r", "") for ln in text.splitlines()]
     have_ts = any(TS.search(ln) for ln in lines)
     ctx = "boot"
@@ -134,22 +207,37 @@ def scan_text(text):
     normal_end = False
     init_exit = None
     tests_seen = 0
+    taint = None
+    taint_line = None
     for i, ln in enumerate(lines, 1):
+        ts = TS.search(ln)
         m = TEST_MARKER.search(ln)
-        if m and not TS.search(ln):
+        # A kernel line can land on the marker's line; the marker still counts
+        # when it comes before the timestamp.
+        if m and (not ts or m.start() < ts.start()):
             ctx = m.group(1)
             tests_seen += 1
             cur = None
-            continue
+            if not ts:
+                continue
+        m = TAINT_LINE.search(ln)
+        if m:
+            taint, taint_line = int(m.group(1)), i
         m = INIT_DEATH.search(ln)
         if m:
             init_exit = m.group(1)
         if NORMAL_END.search(ln):
             normal_end = True
             break           # the rest is the expected end-of-run panic dump
-        if have_ts and not TS.search(ln):
-            continue
-        body = ln[TS.search(ln).end():].strip() if TS.search(ln) else ln.strip()
+        untimestamped = False
+        if have_ts and not ts:
+            # Guest output that landed in the middle of a kernel line can push
+            # its timestamp onto another line. Count such a line only if it
+            # is a signature followed by a timestamped report.
+            if not (_signature(ln) and _followed_by_report(lines, i)):
+                continue
+            untimestamped = True
+        body = ln[ts.end():].strip() if ts else ln.strip()
         if cur and i - cur["line"] <= BODY_LINES and not cur.get("closed"):
             cur["body"].append(body)
         if END_BLOCK.search(ln):
@@ -168,11 +256,7 @@ def scan_text(text):
                 c = COMM.search(ln)
                 if c:
                     cur["comm"] = c.group(1)
-        hit = None
-        for kind, rx in SIGS:
-            if rx.search(ln):
-                hit = kind
-                break
+        hit = _signature(ln)
         if hit is None and DO_ADE.search(ln) and not (cur and i - cur["line"] <= DETAIL_LINES):
             hit = "crash"
         if hit is None:
@@ -194,6 +278,8 @@ def scan_text(text):
             continue
         cur = {"kind": hit, "line": i, "test": ctx, "text": body[:200], "cut": is_cut,
                "also": [], "body": [body]}
+        if untimestamped:
+            cur["untimestamped"] = True
         w = WHERE.search(ln)
         if w:
             cur["where"] = w.group(0)[:100]
@@ -210,8 +296,19 @@ def scan_text(text):
         s.pop("stack", None)
         s["severity"] = SEVERITY[s["kind"]]
         out.append(s)
+    flags = taint_flags(taint) if taint is not None else None
+    if taint is not None:
+        for f in _taint_letters(taint):
+            if f in taint_ok:
+                continue
+            bit = next((b for b, (lt, _) in TAINT_FLAGS.items() if lt == f), None)
+            desc = TAINT_FLAGS[bit][1] if bit is not None else "unknown taint bit"
+            text = f"kernel taint {f}: {desc} (/proc/sys/kernel/tainted={taint}, flags {flags})"
+            out.append({"kind": "taint", "line": taint_line, "test": "end-of-run", "text": text,
+                        "also": [], "body": [text], "severity": SEVERITY["taint"]})
     summary = {"normal_end": normal_end, "init_exit": init_exit,
-               "tests_seen": tests_seen, "last_test": ctx, "lines": len(lines)}
+               "tests_seen": tests_seen, "last_test": ctx, "lines": len(lines),
+               "taint": taint, "taint_flags": flags, "taint_ok": taint_ok}
     return out, summary
 
 
@@ -268,10 +365,10 @@ def _allowed_by(s, allow, arch, kernel):
     return None
 
 
-def scan_console(path, allow=(), arch=None, kernel=None):
+def scan_console(path, allow=(), arch=None, kernel=None, taint_ok=DEFAULT_TAINT_OK):
     """Scan one console.log. Returns a dict: summary + splats (each marked allowed or not)."""
     p = Path(path)
-    splats, summary = scan_text(p.read_text(errors="replace"))
+    splats, summary = scan_text(p.read_text(errors="replace"), taint_ok)
     for s in splats:
         e = _allowed_by(s, allow, arch, kernel)
         s["allowed"] = e is not None
@@ -289,7 +386,14 @@ def scan_console(path, allow=(), arch=None, kernel=None):
 def _one_line(s):
     where = f"  [{s['where']}]" if s.get("where") else ""
     comm = f"  comm={s['comm']}" if s.get("comm") else ""
-    return f"{s['kind']:<10} test={s['test']}  console.log:{s['line']}  {s['text']}{where}{comm}"
+    nots = "  (no timestamp on this line)" if s.get("untimestamped") else ""
+    return f"{s['kind']:<10} test={s['test']}  console.log:{s['line']}  {s['text']}{where}{comm}{nots}"
+
+
+def _taint_note(summ):
+    if summ.get("taint") is None:
+        return "Kernel taint: no taint line on the console"
+    return f"Kernel taint: {summ['taint']} ({summ['taint_flags'] or 'none'}; expected at most {summ['taint_ok']})"
 
 
 def format_text(result, label=None):
@@ -307,6 +411,7 @@ def format_text(result, label=None):
     if ok:
         out.append(f"  {len(ok)} allowed splat(s):")
         out += ["    " + _one_line(s) + f"\n      allowed: {s['allowed_reason']}" for s in ok]
+    out.append("  " + _taint_note(summ))
     if not summ["normal_end"]:
         out.append(f"  note: no normal end of run on the console (init exit {summ['init_exit']}, "
                    f"last test {summ['last_test']})")
@@ -321,7 +426,7 @@ def format_markdown(result, label):
     head += (f"**{len(bad)} splat(s) not allowed**" if bad else "clean")
     if summ["splats"] - len(bad):
         head += f", {summ['splats'] - len(bad)} allowed"
-    rows = ["", head, ""]
+    rows = ["", head, "", _taint_note(summ), ""]
     if result["splats"]:
         rows += ["| kind | test | console.log line | first line | where | allowed |",
                  "|---|---|---|---|---|---|"]
@@ -371,6 +476,8 @@ def main(argv=None):
                     help="allowlist YAML (default: console_scan_allow.yaml next to this script; '' for none)")
     ap.add_argument("--arch", help="guest arch, for arch-scoped allowlist entries")
     ap.add_argument("--kernel", help="kernel version (4.10, 6.13), for kernel-scoped entries")
+    ap.add_argument("--taint-ok", default=DEFAULT_TAINT_OK,
+                    help="taint letters a clean run may have (default %(default)s)")
     ap.add_argument("--json", action="store_true", help="print one JSON object per console")
     a = ap.parse_args(argv)
     try:
@@ -383,7 +490,7 @@ def main(argv=None):
         if not Path(c).is_file():
             print(f"console_scan: {c}: no such file", file=sys.stderr)
             return 2
-        result = scan_console(c, allow, a.arch, a.kernel)
+        result = scan_console(c, allow, a.arch, a.kernel, a.taint_ok)
         if result["summary"]["unallowed"]:
             rc = 1
         if a.json:
