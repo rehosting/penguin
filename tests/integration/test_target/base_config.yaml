@@ -92,6 +92,7 @@ patches:
   # can spin forever. Run it by name (test.py -t portal_mem_pressure.yaml) and
   # put it back here with the driver bump.
   # - ./patches/tests/portal_mem_pressure.yaml
+  - ./patches/tests/user_write_faults.yaml
   # - ./patches/tests/uboot_env_cmp.yaml
 
 

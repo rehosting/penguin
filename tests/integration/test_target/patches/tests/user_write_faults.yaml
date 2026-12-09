@@ -1,0 +1,140 @@
+# A modeled read() writes the caller's buffer. That write must go through the
+# guest's own fault handling (copy_to_user), not a host write into the
+# physical page, or it skips copy-on-write, the shared zero page, read-only
+# mappings and dirty tracking. Each case reads a 2-byte model ("1\n") into a
+# different kind of user page and checks what the guest kernel would do.
+plugins:
+  verifier:
+    conditions:
+      user_write_faults:
+        type: file_contains
+        file: console.log
+        string: "/tests/user_write_faults.sh PASS"
+
+pseudofiles:
+  /dev/uwf_dev:
+    read:
+      model: const_buf
+      val: "1\n"
+  /proc/uwf_proc:
+    read:
+      model: const_buf
+      val: "1\n"
+
+static_files:
+  /tests/user_write_faults.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/python3
+      import ctypes, os
+      libc = ctypes.CDLL(None, use_errno=True)
+      libc.mmap.restype = ctypes.c_void_p
+      libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                            ctypes.c_int, ctypes.c_int, ctypes.c_long]
+      libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+      libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+      libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+      libc.read.restype = ctypes.c_ssize_t
+      libc.read.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+      PROT_READ, PROT_WRITE = 1, 2
+      MAP_SHARED, MAP_PRIVATE = 1, 2
+      MAP_ANON = 0x800 if os.uname().machine.startswith("mips") else 0x20
+      MS_SYNC = 4
+      PG = os.sysconf("SC_PAGESIZE")
+      fails = []
+
+      def mmap(prot, flags, fd=-1):
+          a = libc.mmap(None, PG, prot, flags, fd, 0)
+          assert a and a != ctypes.c_void_p(-1).value, "mmap failed"
+          return a
+
+      def anon():
+          return mmap(PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON)
+
+      def mread(path, addr):
+          fd = os.open(path, os.O_RDONLY)
+          try:
+              return libc.read(fd, addr, 64)
+          finally:
+              os.close(fd)
+
+      def mkfile(name, ch):
+          with open(name, "wb") as f:
+              f.write(ch * PG)
+          return os.open(name, os.O_RDWR)
+
+      def check(path, case, ok, detail):
+          print(path, case, "OK" if ok else "FAIL", detail)
+          if not ok:
+              fails.append((path, case))
+
+      def byte(addr):
+          return ctypes.string_at(addr, 1)
+
+      def run(path, shared_case):
+          # 1. fork COW: the child's read must not reach the parent's page
+          b = anon()
+          ctypes.memset(b, ord("P"), PG)
+          pid = os.fork()
+          if pid == 0:
+              r = mread(path, b)
+              os._exit(0 if r == 2 and byte(b) == b"1" else 1)
+          _, st = os.waitpid(pid, 0)
+          check(path, "fork", st == 0 and byte(b) == b"P", (st, byte(b)))
+
+          # 2. zero page: a read into a zero-page mapping must not dirty the zero page
+          z = anon()
+          byte(z)
+          r = mread(path, z)
+          fresh = anon()
+          check(path, "zero", r == 2 and byte(z) == b"1" and ctypes.string_at(fresh, 64) == bytes(64), (r, byte(z)))
+
+          # 3. not present
+          n = anon()
+          r = mread(path, n)
+          check(path, "notpresent", r == 2 and byte(n) == b"1", (r, byte(n)))
+
+          # 4. read-only mapping: the page must stay untouched (the kernel
+          #    would also return -EFAULT; not checked, see the PR)
+          ro = anon()
+          ctypes.memset(ro, ord("R"), PG)
+          libc.mprotect(ro, PG, PROT_READ)
+          r = mread(path, ro)
+          check(path, "rdonly", byte(ro) == b"R", (r, byte(ro)))
+
+          # 5. MAP_PRIVATE file page: the page cache must not change
+          f = "/uwf_priv.dat"
+          fd = mkfile(f, b"F")
+          m = mmap(PROT_READ | PROT_WRITE, MAP_PRIVATE, fd)
+          byte(m)
+          r = mread(path, m)
+          with open(f, "rb") as fh:
+              fb = fh.read(1)
+          check(path, "privfile", r == 2 and byte(m) == b"1" and fb == b"F", (r, byte(m), fb))
+          libc.munmap(m, PG)
+          os.close(fd)
+          os.unlink(f)
+
+          if not shared_case:
+              return
+          # 6. MAP_SHARED file page: the write must reach the file (dirty tracking)
+          f = "/uwf_shared.dat"
+          fd = mkfile(f, b"S")
+          m = mmap(PROT_READ | PROT_WRITE, MAP_SHARED, fd)
+          byte(m)
+          r = mread(path, m)
+          libc.msync(m, PG, MS_SYNC)
+          libc.munmap(m, PG)
+          os.close(fd)
+          with open("/proc/sys/vm/drop_caches", "w") as dc:
+              dc.write("3\n")
+          with open(f, "rb") as fh:
+              fb = fh.read(1)
+          check(path, "sharedfile", r == 2 and fb == b"1", (r, fb))
+          os.unlink(f)
+
+      for p in ("/dev/uwf_dev", "/proc/uwf_proc"):
+          run(p, shared_case=True)
+      assert not fails, fails
+      print("tests pass")
+    mode: 73
