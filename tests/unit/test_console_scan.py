@@ -261,19 +261,12 @@ def _scan(tmp_path, text, allow, arch, kernel):
     return cs.scan_console(c, allow, arch, kernel)
 
 
-def test_shipped_allowlist_covers_only_the_x86_rcu_warning(tmp_path):
+def test_shipped_allowlist_is_empty(tmp_path):
+    # The one entry (an RCU warning from igloo_driver before v0.0.102) went
+    # when penguin pinned a fixed driver, so that splat fails the run again.
     allow = cs.load_allowlist(TT / "console_scan_allow.yaml")
-    assert allow, "the shipped allowlist should load"
-    r = _scan(tmp_path, REAL_X86_RCU, allow, "x86_64", "6.13")
-    assert r["summary"]["unallowed"] == 0 and r["splats"][0]["allowed"]
-    assert "v0.0.102" in r["splats"][0]["allowed_reason"]
-    # Same splat on another cell, or the same headline from another call
-    # path, is not covered.
-    assert _scan(tmp_path, REAL_X86_RCU, allow, "aarch64", "6.13")["summary"]["unallowed"] == 1
-    assert _scan(tmp_path, REAL_X86_RCU, allow, "x86_64", "4.10")["summary"]["unallowed"] == 1
-    other_path = REAL_X86_RCU.replace("strncpy_from_user", "copy_from_user")
-    assert _scan(tmp_path, other_path, allow, "x86_64", "6.13")["summary"]["unallowed"] == 1
-    # Nothing else is allowed anywhere.
+    assert allow == []
+    assert _scan(tmp_path, REAL_X86_RCU, allow, "x86_64", "6.13")["summary"]["unallowed"] == 1
     for arch, kernel in [("armel", "4.10"), ("aarch64", "6.13"), ("x86_64", "6.13")]:
         assert _scan(tmp_path, REAL_ARMEL_410, allow, arch, kernel)["summary"]["unallowed"] == 2
 
@@ -331,8 +324,11 @@ def test_reports(tmp_path):
 def test_cli(tmp_path, capsys):
     c = tmp_path / "console.log"
     c.write_text(REAL_X86_RCU)
-    assert cs.main([str(c), "--arch", "x86_64", "--kernel", "6.13"]) == 0
-    assert cs.main([str(c), "--arch", "x86_64", "--kernel", "4.10"]) == 1
+    allow = tmp_path / "allow.yaml"
+    allow.write_text('- match: "Voluntary context switch"\n  arch: x86_64\n  kernel: "6.13"\n  reason: test\n')
+    assert cs.main([str(c), "--arch", "x86_64", "--kernel", "6.13", "--allow", str(allow)]) == 0
+    assert cs.main([str(c), "--arch", "x86_64", "--kernel", "4.10", "--allow", str(allow)]) == 1
+    assert cs.main([str(c), "--arch", "x86_64", "--kernel", "6.13"]) == 1
     assert cs.main([str(c), "--allow", "", "--json"]) == 1
     line = capsys.readouterr().out.strip().splitlines()[-1]
     assert json.loads(line)["summary"]["unallowed"] == 1
