@@ -95,7 +95,11 @@ class OSI(Plugin):
         # Try using the get_fds functionality first (more efficient)
         # Only request the single FD we need
         fds = yield from self.get_fds(pid=pid, start_fd=fd, count=1)
-        if fds and len(fds) > 0 and getattr(fds[0], 'fd', None) == fd:
+        # osi_fd_entry.fd is a u64 holding a C int, so AT_FDCWD comes back as
+        # 0xffffffffffffff9c; callers pass -100 or a 32-bit register value.
+        # Compare as the driver does, in the low 32 bits.
+        got = getattr(fds[0], 'fd', None) if fds else None
+        if got is not None and (int(got) ^ int(fd)) & 0xFFFFFFFF == 0:
             fd_name = fds[0].name
             self.logger.debug(
                 f"File descriptor name read successfully: {fd_name}")
