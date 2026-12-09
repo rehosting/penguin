@@ -734,7 +734,7 @@ def run(ctx, project_dir, config, output, force, timeout, auto, from_snapshot,
 
     PROJECT_DIR is the path to project directory. For backwards compatability, a path to a config file within a project directory is also accepted.
     """
-    # Before any preparation: a SIGTERM now exits at once, and once the
+    # Before any preparation: a SIGTERM or Ctrl+C now exits at once, and once the
     # emulation runs it becomes a graceful stop.
     GRACEFUL_STOP.install()
     _startup_checks(ctx.obj['VERBOSE'])

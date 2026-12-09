@@ -1321,6 +1321,14 @@ class QemuCompat:
         argv[len(argv_storage)] = self.ffi.NULL
 
         self.lib.qemu_init(len(self.panda_args), argv)
+        # QEMU is up. A stop asked for while plugins were loading ends the run
+        # now; later ones end it at once (see penguin.common.EmulationStop).
+        # qemu_init also installed QEMU's own SIGTERM/SIGINT/SIGHUP handler,
+        # which shuts down the same way.
+        from penguin.common import EMULATION_STOP
+        EMULATION_STOP.machine_up(self.end_analysis)
+        if EMULATION_STOP.requested:
+            logger.info("Stop requested (%s) during startup; shutting down", EMULATION_STOP.reason)
         bql_locked = self._lib_symbol("bql_locked")
         bql_unlock = self._lib_symbol("bql_unlock")
         replay_mutex_lock = self._lib_symbol("replay_mutex_lock")
@@ -1344,9 +1352,11 @@ class QemuCompat:
         self.lib.bql_lock_impl(b"pyplugins/qemu_compat.py", 0)
         try:
             ret = self.lib.qemu_main_loop()
-            if self._pre_shutdown_cb:
-                self._pre_shutdown_cb()
-            self.lib.qemu_cleanup(ret)
+            try:
+                if self._pre_shutdown_cb:
+                    self._pre_shutdown_cb()
+            finally:
+                self.lib.qemu_cleanup(ret)
         finally:
             if bql_locked and bql_unlock and bql_locked():
                 bql_unlock()

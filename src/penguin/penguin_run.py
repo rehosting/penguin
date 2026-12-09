@@ -3,6 +3,7 @@ import os
 import json
 import shutil
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,8 @@ from pathlib import Path
 from time import sleep
 from penguin import getColoredLogger, plugins
 
-from .common import yaml, style_config_for_dump, get_inits_from_proj, ignoring_graceful_stop
+from .common import (yaml, style_config_for_dump, get_inits_from_proj, ignoring_graceful_stop,
+                     EMULATION_STOP)
 from yamlcore import CoreDumper, CoreLoader
 from .defaults import default_plugin_path, vnc_password
 from penguin.penguin_config import _vpn_enabled, load_config
@@ -1424,7 +1426,31 @@ def find_free_port():
     return _random_free_port()
 
 
+#: Signals that ask the emulation to stop. ``penguin run`` starts this process
+#: with them blocked (manager.GracefulStop.spawn) so one sent during startup
+#: stays pending instead of killing the process.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGUSR1)
+
+
+def _defer_stop_signals() -> None:
+    """Record a stop request until QEMU is up, then let it through.
+
+    Installed before anything else runs, and before any helper process is
+    started (they inherit the signal mask, and must not start with these
+    blocked). The request is acted on once QEMU is initialised
+    (common.EmulationStop); from then on QEMU's own SIGTERM handler and the
+    core plugin's SIGUSR1 handler take over.
+    """
+    def handler(signum, frame):
+        EMULATION_STOP.request(signal.Signals(signum).name)
+
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, handler)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+
+
 def main():
+    _defer_stop_signals()
     logger = getColoredLogger("penguin.runner")
     if verbose := any(x == "verbose" for x in sys.argv):
         logger.setLevel("DEBUG")

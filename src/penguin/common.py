@@ -387,12 +387,56 @@ def ignoring_graceful_stop(cmd):
 
     For helper processes the emulation spawns (vsock bridge, host VPN, the
     shell/telnet gateways). They share the emulation's process group, and the
-    graceful stop is a SIGUSR1 to that group (from ``penguin run`` and from
-    ``timeout -s SIGUSR1``, which signals its whole group). With the default
-    action the helpers died at once, before plugin uninit(), so the VPN's
-    pcap/log could not flush. An ignored disposition survives exec, so the
-    helper keeps running until its owner stops it; a group SIGKILL (e.g.
-    ``timeout -k``) still reaches it. ``sh`` rather than a ``preexec_fn``:
-    the emulation process is multi-threaded.
+    core plugin's legacy graceful stop is a SIGUSR1, which a caller may send to
+    that whole group (``kill -USR1 -<pgid>``, coreutils ``timeout -s SIGUSR1``).
+    With the default action the helpers died at once, before plugin uninit(),
+    so the VPN's pcap/log could not flush. An ignored disposition survives
+    exec, so the helper keeps running until its owner stops it; a group
+    SIGKILL still reaches it. ``sh`` rather than a ``preexec_fn``: the
+    emulation process is multi-threaded.
     """
     return ["sh", "-c", 'trap "" USR1; exec "$@"', "sh", *cmd]
+
+
+class EmulationStop:
+    """A request to end the emulation, kept until the emulator can act on it.
+
+    The emulation process (``penguin.penguin_run``) is asked to stop by a signal
+    (SIGTERM from ``penguin run``, SIGUSR1 to the core plugin). The request can
+    arrive while plugins are still loading, before QEMU is initialised; ending
+    the run or unloading plugins then would race the loading. So a request is
+    recorded, and the QEMU wrapper calls :meth:`machine_up` right after
+    ``qemu_init``, which ends the run if a request is already there. A request
+    after that ends the run at once. Ending the run means asking QEMU to shut
+    down: its main loop returns and the pre-shutdown callback unloads the
+    plugins on the main thread.
+
+    Safe to call from a signal handler: it only sets attributes and calls the
+    end function, which only sets QEMU's shutdown request flag.
+    """
+
+    def __init__(self) -> None:
+        self.reason = None
+        self._end = None
+
+    @property
+    def requested(self) -> bool:
+        return self.reason is not None
+
+    def request(self, reason: str) -> None:
+        if self.reason is None:
+            self.reason = reason
+        end = self._end
+        if end is not None:
+            end()
+
+    def machine_up(self, end) -> None:
+        # The order (publish end, then read the request) pairs with request()
+        # (record, then read end): one of the two always calls end.
+        self._end = end
+        if self.reason is not None:
+            end()
+
+
+#: The emulation process's one stop request.
+EMULATION_STOP = EmulationStop()

@@ -13,7 +13,12 @@ def _exit_on_sigterm_while_starting(pid=None):
     imports below. Returns True if it installed the handler."""
     if (pid if pid is not None else _os.getpid()) != 1:
         return False
-    _signal.signal(_signal.SIGTERM, lambda signum, frame: _sys.exit(128 + signum))
+    try:
+        _signal.signal(_signal.SIGTERM, lambda signum, frame: _sys.exit(128 + signum))
+    except ValueError:
+        # Imported first from a thread other than the main one: signal
+        # handlers can only be installed from the main thread.
+        return False
     return True
 
 
