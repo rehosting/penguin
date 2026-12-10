@@ -38,6 +38,12 @@ jobs:
       # that publishes it. flake.lock is in there deliberately: the defect this
       # job exists to catch arrived through a *pin*, not through source.
       run_docs: ${{ github.event_name == 'merge_group' || steps.filter.outputs.docsimage == 'true' }}
+      # portable_image builds a relocated copy of the whole closure plus its own
+      # image tarball (~5 GB of per-commit store paths), and what it checks --
+      # the store relocation in nix/relocate-store.py -- only changes with the
+      # nix expressions or the pins. So on a PR it runs only when those change;
+      # the merge queue always runs it, so nothing merges without it.
+      run_portable: ${{ github.event_name == 'merge_group' || steps.filter.outputs.portable == 'true' }}
     steps:
       - uses: actions/checkout@v4
         if: ${{ github.event_name != 'merge_group' }}
@@ -72,6 +78,8 @@ jobs:
             # patterns would require one file to match all of them at once.
             docsimage:
               - '{flake.nix,flake.lock,nix/**,docs/**,pyplugins/docgen/**,.github/workflows/docs.yaml}'
+            portable:
+              - '{flake.nix,flake.lock,nix/**}'
   lint:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: rehosting-arc
@@ -473,9 +481,12 @@ jobs:
   #
   # ~1 minute with a warm cache: 15 derivations, everything heavy shared with
   # build_container via the rehosting-tools cache.
+  #
+  # Runs on every merge_group, and on a PR only when flake.* or nix/** changed
+  # (run_portable). A skip reports `skipped`, which ci_gate accepts.
   portable_image:
     needs: [changes, lint]
-    if: ${{ !github.event.pull_request.draft && needs.changes.outputs.run_tests == 'true' }}
+    if: ${{ !github.event.pull_request.draft && needs.changes.outputs.run_portable == 'true' }}
     runs-on: rehosting-arc
     steps:
       - uses: actions/checkout@v5
@@ -494,6 +505,20 @@ jobs:
           enable-kvm: false
       - name: Build the portable image
         run: nix build .#portableImage -L --no-link
+      # The runners share one persistent Nix store, and every image build adds
+      # store paths that no other commit will reuse (image tarball,
+      # customisation layer, relocated root). Delete this job's own ones now
+      # rather than leaving them for the periodic GC. Only paths whose names
+      # mark them as per-commit penguin image outputs, taken from this job's
+      # own flake attr. Their .drv files go too: with keep-outputs set, a valid
+      # .drv keeps its outputs alive. nix-store --delete refuses anything still
+      # referenced or in use by another build, and a failure here never fails
+      # the job.
+      - name: Delete this build's image outputs from the Nix store
+        if: ${{ always() }}
+        continue-on-error: true
+        run: |
+          bash .github/scripts/drop-image-outputs.sh .#portableImage
 
   # The docs image is built and used only by docs.yaml, which runs on
   # `workflow_run` after a release -- so nothing on a PR ever exercised it, and
@@ -542,11 +567,18 @@ jobs:
           # rejects our lock.
           install-url: https://releases.nixos.org/nix/nix-2.31.2/install
           enable-kvm: false
+      # Streamed, so the ~2 GB image tarball is never written to the store.
+      # --no-link: no result symlink, so nothing roots the outputs and the
+      # cleanup step at the end can delete them. The image is tagged by its
+      # build hash (rehosting/penguin:<hash>), so concurrent jobs on the shared
+      # docker daemon cannot overwrite it and this job can remove it at the end.
       - name: Build the docs image
         run: |
-          set -eux
-          nix build .#docsImage -L
-          docker load < result
+          set -euxo pipefail
+          stream=$(nix build .#docsImageStream -L --no-link --print-out-paths)
+          ref=$("$stream" | docker load | tee /dev/stderr | sed -n 's/^Loaded image: //p')
+          test -n "$ref"
+          echo "DOCS_IMAGE=$ref" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.10.12"
@@ -555,7 +587,25 @@ jobs:
       # The same command docs.yaml runs. test.py asserts the PDF exists, so a
       # missing LaTeX package fails here rather than after a release.
       - name: Render the docs (HTML + PDF)
-        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py -i rehosting/penguin:docs --docs-only
+        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py -i "$DOCS_IMAGE" --docs-only
+      - name: Remove the docs image from the docker daemon
+        if: ${{ always() && env.DOCS_IMAGE != '' }}
+        continue-on-error: true
+        run: docker image rm "$DOCS_IMAGE" || true
+      # The runners share one persistent Nix store, and every image build adds
+      # store paths that no other commit will reuse (image tarball,
+      # customisation layer, relocated root). Delete this job's own ones now
+      # rather than leaving them for the periodic GC. Only paths whose names
+      # mark them as per-commit penguin image outputs, taken from this job's
+      # own flake attr. Their .drv files go too: with keep-outputs set, a valid
+      # .drv keeps its outputs alive. nix-store --delete refuses anything still
+      # referenced or in use by another build, and a failure here never fails
+      # the job.
+      - name: Delete this build's image outputs from the Nix store
+        if: ${{ always() }}
+        continue-on-error: true
+        run: |
+          bash .github/scripts/drop-image-outputs.sh .#docsImageStream
 
   run_frontdoor:
     # The telnet + SSH front doors of the vsock root-shell console are host-side
