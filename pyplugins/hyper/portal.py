@@ -538,10 +538,15 @@ class Portal(Plugin):
         """
         iterators = {}
         # Per region: ops queued behind deferred user writes, as a list of
-        # (PortalCmd, final, fn_return). final=True marks HYPER_OP_WRITE_LAST,
-        # after which the guest returns without another hypercall.
+        # (PortalCmd, kind, fn_return). kind is DEFERRED (a queued user write,
+        # whose reply the portal checks itself), CMD (the handler's own next
+        # op, whose reply goes to the handler) or LAST (HYPER_OP_WRITE_LAST,
+        # after which the guest returns without another hypercall).
         outq = {}
         deferred = {}
+        # Per region: the deferred write whose reply is due next, (addr, len).
+        inflight = {}
+        DEFERRED, CMD, LAST = 0, 1, 2
         mem = plugins.mem
         try:
             HYPER_OP_WRITE_LAST = hop.HYPER_OP_WRITE_LAST
@@ -578,15 +583,26 @@ class Portal(Plugin):
             cpum = cpu, cpu_memregion
             fn_return = None
 
+            if inflight:
+                sent = inflight.pop(cpu_memregion, None)
+                if sent is not None and get_reg(cpu, op_reg) == HYPER_RESP_WRITE_FAIL:
+                    # The handler was already told this write was done (it
+                    # was queued); all that is left is to say so.
+                    mem.note_deferred_write_failed(*sent)
+
             q = outq.get(cpu_memregion)
             if q:
-                # Still sending ops queued behind deferred writes; the guest's
-                # reply to a deferred write carries nothing for the handler.
-                cmd, final, ret = q.pop(0)
+                # Still sending ops queued behind deferred writes.
+                cmd, kind, ret = q.pop(0)
                 if not q:
                     del outq[cpu_memregion]
                 write_portalcmd(cpum, cmd)
-                return ret if final else None
+                if kind == DEFERRED:
+                    inflight[cpu_memregion] = (cmd.addr, cmd.size)
+                elif kind == CMD and cmd.op == HYPER_OP_WRITE:
+                    # The handler's own write: its reply goes back to it.
+                    pending_writes.add(cpu_memregion)
+                return ret if kind == LAST else None
 
             current_iter = iterators.get(cpu_memregion, None)
             if current_iter is None:
@@ -656,14 +672,19 @@ class Portal(Plugin):
                     last = writes[-1]
                     last.op = HYPER_OP_WRITE_LAST
                     if len(writes) == 1:
+                        # No reply: the guest's result for this write never
+                        # reaches the host (a direct trampoline turns a
+                        # fault into -EFAULT for the guest caller).
                         write_portalcmd(cpum, last)
                         return fn_return
-                    outq[cpu_memregion] = [(w, False, None) for w in writes[1:-1]] + [(last, True, fn_return)]
+                    outq[cpu_memregion] = [(w, DEFERRED, None) for w in writes[1:-1]] + [(last, LAST, fn_return)]
                     write_portalcmd(cpum, writes[0])
+                    inflight[cpu_memregion] = (writes[0].addr, writes[0].size)
                     return None
                 if cmd.__class__.__name__ == "PortalCmd":
-                    outq[cpu_memregion] = [(w, False, None) for w in writes[1:]] + [(cmd, False, None)]
+                    outq[cpu_memregion] = [(w, DEFERRED, None) for w in writes[1:]] + [(cmd, CMD, None)]
                     write_portalcmd(cpum, writes[0])
+                    inflight[cpu_memregion] = (writes[0].addr, writes[0].size)
                     return fn_return
                 self.logger.error("portal: dropping %d deferred user write(s) after a handler error", len(writes))
             elif dq is not None and cpu_memregion not in iterators:
