@@ -1,0 +1,56 @@
+# A process-group kill (kill(-pgid, sig)) must not end the run. The target
+# reaches lifeguard as an unsigned register value; it used to be passed to an
+# OSI name lookup, which failed to pack it into the portal header.
+plugins:
+  verifier:
+    conditions:
+      lifeguard_pgkill:
+        type: file_contains
+        file: console.log
+        string: "/tests/lifeguard_pgkill.sh PASS"
+      lifeguard_pgkill_csv_blocked_group:
+        type: file_contains
+        file: lifeguard.csv
+        string: "15,-"
+      lifeguard_pgkill_csv_group:
+        type: file_contains
+        file: lifeguard.csv
+        string: "9,-"
+
+blocked_signals:
+- 15
+
+static_files:
+  /tests/lifeguard_pgkill.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+
+      # setsid gives the sleeper its own process group (pgid == its pid).
+      $BB setsid $BB sleep 120 &
+      pid=$!
+
+      i=0
+      while [ $i -lt 30 ]; do
+          $BB grep sleep /proc/${pid}/cmdline >/dev/null 2>&1 && break
+          $BB sleep 1
+          i=$((i + 1))
+      done
+      pgid=$($BB cut -d' ' -f5 /proc/${pid}/stat)
+      echo "pid=$pid pgid=$pgid"
+      [ "$pgid" = "$pid" ] || { echo "sleeper is not a group leader"; exit 1; }
+
+      # SIGTERM is blocked by lifeguard, so a group SIGTERM must not land.
+      kill -15 -$pgid
+      $BB sleep 1
+      kill -0 $pid || { echo "blocked group SIGTERM was delivered"; exit 1; }
+
+      # SIGKILL is not blocked: the group kill goes through.
+      kill -9 -$pgid
+      wait $pid
+      rc=$?
+      echo "wait rc=$rc"
+      [ $rc -eq 137 ] || exit 1
+      exit 0
+    mode: 73

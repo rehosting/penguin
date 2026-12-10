@@ -69,6 +69,7 @@ patches:
   - ./patches/tests/syscalls_logger.yaml
   - ./patches/tests/syscall_strfilter.yaml
   - ./patches/tests/lifeguard.yaml
+  - ./patches/tests/lifeguard_pgkill.yaml
   - ./patches/tests/nvram.yaml
   - ./patches/tests/static_fs.yaml
   - ./patches/tests/sysfs_test.yaml

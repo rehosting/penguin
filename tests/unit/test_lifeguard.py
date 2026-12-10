@@ -6,7 +6,10 @@ config-time signal classification, the delivery-drop path, and the CSV writer
 are plain host logic. SIGKILL(9)/SIGSTOP(19) can only be suppressed at
 syscall-send time, so they must land in syscall_blocked but NOT delivery_blocked.
 """
+import types
 from pathlib import Path
+
+import pytest
 
 from penguin.testing import load_pyplugin
 
@@ -117,3 +120,104 @@ def test_sigkill_is_blocked_at_syscall_level(tmp_path):
     proto = _Proto("sys_kill", {"sig": 9, "pid": 100})
     lp.dispatch_syscall("kill", None, proto, sc, on_return=False)
     assert sc.skip_syscall is True and sc.retval == 0
+
+
+# --- process-group and broadcast targets ---------------------------------------
+#
+# kill(2) takes a signed pid_t, but syscall arguments reach the handler as
+# unsigned register values: kill(-545, SIGKILL) arrives as 0xfffffffffffffddf
+# on a 64-bit guest. Passing that to osi.get_proc_name used to overflow the
+# portal header's u32 pid field inside the hypercall handler and end the run.
+
+
+def _module(lp):
+    # The harness loads the plugin file without registering it in sys.modules.
+    return types.SimpleNamespace(**type(lp.plugin).__init__.__globals__)
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (None, None),
+    (0, 0),
+    (1, 1),
+    (545, 545),
+    (0x7FFFFFFF, 0x7FFFFFFF),
+    (0xFFFFFFFF, -1),                    # 32-bit guest, kill(-1, ...)
+    (0xFFFFFDDF, -545),                  # 32-bit guest, kill(-545, ...)
+    (0xFFFFFFFFFFFFFFFF, -1),            # 64-bit guest, kill(-1, ...)
+    (0xFFFFFFFFFFFFFDDF, -545),          # 64-bit guest, kill(-545, ...)
+    (-545, -545),                        # already signed
+])
+def test_signed_pid(tmp_path, raw, expected):
+    mod = _module(_load(tmp_path, [15]))
+    assert mod.signed_pid(raw) == expected
+
+
+@pytest.mark.parametrize("name,target,expected", [
+    ("kill", 0, "own process group"),
+    ("kill", -1, "all processes"),
+    ("kill", -545, "process group 545"),
+    ("rt_sigqueueinfo", -7, "process group 7"),
+    ("pidfd_send_signal", 3, "pidfd 3"),
+    ("tgkill", -5, "pid -5"),
+])
+def test_describe_target(tmp_path, name, target, expected):
+    mod = _module(_load(tmp_path, [15]))
+    assert mod.describe_target(name, target) == expected
+
+
+class _StrictOSI(_OSI):
+    """get_proc_name must only ever see a single, positive pid."""
+
+    def __init__(self):
+        self.looked_up = []
+
+    def get_proc_name(self, target=None):
+        if target is not None:
+            assert 0 < target <= 0xFFFFFFFF, f"lookup of non-pid {target}"
+            self.looked_up.append(target)
+        return (yield from super().get_proc_name(target))
+
+
+@pytest.mark.parametrize("raw,signed", [
+    (0xFFFFFFFFFFFFFDDF, -545),   # kill -9 -545 on a 64-bit guest
+    (0xFFFFFDDF, -545),           # same on a 32-bit guest
+    (0xFFFFFFFFFFFFFFFF, -1),     # kill -9 -1
+    (0, 0),                       # kill -9 0
+])
+def test_group_kill_does_not_look_up_a_process(tmp_path, raw, signed):
+    osi = _StrictOSI()
+    lp = _load(tmp_path, [15], doubles={"osi": osi})
+    sc = _SC()
+    proto = _Proto("sys_kill", {"sig": 9, "pid": raw})
+    lp.dispatch_syscall("kill", None, proto, sc, on_return=False)
+    assert sc.skip_syscall is False
+    assert osi.looked_up == []
+    assert (tmp_path / "lifeguard.csv").read_text().splitlines()[-1] == \
+        f"9,{signed},0,syscall:kill"
+
+
+def test_blocked_group_kill_is_recorded_signed(tmp_path):
+    osi = _StrictOSI()
+    lp = _load(tmp_path, [15], doubles={"osi": osi})
+    sc = _SC()
+    proto = _Proto("sys_kill", {"sig": 15, "pid": 0xFFFFFFFFFFFFFDDF})
+    lp.dispatch_syscall("kill", None, proto, sc, on_return=False)
+    assert sc.skip_syscall is True and sc.retval == 0
+    assert (tmp_path / "lifeguard.csv").read_text().splitlines()[-1] == \
+        "15,-545,1,syscall:kill"
+
+
+def test_pidfd_target_is_not_looked_up_as_pid(tmp_path):
+    osi = _StrictOSI()
+    lp = _load(tmp_path, [15], doubles={"osi": osi})
+    proto = _Proto("sys_pidfd_send_signal", {"sig": 15, "pidfd": 3})
+    lp.dispatch_syscall("pidfd_send_signal", None, proto, _SC(), on_return=False)
+    assert osi.looked_up == []
+
+
+def test_positive_target_is_still_looked_up(tmp_path):
+    osi = _StrictOSI()
+    lp = _load(tmp_path, [15], doubles={"osi": osi})
+    proto = _Proto("sys_kill", {"sig": 2, "pid": 545})
+    lp.dispatch_syscall("kill", None, proto, _SC(), on_return=False)
+    assert osi.looked_up == [545]
