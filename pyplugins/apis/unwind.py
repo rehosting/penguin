@@ -102,8 +102,8 @@ class StackUnwinder(Plugin):
         conf = self.get_arg("conf")
         arch_str = conf.get("core", {}).get("arch") if conf else "x86_64"
         try:
-            from penguin.arch_registry import normalize_arch
-            arch_str = normalize_arch(arch_str)
+            from penguin.arch_registry import base_arch, normalize_arch
+            arch_str = base_arch(normalize_arch(arch_str))
         except Exception:
             pass
         if arch_str not in CONFIGS:

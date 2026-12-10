@@ -107,6 +107,23 @@ def test_64bit_preferred_within_family():
     assert select_arch({"mipseb": 100}, {"mips64eb_octeon": 1}).arch == "mips64eb_octeon"
 
 
+def test_any_octeon_elf_upgrades_generic_mips64():
+    # Octeon-tagged ELFs are counted apart from generic mips64 ones; the Octeon
+    # CPU model runs both, so one Octeon ELF upgrades the generic pick.
+    sel = select_arch({"mipseb": 40}, {"mips64eb": 5, "mips64eb_octeon": 1})
+    assert sel.arch == "mips64eb_octeon"
+    assert sel.family == "mipseb"
+    assert not sel.ambiguous
+    assert select_arch({}, {"mips64el": 5, "mips64el_octeon": 1}).arch == "mips64el_octeon"
+    # Endianness is preserved: an Octeon ELF of the other endianness is a
+    # different family and does not upgrade the pick.
+    sel = select_arch({}, {"mips64eb": 5, "mips64el_octeon": 1})
+    assert sel.arch == "mips64eb"
+    assert sel.ignored == {"mips64el_octeon": 1}
+    # No Octeon ELF: generic mips64 stays generic.
+    assert select_arch({}, {"mips64eb": 5}).arch == "mips64eb"
+
+
 def test_endianness_is_part_of_the_family():
     sel = select_arch({"mipsel": 50}, {"mips64eb": 3})
     assert sel.arch == "mipsel"

@@ -52,6 +52,7 @@ from wrappers.generic import Wrapper
 from wrappers.ptregs_wrap import get_pt_regs_wrapper, param_type_is_64bit
 
 from penguin import Plugin, getColoredLogger, plugins
+from penguin import arch_registry
 from penguin.abi_info import arch_abi_info
 
 
@@ -107,7 +108,8 @@ class KFFI(Plugin):
         kernel = conf["core"]["kernel"]
         # cosi files are named by the config arch, except x86_64 and arm64.
         # (arch is already canonical post-load; the intel64 case is a safety net.)
-        arch = conf["core"]["arch"]
+        # CPU variants (mips64eb_octeon) boot their base arch's kernel and ISF.
+        arch = arch_registry.base_arch(conf["core"]["arch"])
         if arch == "intel64":
             arch = "x86_64"
         elif arch == "aarch64":

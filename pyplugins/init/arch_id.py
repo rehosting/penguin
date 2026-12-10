@@ -98,6 +98,8 @@ def select_arch(
        reported as ambiguous.
     3. Within that family the most common 64-bit arch wins if there is one,
        else the most common 32-bit arch (#286: a mips64 kernel runs both).
+    4. If that pick is generic mips64 and any Octeon-tagged 64-bit ELF of the
+       same endianness is present, the Octeon variant is chosen instead.
 
     :raises ValueError: if nothing was identified, or unidentifiable ELFs
         outnumber the winning family.
@@ -163,6 +165,11 @@ def select_arch(
 
     best = best_in_family(64) or best_in_family(32)
     arch = best[0]
+    # Octeon-tagged ELFs are counted apart from the generic mips64 ones of the
+    # same endianness, which can split the vote. Octeon's CPU model also runs
+    # generic MIPS64 code, so a single Octeon binary is enough.
+    if arch in ("mips64eb", "mips64el") and counts[64].get(f"{arch}_octeon", 0) > 0:
+        arch = f"{arch}_octeon"
 
     if unknown > family_counts[family]:
         raise ValueError(

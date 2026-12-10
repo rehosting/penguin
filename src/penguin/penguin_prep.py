@@ -3,7 +3,7 @@
 import subprocess
 import re
 
-from penguin.arch_registry import normalize_arch
+from penguin.arch_registry import normalize_arch, spec
 
 
 def _summarize_compiler_stderr(stderr):
@@ -213,7 +213,7 @@ def add_lib_inject_for_abi(config, abi):
     arch = normalize_arch(config["core"]["arch"])
 
     lib_inject = config.get("lib_inject", dict())
-    arch_info = ARCH_ABI_INFO[arch]
+    arch_info = ARCH_ABI_INFO[spec(arch).abi_key]
     abi_info = arch_info["abis"][abi]
     headers_dir = f"/igloo_static/musl-headers/{abi_info['musl_arch_name']}/include"
     libnvram_arch_name = abi_info.get(
@@ -277,7 +277,7 @@ def add_lib_inject_all_abis(conf):
     """Add lib_inject for all supported ABIs to /igloo"""
 
     arch = normalize_arch(conf["core"]["arch"])
-    arch_info = ARCH_ABI_INFO[arch]
+    arch_info = ARCH_ABI_INFO[spec(arch).abi_key]
     for abi in arch_info["abis"].keys():
         add_lib_inject_for_abi(conf, abi)
 

@@ -60,6 +60,9 @@ class ArchSpec:
     command_line_size: int = 4096
     endianness: str = "little"              # "little" | "big"
     _abi_key: Optional[str] = None          # key into ARCH_ABI_INFO (defaults to canonical)
+    # For a CPU variant of another arch (e.g. Octeon of mips64eb): the arch whose
+    # kernel, ISF, qemu library and asset names it reuses. Defaults to canonical.
+    _base: Optional[str] = None
 
     # ---- resolved accessors (apply the "defaults to canonical" rules) ----
     @property
@@ -81,6 +84,10 @@ class ArchSpec:
     @property
     def abi_key(self) -> str:
         return self._abi_key or self.canonical
+
+    @property
+    def base(self) -> str:
+        return self._base or self.canonical
 
 
 # One entry per architecture. Values transcribed from the previous scattered
@@ -176,6 +183,7 @@ _SPECS = (
         _kconf_group="mips64eb",
         _kernel_whole="vmlinux.mips64eb",
         _abi_key="mips64eb",
+        _base="mips64eb",
         serial=(4, 65),
         endianness="big",
     ),
@@ -191,6 +199,7 @@ _SPECS = (
         _kconf_group="mips64el",
         _kernel_whole="vmlinux.mips64el",
         _abi_key="mips64el",
+        _base="mips64el",
         serial=(4, 65),
         endianness="little",
     ),
@@ -325,6 +334,12 @@ def dylib_subdir(name: str) -> str:
 
 def kmod_subdir(name: str) -> str:
     return spec(name).kmod_subdir
+
+
+def base_arch(name: str) -> str:
+    """Canonical name of the arch whose assets ``name`` reuses (itself unless
+    ``name`` is a CPU variant such as ``mips64eb_octeon``)."""
+    return spec(name).base
 
 
 def qemu_arch(name: str) -> str:

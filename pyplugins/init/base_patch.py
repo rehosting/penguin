@@ -69,6 +69,13 @@ class BasePatch(InitPlugin):
         # configs use one spelling (e.g. x86_64, not intel64).
         self.arch_name = arch_registry.normalize_arch(self.arch_name)
 
+        # arch_end() reduces a CPU variant (mips64eb_octeon) to its base arch;
+        # keep the variant, it selects the CPU model.
+        if arch_registry.is_known(arch_identified):
+            variant = arch_registry.normalize_arch(arch_identified)
+            if arch_registry.base_arch(variant) == self.arch_name:
+                self.arch_name = variant
+
         mock_config = {"core": {"arch": self.arch_name}}
         self.arch_dir = get_arch_subdir(mock_config)
         self.dylib_dir = get_dylib_subdir(self.arch_name)

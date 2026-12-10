@@ -293,7 +293,8 @@ def resolve_arch_asset(arch: str, base_dir: str, prefix: str = "", suffix: str =
     :return: The arch token (canonical or alias) to use; canonical if none exist.
     """
     s = arch_registry.spec(arch)
-    for candidate in (s.canonical, *s.aliases):
+    # A CPU variant (mips64eb_octeon) falls back to its base arch's asset.
+    for candidate in (s.canonical, *s.aliases, s.base):
         if os.path.exists(os.path.join(base_dir, f"{prefix}{candidate}{suffix}")):
             return candidate
     return s.canonical

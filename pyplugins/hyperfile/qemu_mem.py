@@ -50,6 +50,11 @@ def _align_up(value: int, alignment: int = PAGE_SIZE) -> int:
 def _guest_byteorder(plugin) -> str:
     conf = getattr(getattr(plugin, "plugins", None), "args", {}).get("conf", {})
     arch = str(conf.get("core", {}).get("arch", "")).lower()
+    try:
+        from penguin.arch_registry import base_arch
+        arch = base_arch(arch)  # mips64eb_octeon -> mips64eb
+    except (ImportError, KeyError):
+        pass
     if arch.endswith("eb") or arch.startswith(("powerpc", "ppc")):
         return "big"
     if arch:

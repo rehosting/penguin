@@ -1204,7 +1204,8 @@ def run_config(
 
     with print_to_log(stdout_path, stderr_path):
         qemu_mode = "kvm" if execution_mode == "kvm" else "system"
-        qemu_lib_arch = q_config["arch"] if qemu_mode == "kvm" else archend
+        # libqemu-system-* is named by the base arch (an Octeon variant reuses mips64's).
+        qemu_lib_arch = q_config["arch"] if qemu_mode == "kvm" else arch_registry.base_arch(archend)
         logger.info("Using %s execution mode for %s", execution_mode, qemu_lib_arch)
         panda = KVMQemu.from_installation(qemu_mode, qemu_lib_arch)
         args = ["-L", "/usr/local/share/qemu/"] + args

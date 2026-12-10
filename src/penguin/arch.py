@@ -54,6 +54,10 @@ def arch_end(value):
     end = None
 
     tmp = value.lower()
+    # A CPU variant (mips64eb_octeon) has the ISA and endianness of its base arch.
+    from .arch_registry import is_known, base_arch, normalize_arch
+    if is_known(tmp) and base_arch(tmp) != normalize_arch(tmp):
+        tmp = base_arch(tmp)
     if tmp.startswith("mips64"):
         arch = "mips64"
     elif tmp.startswith("mips"):
