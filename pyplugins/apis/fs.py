@@ -506,15 +506,16 @@ class FS(Plugin):
                 chunk = yield PortalCmd(hop.HYPER_OP_READ_FILE, current_offset, chunk_size, None, fname_bytes)
 
                 if not chunk:
-                    if not got_any and current_offset == offset:
-                        # Nothing at all came back on the FIRST read. The
-                        # stateless op reports EOF as a failure, so a genuinely
-                        # empty file is indistinguishable from a failed read
-                        # here -- see the note on the size=None path, which
-                        # returns b"" for the same case. Raising for one and
-                        # returning b"" for the other gave the same file two
-                        # different behaviours depending on `size`, so this
-                        # branch now matches: empty, with a warning.
+                    if chunk is None and not got_any and current_offset == offset:
+                        # The FIRST read failed. Drivers before the EOF fix
+                        # report EOF as a failure too, so an empty file looks
+                        # like a failed read here -- see the note on the
+                        # size=None path, which returns b"" for the same case.
+                        # Raising for one and returning b"" for the other gave
+                        # the same file two different behaviours depending on
+                        # `size`, so this branch matches: empty, with a
+                        # warning. A driver that reports EOF as READ_OK with no
+                        # data sends b"" instead, which is just an empty file.
                         self.logger.warning(
                             f"read_file({fname}) returned no data at offset "
                             f"{current_offset}; treating as empty. The stateless "
