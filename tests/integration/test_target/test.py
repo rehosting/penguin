@@ -225,6 +225,11 @@ def test(kernel, arch, image, name, test_file, docs_only, mode):
         kernel = ['4.10']
         arch = ['armel']
     if test_file:
+        # load_config only logs a patch path it cannot find and carries on, so
+        # a misspelled -t name would boot base_config with no fixture at all.
+        if not Path(TEST_DIR, "patches", "tests", test_file).is_file():
+            raise click.BadParameter(
+                f"no such fixture: patches/tests/{test_file}", param_hint="--test-file")
         logger.info(f"Running specific test: {test_file} for {kernel} on {arch}")
     else:
         logger.info(f"Running all tests for {kernel} on {arch}")
