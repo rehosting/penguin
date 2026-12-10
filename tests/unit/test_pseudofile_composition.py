@@ -250,3 +250,91 @@ def test_populate_routes_each_prefix_to_its_registrar():
     assert mtd.ensure_init_calls >= 1
     all_paths = [pth for reg in (devfs, procfs, sysctl, sysfs) for pth, _ in reg.calls]
     assert "/dev/mtd0" not in all_paths and "/proc/mtd" not in all_paths
+
+
+# --------------------------------------------------------------------------- #
+# penguin#931: /dev/X and /dev/X/Y can't both be modeled
+# --------------------------------------------------------------------------- #
+AUTO = {  # the shape the static-analysis patch emits for a scraped path
+    "read": {"model": "zero", "provenance": "default"},
+    "write": {"model": "discard", "provenance": "default"},
+    "ioctl": {"*": {"model": "return_const", "val": 0, "provenance": "default"}},
+}
+HAND = {"read": {"model": "const_buf", "val": "x"}}
+
+
+class _DevfsWithFailures(_Devfs):
+    def __init__(self):
+        super().__init__()
+        self.failures = {}
+
+    def record_failure(self, path, reason, **details):
+        self.failures[path] = dict(reason=reason, **details)
+
+
+def _populate(pseudofiles):
+    devfs = _DevfsWithFailures()
+    lp = load_pyplugin(
+        PSEUDOFILES, call_init=False, class_name="Pseudofiles",
+        doubles={"devfs": devfs, "procfs": _Procfs(), "sysctl": _Sysctl(),
+                 "sysfs": _Sysfs(), "mtd": _Mtd()},
+    )
+    p = lp.plugin
+    p._tracking = False
+    p.config = {"pseudofiles": pseudofiles}
+    p._populate_hf_config()
+    return [pth for pth, _ in devfs.calls], devfs.failures
+
+
+def test_is_auto_default():
+    from_pf = load_pyplugin(PSEUDOFILES, call_init=False, class_name="Pseudofiles").plugin
+    assert from_pf._is_auto_default(AUTO)
+    assert not from_pf._is_auto_default(HAND)
+    assert not from_pf._is_auto_default({})
+    # a backing plugin is always a deliberate choice
+    assert not from_pf._is_auto_default({**AUTO, "plugin": "file:X"})
+    # one hand-set model is enough to make the entry explicit
+    assert not from_pf._is_auto_default({**AUTO, "read": {"model": "one"}})
+
+
+def test_hand_parent_beats_auto_child():
+    # The reported case: a hand-modeled device and a scraped path under it.
+    made, failures = _populate({"/dev/foo/bar": AUTO, "/dev/foo": HAND})
+    assert made == ["/dev/foo"]
+    assert failures["/dev/foo/bar"]["conflicts_with"] == "/dev/foo"
+    assert "/dev/foo/bar" in failures["/dev/foo/bar"]["reason"]
+    assert "/dev/foo" in failures["/dev/foo/bar"]["reason"]
+
+
+def test_hand_child_beats_auto_parent():
+    made, failures = _populate({"/dev/foo": AUTO, "/dev/foo/bar": HAND,
+                                "/dev/foo/baz": AUTO})
+    assert sorted(made) == ["/dev/foo/bar", "/dev/foo/baz"]
+    assert failures["/dev/foo"]["conflicts_with"] == "/dev/foo/bar"
+
+
+def test_both_hand_written_parent_wins():
+    made, failures = _populate({"/dev/foo/bar": HAND, "/dev/foo": HAND})
+    assert made == ["/dev/foo"]
+    assert list(failures) == ["/dev/foo/bar"]
+
+
+def test_nested_chain_resolves_from_the_top():
+    made, failures = _populate({"/dev/a": AUTO, "/dev/a/b": HAND, "/dev/a/b/c": AUTO})
+    assert made == ["/dev/a/b"]
+    assert set(failures) == {"/dev/a", "/dev/a/b/c"}
+
+
+def test_disabled_entry_is_skipped_and_ends_the_conflict():
+    made, failures = _populate({"/dev/foo": {**HAND, "disabled": True},
+                                "/dev/foo/bar": AUTO})
+    assert made == ["/dev/foo/bar"]
+    assert failures == {}
+
+
+def test_no_conflict_for_siblings_shared_prefixes_or_other_trees():
+    tree = {"/dev/foo": HAND, "/dev/foobar": AUTO, "/dev/d/a": AUTO,
+            "/dev/d/b": HAND, "/proc/foo": HAND, "/proc/foo2": AUTO}
+    made, failures = _populate(tree)
+    assert sorted(made) == ["/dev/d/a", "/dev/d/b", "/dev/foo", "/dev/foobar"]
+    assert failures == {}

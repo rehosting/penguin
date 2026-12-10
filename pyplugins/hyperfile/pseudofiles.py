@@ -581,7 +581,7 @@ class Pseudofiles(Plugin):
         # per-domain read/write/ioctl/poll keys and the backing ref itself are
         # owned by the backing class, not passed through.
         for key, val in details.items():
-            if key not in self._DOMAIN_KEYS:
+            if key not in self._DOMAIN_KEYS and key != "disabled":
                 all_kwargs[key] = val
 
         return type(safe_name, tuple(bases), {})(**all_kwargs)
@@ -660,17 +660,99 @@ class Pseudofiles(Plugin):
 
         # Capture top-level file properties (size, mode, etc.)
         for key, val in details.items():
-            if key not in self._DOMAIN_KEYS:
+            if key not in self._DOMAIN_KEYS and key != "disabled":
                 all_kwargs[key] = val
         # -----------------------------------------------------------------
 
         return type(safe_name, tuple(bases), {})(**all_kwargs)
 
+    @staticmethod
+    def _is_auto_default(details) -> bool:
+        """
+        Whether a pseudofile entry is an unreviewed auto-generated default:
+        every model it names carries ``provenance: default`` (what the
+        static-analysis patch emits for a scraped path) and it has no backing
+        plugin. Anything a person or a targeted patch wrote is not.
+        """
+        if not isinstance(details, dict) or details.get("plugin"):
+            return False
+        provs = []
+        for key in Pseudofiles._DOMAIN_KEYS:
+            conf = details.get(key)
+            if not isinstance(conf, dict):
+                continue
+            if key == "ioctl" and "model" not in conf:
+                provs.extend(c.get("provenance") for c in conf.values()
+                             if isinstance(c, dict))
+            else:
+                provs.append(conf.get("provenance"))
+        return bool(provs) and all(p == "default" for p in provs)
+
+    @classmethod
+    def _resolve_dev_conflicts(cls, pseudofiles: dict) -> dict:
+        """
+        Find modeled /dev paths that can't coexist: a node /dev/X and any
+        node under it (/dev/X/Y). Modeling /dev/X/Y makes /dev/X a directory,
+        so both can't be served, and which one silently lost used to depend on
+        registration order (penguin#931).
+
+        Precedence: the parent device /dev/X is kept, unless it is an
+        auto-generated default and at least one node under it is not, in
+        which case the nodes under it are kept.
+
+        Returns ``{dropped_path: (kept_path, reason)}``.
+        """
+        # MTD nodes are served by the native MTD subsystem, not devfs.
+        dev = sorted((p.rstrip("/"), p) for p in pseudofiles
+                     if p.startswith("/dev/") and not p.startswith("/dev/mtd"))
+        dropped = {}
+        for norm_parent, parent in dev:
+            if parent in dropped:
+                continue
+            children = [orig for norm, orig in dev
+                        if norm.startswith(norm_parent + "/") and orig not in dropped]
+            if not children:
+                continue
+            explicit = [c for c in children
+                        if not cls._is_auto_default(pseudofiles[c])]
+            if explicit and cls._is_auto_default(pseudofiles[parent]):
+                dropped[parent] = (
+                    explicit[0],
+                    f"{parent} is an auto-generated default and {explicit[0]} is not",
+                )
+            else:
+                for c in children:
+                    dropped[c] = (parent, "the device node takes precedence over "
+                                  "paths under it")
+        return dropped
+
     def _populate_hf_config(self):
         if not self.config or "pseudofiles" not in self.config:
             return
 
-        for filename, details in self.config.get("pseudofiles", {}).items():
+        pseudofiles = {}
+        for filename, details in (self.config.get("pseudofiles") or {}).items():
+            details = details or {}
+            if details.get("disabled"):
+                self.logger.info(f"Not modeling {filename}: disabled in config")
+                continue
+            pseudofiles[filename] = details
+
+        for filename, (winner, reason) in self._resolve_dev_conflicts(pseudofiles).items():
+            pseudofiles.pop(filename)
+            msg = (
+                f"pseudofile conflict: {filename} and {winner} are both modeled, "
+                f"but a /dev path can't be both a device node and a directory. "
+                f"Modeling {winner}, NOT {filename} ({reason}). To keep {filename} "
+                f"instead, set 'disabled: true' on {winner} in a patch."
+            )
+            record = getattr(getattr(plugins, "devfs", None), "record_failure", None)
+            if callable(record):
+                record(filename, msg, conflicts_with=winner)
+            else:
+                self.logger.error(msg)
+
+        for filename, details in pseudofiles.items():
             # Ignore MTD devices; they are handled natively by mtd.py and portal_mtd.c
             if filename.startswith("/dev/mtd") or filename == "/proc/mtd":
                 self.logger.debug(

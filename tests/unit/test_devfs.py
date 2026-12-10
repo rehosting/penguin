@@ -35,7 +35,7 @@ class _FakeDevFile:
 
     @property
     def fs_relative_path(self):
-        return self.PATH.rsplit("/", 1)[-1]
+        return self.PATH[len("/dev/"):] if self.PATH.startswith("/dev/") else self.PATH
 
 
 class _KFFI(RealKffi):
@@ -117,3 +117,62 @@ def test_dir_creation_failure_raises(tmp_path, igloo_ko_isf):
     with pytest.raises(RuntimeError):
         # portal replies -1 -> failure
         drive(lp.plugin._get_or_create_dev_dir("bad"), responses=[-1])
+
+
+# --- penguin#931: a /dev path can't be both a device node and a directory ---- #
+def _failures_file(tmp_path):
+    import yaml
+    with open(tmp_path / "devfs_failures.yaml") as f:
+        return yaml.safe_load(f)
+
+
+def test_failures_file_written_empty_at_init(tmp_path, igloo_ko_isf):
+    _load(tmp_path, igloo_ko_isf)
+    assert _failures_file(tmp_path) == {}
+
+
+def test_child_under_registered_node_is_refused(tmp_path, igloo_ko_isf):
+    lp = _load(tmp_path, igloo_ko_isf)
+    lp.plugin.register_devfs(_FakeDevFile("/dev/foo"))
+    lp.plugin.register_devfs(_FakeDevFile("/dev/foo/bar"))
+    assert [p[0] for p in lp.plugin._pending_devfs] == ["foo"]
+    fails = _failures_file(tmp_path)
+    assert list(fails) == ["/dev/foo/bar"]
+    assert fails["/dev/foo/bar"]["conflicts_with"] == "/dev/foo"
+
+
+def test_node_over_registered_directory_is_refused(tmp_path, igloo_ko_isf):
+    lp = _load(tmp_path, igloo_ko_isf)
+    lp.plugin.register_devfs(_FakeDevFile("/dev/foo/bar/baz"))
+    lp.plugin.register_devfs(_FakeDevFile("/dev/foo"))
+    lp.plugin.register_devfs(_FakeDevFile("/dev/foo/bar"))
+    assert [p[0] for p in lp.plugin._pending_devfs] == ["foo/bar/baz"]
+    fails = _failures_file(tmp_path)
+    assert fails["/dev/foo"]["conflicts_with"] == "/dev/foo/bar/baz"
+    assert fails["/dev/foo/bar"]["conflicts_with"] == "/dev/foo/bar/baz"
+
+
+def test_siblings_and_shared_prefixes_do_not_conflict(tmp_path, igloo_ko_isf):
+    lp = _load(tmp_path, igloo_ko_isf)
+    for p in ("/dev/foo", "/dev/foobar", "/dev/dir/a", "/dev/dir/b", "/dev/dir2"):
+        lp.plugin.register_devfs(_FakeDevFile(p))
+    assert len(lp.plugin._pending_devfs) == 5
+    assert _failures_file(tmp_path) == {}
+
+
+# --- penguin#847: a device the driver refuses is reported, not just logged --- #
+@pytest.mark.parametrize("reply", [None, 0, -16])
+def test_refused_device_is_recorded(tmp_path, igloo_ko_isf, reply):
+    lp = _load(tmp_path, igloo_ko_isf)
+    f = _FakeDevFile("/dev/many7")
+    drive(lp.plugin._register_devfs([("many7", f, -1, 0)]), responses=[reply])
+    fails = _failures_file(tmp_path)
+    assert list(fails) == ["/dev/many7"]
+    assert fails["/dev/many7"]["major"] == -1
+
+
+def test_created_device_is_not_recorded(tmp_path, igloo_ko_isf):
+    lp = _load(tmp_path, igloo_ko_isf)
+    f = _FakeDevFile("/dev/ok")
+    drive(lp.plugin._register_devfs([("ok", f, -1, 0)]), responses=[5])
+    assert _failures_file(tmp_path) == {}

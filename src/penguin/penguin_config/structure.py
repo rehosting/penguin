@@ -1229,6 +1229,20 @@ class Pseudofile(PartialModelMixin, BaseModel):
 
     model_config = ConfigDict(title="File emulation spec", extra="forbid")
 
+    disabled: Annotated[
+        bool,
+        Field(
+            False,
+            title="Don't model this file",
+            description=(
+                "Skip this entry: penguin does not create it. Patches can't delete a "
+                "key, so this is how a later patch switches off an entry an earlier "
+                "one added, e.g. an auto-generated /dev/X/Y that would turn a device "
+                "/dev/X into a directory."
+            ),
+            examples=[True],
+        ),
+    ]
     name: Annotated[
         Optional[str],
         Field(

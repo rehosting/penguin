@@ -33,6 +33,10 @@ Schema (``schema_version`` 2)
   crashed" without first establishing that something was watching.
 - ``unmodeled_pseudofiles`` (int|null): number of distinct paths in
   ``pseudofiles_failures.yaml``; ``null`` if the tracker didn't run.
+- ``devfs_failures`` (int|null): number of /dev nodes penguin meant to
+  create but did not, from ``devfs_failures.yaml`` (the guest driver refused
+  the device, or two modeled paths conflict, e.g. ``/dev/X`` and
+  ``/dev/X/Y``); ``null`` if the devfs plugin didn't run.
 - ``stalled_threads`` (int|null): number of blocked threads reported in
   ``waitgraph.yaml``; ``null`` if stall diagnostics didn't run. No plugin in
   this version writes ``waitgraph.yaml``, so this is currently always ``null``;
@@ -237,6 +241,19 @@ def _count_unmodeled_pseudofiles(result_dir: str):
     return len(data) if isinstance(data, dict) else 0
 
 
+def _count_devfs_failures(result_dir: str):
+    """Count /dev nodes listed in devfs_failures.yaml (devfs plugin).
+
+    None when the file is absent (devfs didn't run), so "no failures" (0) is
+    distinguishable from "not measured".
+    """
+    path = os.path.join(result_dir, "devfs_failures.yaml")
+    if not os.path.isfile(path):
+        return None
+    data = _load_yaml(path)
+    return len(data) if isinstance(data, dict) else 0
+
+
 def _count_stalled_threads(result_dir: str):
     """Count blocked threads from waitgraph.yaml (stall diagnostics) when present."""
     path = os.path.join(result_dir, "waitgraph.yaml")
@@ -332,6 +349,7 @@ def build_run_summary(
         "binds": _load_binds(result_dir),
         "crashes": load_crash_records(result_dir),
         "unmodeled_pseudofiles": _count_unmodeled_pseudofiles(result_dir),
+        "devfs_failures": _count_devfs_failures(result_dir),
         "stalled_threads": _count_stalled_threads(result_dir),
         "portal_dropped": portal_dropped,
         "panic": panic,

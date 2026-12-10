@@ -138,5 +138,39 @@ def test_tailored_patch_empty_returns_none():
     assert _run_tailored_patch({}) is None
 
 
+def test_tailored_patch_output_counts_as_auto_default():
+    # penguin#931: conflict precedence relies on recognising these entries.
+    from penguin.testing import load_pyplugin
+    pf = load_pyplugin(os.path.join(REPO_ROOT, "pyplugins/hyperfile/pseudofiles.py"),
+                       call_init=False, class_name="Pseudofiles").plugin
+    out = _run_tailored_patch({"dev": ["/dev/x/y"], "proc": ["/proc/z"]})
+    for node in out["pseudofiles"].values():
+        assert pf._is_auto_default(node)
+
+
+def test_board_gpio_patch_disables_the_gpio_device(tmp_path):
+    # penguin#931: the board-specific default patch adds /dev/gpio/in, which
+    # needs /dev/gpio to be a directory, but the expert-knowledge patch models
+    # /dev/gpio as a device. The board patch must switch that device off.
+    from penguin.defaults import expert_knowledge_pseudofiles
+    assert "/dev/gpio" in expert_knowledge_pseudofiles
+    for rel in ("bin/gpio", "usr/lib/libcm.so", "usr/lib/libshared.so"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("")
+    pfp = _load("init.pseudofile_patches", "pyplugins/init/pseudofile_patches.py")
+
+    class _Ctx:
+        extracted_fs = tmp_path
+    outs = []
+    for cls in vars(pfp).values():
+        if (isinstance(cls, type) and issubclass(cls, pfp.InitPlugin)
+                and cls is not pfp.InitPlugin and cls.__module__ == pfp.__name__):
+            out = cls.__new__(cls).patch(_Ctx()) if cls.__name__ != "PseudofilesTailored" else None
+            if out and "/dev/gpio/in" in (out.get("pseudofiles") or {}):
+                outs.append(out)
+    assert len(outs) == 1
+    assert outs[0]["pseudofiles"]["/dev/gpio"] == {"disabled": True}
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
