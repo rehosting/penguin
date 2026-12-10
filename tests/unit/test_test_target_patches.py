@@ -233,6 +233,8 @@ KNOWN_UNRUN = {
     # Stress run of portal_mem_pressure.yaml (minutes per cell), run by hand
     # with test.py -t portal_stress.yaml.
     "portal_stress.yaml",
+    # Needs core.smp: 2, so it can't join base_config; run it with -t.
+    "osi_churn.yaml",
     "proc_mtd_missing.yaml",
     "syscall.yaml",
     "sysctl_verify.yaml",

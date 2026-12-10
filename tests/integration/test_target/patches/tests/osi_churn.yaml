@@ -1,0 +1,88 @@
+# tests/integration/test_target/patches/tests/osi_churn.yaml
+# OSI queries (proc, exe, mappings, fds, cwd, args, env) against processes that
+# exit, exec and get reparented while they are being queried, on 2 vCPUs.
+# Needs 2 vCPUs, so it sets core.smp: 2 and is NOT in base_config.yaml. Run it
+# on its own:
+#   test.py -t osi_churn.yaml
+# On UP kernels the second vCPU is unused and the test still has to pass.
+#
+# What it aims at: igloo_driver's per-task OSI handlers look a task up by pid
+# and then read its mm, VMAs, exe file, fd table, cwd, creds and parent. Each
+# of those can be torn down by the target's exit (or swapped by exec) while the
+# handler runs. Missing or unbalanced references show up as:
+#   * KASAN / refcount / RCU splats or an oops: test.py's console scan fails
+#     the run (pass kasan_multi_shot on KASAN kernels);
+#   * leaked task references: exited tasks are never freed, so the
+#     task_struct slab grows. The script compares it before and after the
+#     churn when /proc/slabinfo is readable.
+#
+# osi_churn_test (pyplugins/testing) runs the queries: on every
+# kill(31249, 0) from the poker loop, against every user pid; on every
+# exit_group, against the exiting task and its parent. kill(31250, 0) makes it
+# write osi_churn.txt.
+core:
+  smp: 2
+plugins:
+  osi_churn_test: {}
+  verifier:
+    conditions:
+      osi_churn:
+        type: file_contains
+        file: console.log
+        string: "/tests/osi_churn.sh PASS"
+      osi_churn_counts:
+        type: file_contains
+        file: osi_churn.txt
+        string: "OSI_CHURN=PASS"
+
+static_files:
+  /tests/osi_churn.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      T=40   # seconds of churn
+      now() { $BB cut -d. -f1 /proc/uptime; }
+      slab() { $BB awk '$1 == "task_struct" { print $2 }' /proc/slabinfo 2>/dev/null; }
+      spawner() {
+        end=$(( $(now) + T )); n=0
+        while [ $(now) -lt $end ]; do
+          # exec: new mm, new creds, old ones freed
+          $BB sh -c "cd /tmp && exec $BB usleep 1000" &
+          # orphan: reparented to init when the subshell exits
+          ( $BB usleep 2000 & )
+          # zombie: the child exits, its parent (now usleep) never waits
+          $BB sh -c "$BB true & exec $BB usleep 100000" &
+          # open fds and a different cwd at exit time
+          ( cd /proc && exec 3</dev/null 4</proc/uptime && $BB true ) &
+          n=$((n+1))
+          [ $((n % 4)) -eq 0 ] && wait
+        done
+        wait
+        echo "spawner $1: $n rounds"
+      }
+      poker() {
+        end=$(( $(now) + T )); n=0
+        while [ $(now) -lt $end ]; do
+          kill -0 31249 2>/dev/null
+          n=$((n+1))
+          $BB usleep 20000
+        done
+        echo "poker: $n pokes"
+      }
+      $BB sleep 2
+      before=$(slab)
+      spawner 1 & spawner 2 & poker &
+      wait
+      # task_structs are freed after an RCU grace period; give them time.
+      $BB sleep 5
+      after=$(slab)
+      kill -0 31250 2>/dev/null
+      echo "osi_churn: task_struct active before=${before:-na} after=${after:-na}"
+      if [ -n "$before" ] && [ -n "$after" ] && [ $((after - before)) -gt 64 ]; then
+        echo "FAIL: task_struct grew by $((after - before)): leaked task references"
+        exit 1
+      fi
+      echo "osi_churn: done"
+      exit 0
