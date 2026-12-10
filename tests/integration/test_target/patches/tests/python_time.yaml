@@ -1,0 +1,45 @@
+plugins:
+  verifier:
+    conditions:
+      python_time+console:
+        type: file_contains
+        file: console.log
+        string: "/tests/python_time.sh PASS"
+      python_time+python:
+        type: file_contains
+        file: shared/tests/python_time.sh/stdout
+        string: "python time ok"
+
+static_files:
+  /tests/python_time.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      set -eu
+
+      # The guest python3 reads the clock through glibc's clock_gettime(), which
+      # may go through the kernel vDSO. Check that the clocks python uses work,
+      # not just that the interpreter starts (penguin_tools.sh covers that).
+      /igloo/utils/busybox cat > /tmp/python_time_test.py <<'PY'
+      import time
+
+      wall = time.time()
+      mono = time.monotonic()
+      perf = time.perf_counter()
+      print("time.time", wall)
+      print("time.monotonic", mono)
+      print("time.perf_counter", perf)
+      for name in ("CLOCK_REALTIME", "CLOCK_MONOTONIC", "CLOCK_BOOTTIME"):
+          print(name, time.clock_gettime(getattr(time, name)))
+      time.sleep(0.05)
+      mono2 = time.monotonic()
+      print("time.monotonic after sleep", mono2)
+      assert wall > 0, wall
+      assert mono2 >= mono, (mono, mono2)
+      print("python time ok")
+      PY
+
+      /igloo/utils/python3 /tmp/python_time_test.py
+      echo "/tests/python_time.sh PASS"
+      exit 0
