@@ -94,9 +94,8 @@ jobs:
 
       # Build the docs image (rehosting/penguin:docs) from the Nix flake: the
       # runtime image plus the in-image sphinx toolchain + LaTeX engine. There
-      # is no Dockerfile; .#docsImage is named rehosting/penguin:docs, so a
-      # plain `docker load` of the result tarball gives the tag the docs run
-      # expects. Pulls from the rehosting-tools Cachix cache (the runtime image
+      # is no Dockerfile; `docker load` of the streamed image prints the
+      # rehosting/penguin:<hash> tag it loaded, which the docs run uses. Pulls from the rehosting-tools Cachix cache (the runtime image
       # was just published, so most of the closure is cached).
       - name: Prepare runner directories
         run: mkdir -p "$TMPDIR" "$XDG_CACHE_HOME"
@@ -116,11 +115,21 @@ jobs:
             max-jobs = 8
             cores = 8
 
+      # Streamed (.#docsImageStream), so the ~2 GB image tarball is never
+      # written to the runners' shared Nix store. A dispatch for a tag older
+      # than that attribute falls back to the tarball (.#docsImage, :docs).
       - name: Build docs image
         run: |
-          set -eux
-          nix build -L .#docsImage
-          docker load < result
+          set -euxo pipefail
+          if nix eval --raw .#docsImageStream.name >/dev/null 2>&1; then
+            stream=$(nix build -L --no-link --print-out-paths .#docsImageStream)
+            ref=$("$stream" | docker load | tee /dev/stderr | sed -n 's/^Loaded image: //p')
+          else
+            nix build -L .#docsImage
+            ref=$(docker load < result | tee /dev/stderr | sed -n 's/^Loaded image: //p')
+          fi
+          test -n "$ref"
+          echo "DOCS_IMAGE=$ref" >> "$GITHUB_ENV"
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -131,7 +140,7 @@ jobs:
 
       - name: Generate Docs
         run: |
-          timeout 10m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py -i rehosting/penguin:docs --docs-only
+          timeout 10m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py -i "$DOCS_IMAGE" --docs-only
           cp $GITHUB_WORKSPACE/tests/integration/test_target/results/latest/sphinx/latex/penguin.pdf $GITHUB_WORKSPACE/tests/integration/test_target/results/latest/sphinx/html
           tar -czvf $GITHUB_WORKSPACE/docs.tar.gz -C $GITHUB_WORKSPACE/tests/integration/test_target/results/latest/sphinx/html .
 
@@ -150,6 +159,20 @@ jobs:
         with:
           name: html
           path: ${{ github.workspace }}/docs.tar.gz
+
+      # Same best-effort cleanup as build.yaml's image jobs: drop this build's
+      # own per-commit image outputs (and their .drv files) from the shared
+      # Nix store. nix-store --delete refuses anything still referenced; never
+      # fails the job.
+      - name: Delete this build's image outputs from the Nix store
+        if: ${{ always() }}
+        continue-on-error: true
+        run: |
+          bash .github/scripts/drop-image-outputs.sh .#docsImageStream
+      - name: Remove the docs image from the docker daemon
+        if: ${{ always() && env.DOCS_IMAGE != '' }}
+        continue-on-error: true
+        run: docker image rm "$DOCS_IMAGE" || true
 
   deploy_static:
     needs: build_docs

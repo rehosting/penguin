@@ -650,7 +650,7 @@
           # .sty basename) and say what asked for it. Falling back to
           # collection-latexextra is the escape hatch if the list ever gets long
           # enough that 227 MB is the cheaper trade.
-          docsImage = mkImage {
+          docsImageArgs = {
             pythonEnv = docsPythonEnv;
             tag = "docs";
             extraContents = [
@@ -669,9 +669,21 @@
               ))
             ];
           };
+          docsImage = mkImage docsImageArgs;
+
+          # Streaming variant of docsImage, for CI, which only ever `docker
+          # load`s it: `"$(nix build --no-link --print-out-paths
+          # .#docsImageStream)" | docker load`. Streaming keeps the ~2 GB
+          # per-commit .tar.gz out of the Nix store, which matters on runners
+          # that share a persistent store. Tagged by build hash like
+          # dockerImageStreamHashed (`rehosting/penguin:<hash>`, printed by
+          # `docker load`), not `:docs`: CI jobs share a docker daemon, so a
+          # fixed tag let concurrent jobs overwrite each other's image and made
+          # removing it afterwards unsafe.
+          docsImageStream = mkImage (docsImageArgs // { stream = true; tag = null; });
         in
         {
-          inherit pythonEnv testPythonEnv penguinQemu iglooStatic muslHeaders nativeHelpersTree penguin pengutils vhostDeviceVsock dockerImage dockerImageStream dockerImageStreamHashed docsImage portableImage;
+          inherit pythonEnv testPythonEnv penguinQemu iglooStatic muslHeaders nativeHelpersTree penguin pengutils vhostDeviceVsock dockerImage dockerImageStream dockerImageStreamHashed docsImage docsImageStream portableImage;
           nativeHelper-x86_64 = nativeHelpers.x86_64;
           default = pythonEnv;
         }

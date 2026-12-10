@@ -90,6 +90,7 @@ Built for both `x86_64-linux` and `aarch64-linux`. Build any with
 | `dockerImageStream` | streaming variant of `dockerImage` (`nix run .#dockerImageStream \| docker load`); no store tarball, still `:latest` |
 | `dockerImageStreamHashed` | streaming image tagged by the nix build hash (`:` `<hash>`), backing `nix run` / `.#load` |
 | `docsImage` | `rehosting/penguin:docs` — the runtime image plus the sphinx toolchain + texlive, used by the docs release job |
+| `docsImageStream` | streaming variant of `docsImage`, tagged by the nix build hash instead of `:docs` (`"$(nix build --no-link --print-out-paths .#docsImageStream)" \| docker load`); what CI and the docs release job load |
 | `portableImage` | `rehosting/penguin:portable` — same image with the Nix closure relocated out of `/nix`, for hosts that own `/nix` themselves ([details](#the-portable-image-running-where-something-else-owns-nix)) |
 | `pythonEnv` *(default)* | the interpreter the image runs: penguin + all runtime deps |
 | `penguin` | the penguin Python package alone |
