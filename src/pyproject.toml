@@ -47,8 +47,6 @@ test = [
     "coloredlogs",
     "click",
     "yamlcore",
-    "networkx",
-    "pyvis",
     "pyelftools",
     "art",
     "cffi",

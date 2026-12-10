@@ -15,7 +15,7 @@ python3 -m pytest tests/unit/ pengutils/
 ```
 
 The `[test]` extras pull the package's runtime deps (pydantic, coloredlogs,
-pyelftools, networkx, …) plus `pytest`. The suite runs entirely host-side —
+pyelftools, …) plus `pytest`. The suite runs entirely host-side —
 **no emulator, no guest image, no Docker**. `conftest.py` puts the repo root on
 `sys.path` because `pyplugins/` is loaded by path at runtime and is deliberately
 not packaged. `penguin/version.txt` is generated at container build time; when

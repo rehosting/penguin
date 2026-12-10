@@ -4,14 +4,13 @@ penguin.utils
 
 Utility functions and classes for the Penguin emulation environment.
 
-This module provides helpers for file hashing, weighted lists, atomic counters,
-filesystem and kernel management, plugin analysis loading, and mitigation provider discovery.
+This module provides helpers for file hashing, weighted lists,
+filesystem and kernel management.
 
 """
 
 import hashlib
 import heapq
-import importlib
 import json
 import os
 import subprocess
@@ -20,8 +19,7 @@ from penguin import arch_registry
 from threading import Lock
 from typing import List, Tuple, Any, Optional, Dict
 
-from .analyses import PenguinAnalysis
-from .defaults import default_plugin_path, static_dir as STATIC_DIR
+from .defaults import static_dir as STATIC_DIR
 
 logger = penguin.getColoredLogger("utils.get_kernel")
 
@@ -82,50 +80,6 @@ class WeightedList:
                 return weighted_item.weight, weighted_item.item
             else:
                 return None, None
-
-
-class AtomicCounter:
-    def __init__(self, initial: int = 0) -> None:
-        """
-        Atomic integer counter.
-
-        :param initial: Initial value.
-        :type initial: int
-        """
-        self.value: int = initial
-        self._lock: Lock = Lock()
-
-    def increment(self) -> int:
-        """
-        Atomically increment the counter.
-
-        :return: The new value.
-        :rtype: int
-        """
-        with self._lock:
-            self.value += 1
-            return self.value
-
-    def decrement(self) -> int:
-        """
-        Atomically decrement the counter.
-
-        :return: The new value.
-        :rtype: int
-        """
-        with self._lock:
-            self.value -= 1
-            return self.value
-
-    def get(self) -> int:
-        """
-        Get the current value atomically.
-
-        :return: The current value.
-        :rtype: int
-        """
-        with self._lock:
-            return self.value
 
 
 def get_file_hash(filepath: str) -> str:
@@ -438,51 +392,6 @@ def boot_fingerprint(proj_dir: str, conf: Dict[str, Any]) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
-def _load_penguin_analysis_from(plugin_file: str) -> PenguinAnalysis:
-    """
-    Given a path to a python file, load it and find the first class
-    that subclasses PenguinAnalysis. Instantiate it with run_dir and
-    return it.
-
-    :param plugin_file: Path to the plugin file.
-    :type plugin_file: str
-    :return: Instance of PenguinAnalysis subclass.
-    :rtype: PenguinAnalysis
-    :raises ValueError: If no subclass is found.
-    """
-
-    # Absolute path to the plugin
-    file_path = os.path.join(default_plugin_path, plugin_file)
-    module_name = os.path.splitext(os.path.basename(plugin_file))[
-        0
-    ]  # e.g., 'core' for 'core.py'
-    spec = importlib.util.spec_from_file_location(module_name, file_path)
-
-    # If it was relative to our module, we'd use this
-    # spec = importlib.util.spec_from_file_location(default_plugin_path, plugin_file)
-
-    if spec is None:
-        raise ValueError(f"Unable to resolve plugin {plugin_file}")
-
-    plugin = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(plugin)
-
-    # For each class in the plugin, check if it subclasses PenguinAnalysis
-    # If so, add it to our list of classes
-    for class_name in dir(plugin):
-        if not hasattr(plugin, class_name):
-            continue
-        cls = getattr(plugin, class_name)
-        try:
-            if not issubclass(cls, PenguinAnalysis) or cls is PenguinAnalysis:
-                continue
-        except TypeError:
-            continue  # cls isn't actually a class
-        return cls()  # Instantiate the class and return it
-
-    raise ValueError(f"Unable to find a PenguinAnalysis subclass in {plugin_file}")
-
-
 def get_mount_type(path: str) -> Optional[str]:
     """
     Get the filesystem type of the mount at the given path.
@@ -507,40 +416,6 @@ def construct_empty_fs(path: str) -> None:
     :type path: str
     """
     subprocess.check_output(f"tar -czf {path} -T /dev/null", shell=True)
-
-
-def get_mitigation_providers(config: dict) -> Dict[str, Any]:
-    """
-    Given a config, pull out all the enabled mitigation providers,
-    load them and return a dict of {ANALYSIS_TYPE: analysis class object}
-
-    Skip plugins that are disabled in config.
-    Raise an error if version of a plugin mismatches the config version.
-
-    :param config: Configuration dictionary.
-    :type config: dict
-    :return: Dictionary mapping ANALYSIS_TYPE to analysis class object.
-    :rtype: dict[str, Any]
-    :raises ValueError: On version mismatch.
-    """
-    mitigation_providers = {}  # ANALYSIS_TYPE -> analysis class object
-    for plugin_name, details in config["plugins"].items():
-        if "enabled" in details and not details["enabled"]:
-            # Disabled plugin - skip
-            continue
-        try:
-            analysis = _load_penguin_analysis_from(plugin_name + ".py")
-        except ValueError:
-            continue
-        mitigation_providers[analysis.ANALYSIS_TYPE] = analysis
-        # plugin versions are now optional
-        if "version" in details and details["version"] != analysis.VERSION:
-            raise ValueError(
-                f"Config specifies plugin {plugin_name} at version {details['version']} but we got {analysis.VERSION}"
-            )
-
-        # print(f"Loaded {plugin_name} at version {details['version']}")
-    return mitigation_providers
 
 
 def get_kernel(conf: dict, proj_dir: str) -> str:

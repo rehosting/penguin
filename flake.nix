@@ -338,7 +338,6 @@
               pydantic
               pyelftools
               pyyaml
-              pyvis
               jsonschema
               click
               art
@@ -350,7 +349,6 @@
               pdoc
               ratarmountcore
               yamlcore
-              networkx
               rich
               cffi
               # pyplugins/testing/vpn_test.py imports requests directly. The old
