@@ -5,6 +5,10 @@ Identify the guest architecture from ELF binaries in the extracted filesystem.
 import os
 
 from collections import Counter
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+import yaml
 from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
 
@@ -14,24 +18,187 @@ from penguin.init_plugin import InitPlugin, cached_analysis
 
 logger = getColoredLogger("penguin.init.arch_id")
 
+# Archs one guest kernel can run together. Within a family the 64-bit arch is
+# preferred (a mips64 kernel runs mips32 userland too, #286); across families
+# nothing runs, so the family is chosen first, by binary count (#922).
+# Endianness is part of the family: a mips64eb kernel cannot run mipsel.
+_ARCH_FAMILY = {
+    "intel": "x86",
+    "intel64": "x86",
+    "armel": "arm",
+    "aarch64": "arm",
+    "mipsel": "mipsel",
+    "mips64el": "mipsel",
+    "mips64el_octeon": "mipsel",
+    "mipseb": "mipseb",
+    "mips64eb": "mipseb",
+    "mips64eb_octeon": "mipseb",
+    "ppc": "ppc",
+    "ppc64": "ppc",
+    "ppc64le": "ppc64le",
+    "riscv32": "riscv",
+    "riscv64": "riscv",
+    "loongarch64": "loongarch",
+}
+
+# The runner-up family is reported as ambiguous when it has at least this
+# fraction of the winning family's binaries.
+AMBIGUOUS_RATIO = 0.5
+
+
+def arch_family(arch: str) -> str:
+    """ISA family (including endianness) an arch belongs to; unknown archs are
+    their own family."""
+    return _ARCH_FAMILY.get(arch, arch)
+
+
+@dataclass
+class ArchSelection:
+    """Outcome of :func:`select_arch`: the chosen arch plus the evidence."""
+    arch: str
+    family: str
+    family_counts: Dict[str, int]
+    counts: Dict[int, Dict[str, int]]
+    unknown: int
+    ignored: Dict[str, int] = field(default_factory=dict)
+    warnings: List[str] = field(default_factory=list)
+
+    @property
+    def ambiguous(self) -> bool:
+        return bool(self.warnings)
+
+    def report(self) -> dict:
+        return {
+            "arch": self.arch,
+            "family": self.family,
+            "ambiguous": self.ambiguous,
+            "warnings": list(self.warnings),
+            "family_counts": dict(sorted(self.family_counts.items())),
+            "counts_32bit": dict(sorted(self.counts[32].items())),
+            "counts_64bit": dict(sorted(self.counts[64].items())),
+            "unknown": self.unknown,
+            "ignored": dict(sorted(self.ignored.items())),
+        }
+
+
+def select_arch(
+    counts32: Dict[str, int],
+    counts64: Dict[str, int],
+    unknown: int = 0,
+    shell_arch: Optional[str] = None,
+) -> ArchSelection:
+    """
+    Pick the guest architecture from per-arch ELF counts.
+
+    1. x86 binaries are dropped when any other ISA is present (build-host
+       leftovers are common in firmware images).
+    2. The ISA family (32- and 64-bit counted together) with the most binaries
+       wins. A tie is broken by the family of ``/bin/sh`` (``shell_arch``) if it
+       is one of the tied families, else alphabetically; either way it is
+       reported as ambiguous.
+    3. Within that family the most common 64-bit arch wins if there is one,
+       else the most common 32-bit arch (#286: a mips64 kernel runs both).
+
+    :raises ValueError: if nothing was identified, or unidentifiable ELFs
+        outnumber the winning family.
+    """
+    counts = {32: Counter(counts32), 64: Counter(counts64)}
+    ignored: Dict[str, int] = {}
+    warnings: List[str] = []
+
+    intel_archs = ("intel", "intel64")
+    present = [a for bits in (32, 64) for a, n in counts[bits].items() if n > 0]
+    if any(a in intel_archs for a in present) and any(a not in intel_archs for a in present):
+        for bits in (32, 64):
+            for a in intel_archs:
+                if counts[bits].get(a):
+                    ignored[a] = ignored.get(a, 0) + counts[bits].pop(a)
+                else:
+                    counts[bits].pop(a, None)
+
+    family_counts: Counter = Counter()
+    for bits in (32, 64):
+        for a, n in counts[bits].items():
+            if n > 0:
+                family_counts[arch_family(a)] += n
+
+    if not family_counts:
+        raise ValueError("Failed to determine architecture of filesystem")
+
+    ranked = sorted(family_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    top_n = ranked[0][1]
+    tied = [f for f, n in ranked if n == top_n]
+    shell_family = arch_family(shell_arch) if shell_arch else None
+    if len(tied) > 1:
+        family = shell_family if shell_family in tied else tied[0]
+        warnings.append(
+            f"tie between ISA families {tied} ({top_n} binaries each); "
+            f"chose {family}"
+            + (" (the family of /bin/sh)" if family == shell_family else "")
+        )
+    else:
+        family = tied[0]
+        if len(ranked) > 1 and ranked[1][1] >= AMBIGUOUS_RATIO * top_n:
+            warnings.append(
+                f"runner-up ISA family {ranked[1][0]} has {ranked[1][1]} binaries "
+                f"vs {top_n} for {family}"
+            )
+    if shell_family is not None and shell_family != family:
+        warnings.append(
+            f"/bin/sh is {shell_arch} (family {shell_family}) but the chosen "
+            f"family is {family}"
+        )
+
+    for f, n in ranked:
+        if f != family:
+            for bits in (32, 64):
+                for a, c in counts[bits].items():
+                    if c > 0 and arch_family(a) == f:
+                        ignored[a] = ignored.get(a, 0) + c
+
+    def best_in_family(bits):
+        cands = [(a, n) for a, n in counts[bits].items() if n > 0 and arch_family(a) == family]
+        cands.sort(key=lambda kv: (-kv[1], kv[0]))
+        return cands[0] if cands else None
+
+    best = best_in_family(64) or best_in_family(32)
+    arch = best[0]
+
+    if unknown > family_counts[family]:
+        raise ValueError(
+            "Failed to determine architecture of filesystem: "
+            f"{unknown} unidentifiable ELF files outnumber the {family_counts[family]} "
+            f"identified as {family} ({dict(family_counts)})"
+        )
+
+    return ArchSelection(
+        arch=arch,
+        family=family,
+        family_counts=dict(family_counts),
+        counts={32: dict(counts[32]), 64: dict(counts[64])},
+        unknown=unknown,
+        ignored=ignored,
+        warnings=warnings,
+    )
+
 
 class ArchId(InitPlugin):
     """
     Identify the most common architecture in the extracted filesystem.
+
+    The result (``static/ArchId.yaml``) is the arch string. The evidence
+    behind it - per-arch counts, what was ignored, and any ambiguity - is
+    written to ``static/ArchIdReport.yaml``.
 
     If the architecture can't be determined, this analysis (and everything
     consuming it, notably BasePatch) fails and is skipped - init still
     completes so the user can fill in core.arch by hand.
     """
     @cached_analysis
-    def arch(self) -> str:
+    def selection(self) -> ArchSelection:
         '''
-        Count architectures to identify most common.
+        Count ELF architectures and choose one with :func:`select_arch`.
 
-        If both 32 and 64 bit binaries from the most common architecture are present,
-        prefer 64-bit. Raise an error if architecture cannot be determined or is unsupported.
-
-        :return: Most common architecture string.
         :raises ValueError: If unable to determine architecture.
         '''
         extracted_fs = str(self.ctx.extracted_fs)
@@ -46,64 +213,105 @@ class ArchId(InitPlugin):
                 and self._binary_filter(extracted_fs, path)
             ):
                 logger.debug(f"Checking architecture in {path}")
-                with open(path, "rb") as f:
-                    if f.read(4) != b"\x7fELF":
-                        continue
-                    f.seek(0)
-                    try:
-                        ef = ELFFile(f)
-                    except ELFError as e:
-                        logger.warning(f"Failed to parse ELF file {path}: {e}. Ignoring")
-                        continue
-                    info = arch_filter(ef)
-                if info.bits is None or info.arch is None:
+                info = self._elf_info(path)
+                if info is False:
+                    continue
+                if info is None or info.bits is None or info.arch is None:
                     arch_counts["unknown"] += 1
                 else:
                     arch_counts[info.bits][info.arch] += 1
 
-        # If there is at least one intel and non-intel arch,
-        # filter out all the intel ones.
-        # Some firmwares include x86_64 binaries left-over from the build process that aren't run in the guest.
-        intel_archs = ("intel", "intel64")
-        archs_list = list(arch_counts[32].keys()) + list(arch_counts[64].keys())
-        if any(arch in intel_archs for arch in archs_list) and any(
-            arch not in intel_archs for arch in archs_list
-        ):
-            del arch_counts[32]["intel"]
-            del arch_counts[64]["intel64"]
-
-        # Now select the most common architecture.
-        # First try the most common 64-bit architecture.
-        # Then try the most common 32-bit one.
-        best_64 = arch_counts[64].most_common(1)
-        best_32 = arch_counts[32].most_common(1)
-        if len(best_64) != 0:
-            best = best_64[0][0]
-            best_count = best_64[0][1]
-        elif len(best_32) != 0:
-            best = best_32[0][0]
-            best_count = best_32[0][1]
-        else:
-            raise ValueError("Failed to determine architecture of filesystem")
-
-        # If unknown is the most common, we'll raise an error
-        if arch_counts["unknown"] > best_count:
-            # Dump debug info - which arches have what counts?
-            for arch, count in arch_counts[32].items():
-                logger.info(f"32-bit arch {arch} has {count} files")
-
-            for arch, count in arch_counts[64].items():
-                logger.info(f"64-bit arch {arch} has {count} files")
-
-            # Finally, report unknown count
+        shell = self._shell_arch(extracted_fs)
+        try:
+            sel = select_arch(
+                arch_counts[32], arch_counts[64], arch_counts["unknown"],
+                shell_arch=shell,
+            )
+        except ValueError:
+            for bits in (32, 64):
+                for arch, count in arch_counts[bits].items():
+                    logger.info(f"{bits}-bit arch {arch} has {count} files")
             logger.info(f"Unknown architecture count: {arch_counts['unknown']}")
-            raise ValueError("Failed to determine architecture of filesystem")
+            raise
 
-        logger.debug(f"Identified architecture: {best}")
-        return best
+        if sel.ambiguous:
+            logger.warning(
+                f"Architecture detection is ambiguous, chose {sel.arch}: "
+                + "; ".join(sel.warnings)
+                + ". Per-arch counts are in static/ArchIdReport.yaml."
+            )
+        if sel.ignored:
+            logger.info(
+                f"Identified architecture {sel.arch} from family {sel.family} "
+                f"({sel.family_counts[sel.family]} binaries); ignored binaries of "
+                f"other ISAs: {dict(sorted(sel.ignored.items()))}"
+            )
+        logger.debug(f"Identified architecture: {sel.arch}")
+        return sel
+
+    @cached_analysis
+    def arch(self) -> str:
+        '''
+        The detected guest architecture (see :attr:`selection`).
+
+        :return: Architecture string.
+        :raises ValueError: If unable to determine architecture.
+        '''
+        return self.selection.arch
 
     def static_result(self) -> str:
-        return self.arch
+        arch = self.arch
+        try:
+            self.ctx.static_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.ctx.static_dir / "ArchIdReport.yaml", "w") as f:
+                yaml.safe_dump(self.selection.report(), f, sort_keys=False)
+        except OSError as e:
+            logger.warning(f"Could not write ArchIdReport.yaml: {e}")
+        return arch
+
+    @staticmethod
+    def _elf_info(path):
+        """arch_filter() info for an ELF file, False if not an ELF, None if
+        unparseable."""
+        try:
+            with open(path, "rb") as f:
+                if f.read(4) != b"\x7fELF":
+                    return False
+                f.seek(0)
+                try:
+                    ef = ELFFile(f)
+                except ELFError as e:
+                    logger.warning(f"Failed to parse ELF file {path}: {e}. Ignoring")
+                    return False
+                return arch_filter(ef)
+        except OSError:
+            return False
+
+    @classmethod
+    def _shell_arch(cls, fsbase: str) -> Optional[str]:
+        """Arch of the ELF that /bin/sh resolves to inside the rootfs, if any."""
+        path = cls._resolve_in_root(fsbase, "/bin/sh")
+        if path is None:
+            return None
+        info = cls._elf_info(path)
+        if not info or info.arch is None:
+            return None
+        return info.arch
+
+    @staticmethod
+    def _resolve_in_root(fsbase: str, guest_path: str, max_hops: int = 16) -> Optional[str]:
+        """Follow symlinks for guest_path, treating fsbase as /."""
+        cur = guest_path
+        for _ in range(max_hops):
+            host = os.path.join(fsbase, cur.lstrip("/"))
+            if os.path.islink(host):
+                target = os.readlink(host)
+                if not target.startswith("/"):
+                    target = os.path.join(os.path.dirname(cur), target)
+                cur = os.path.normpath(target)
+                continue
+            return host if os.path.isfile(host) else None
+        return None
 
     @staticmethod
     def _binary_filter(fsbase: str, name: str) -> bool:
