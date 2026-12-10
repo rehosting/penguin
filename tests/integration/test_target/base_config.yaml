@@ -25,6 +25,7 @@ patches:
   - ./patches/tests/core_pattern_guard.yaml
   - ./patches/tests/devfs_passthrough.yaml
   - ./patches/tests/devfs_test.yaml
+  - ./patches/tests/devfs_many_conflict.yaml
   - ./patches/tests/env_cmp.yaml
   - ./patches/tests/env_unset.yaml
   - ./patches/tests/hostfile.yaml
