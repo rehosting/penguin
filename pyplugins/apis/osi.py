@@ -46,11 +46,47 @@ from hyper.consts import HYPER_OP as hop
 from hyper.portal import PortalCmd
 from wrappers.generic import Wrapper
 from wrappers.osi_wrap import MappingWrapper, MappingsWrapper
-from typing import List, Dict, Any, Optional, Generator
+from typing import List, Dict, Any, Optional, Generator, Tuple
 
 kffi = plugins.kffi
 CONST_UNKNOWN_STR = "[???]"
 AT_FDCWD = -100
+# Payload bytes in one portal reply on a 4 KiB page (PAGE_SIZE minus the
+# 24-byte region header). Only used until the portal has registered the real
+# size; a smaller guess just costs an extra round trip, never data.
+DEFAULT_PORTAL_CHUNK = 4096 - 24
+# Upper bound on how much of an argv block get_args reads: MAX_ARG_STRLEN, the
+# kernel's limit on a single argument.
+ARGV_MAX_BYTES = 128 * 1024
+
+
+class Argv(list):
+    """A process's argv: a plain ``list`` of ``str`` plus ``truncated``.
+
+    It compares, indexes and iterates exactly like a list, so existing callers
+    are unaffected.
+    """
+
+    truncated: bool = False
+
+    def __init__(self, args=(), truncated: bool = False):
+        super().__init__(args)
+        self.truncated = truncated
+
+    @classmethod
+    def parse(cls, raw: bytes, sep: bytes, truncated: bool = False) -> "Argv":
+        """Split an argv block on ``sep`` without losing any argument.
+
+        Exactly one trailing NUL is the block's terminator and is dropped;
+        everything else is kept, so an empty argument (two adjacent
+        separators) survives and no index moves. Each argument is decoded on
+        its own, after the split, so decoding never chooses a boundary.
+        """
+        if not raw:
+            return cls((), truncated)
+        if raw.endswith(b"\0"):
+            raw = raw[:-1]
+        return cls((a.decode("latin-1") for a in raw.split(sep)), truncated)
 
 
 def _bad_pid(pid: Optional[int]) -> bool:
@@ -118,7 +154,7 @@ class OSI(Plugin):
             return fd_name
         return
 
-    def get_args(self, pid: Optional[int] = None) -> Generator[Any, None, List[str]]:
+    def get_args(self, pid: Optional[int] = None) -> Generator[Any, None, "Argv"]:
         """
         Get the argument list for a process.
 
@@ -129,20 +165,82 @@ class OSI(Plugin):
 
         Returns
         -------
-        List[str]
-            List of argument strings (empty if not found).
+        Argv
+            A ``list`` of argument strings (empty if the read failed), with a
+            ``truncated`` attribute. Each argument is decoded as latin-1, so
+            every guest byte maps to exactly one character and
+            ``arg.encode("latin-1")`` gives the original bytes back.
+
+        Notes
+        -----
+        With a driver that has ``HYPER_OP_READ_PROCARGV`` the argv block is
+        read verbatim, in chunks, and split on its NUL separators: empty
+        arguments, arguments containing whitespace and arguments containing
+        control bytes all come back exactly, and an argv longer than one portal
+        chunk is read in full (up to ``ARGV_MAX_BYTES``).
+
+        An older driver only has ``HYPER_OP_READ_PROCARGS``, which replaces
+        every separator with a space and returns at most one chunk. The list is
+        then rebuilt by splitting on single spaces, which is exact unless an
+        argument itself contains a space -- that information is gone before
+        the host sees the bytes.
+
+        ``truncated`` is True when the block was longer than what was read
+        (the old op's one-chunk cap, ``ARGV_MAX_BYTES``, or a read that failed
+        part way). The arguments before the last are still the guest's own,
+        at their own indices; only the last one may be cut short. Nothing is
+        ever dropped from the middle of the list.
         """
         self.logger.debug("read_process_args called")
         if _bad_pid(pid):
             self.logger.debug(f"get_args: pid {pid} out of range")
-            return []
-        proc_args = yield PortalCmd(hop.HYPER_OP_READ_PROCARGS, pid=pid)
-        if not proc_args:
-            return []
-        # Optimization: decode only valid data, split fast, filter printable
-        decoded = proc_args.rstrip(b'\0').decode('latin-1', errors='replace')
-        args = decoded.split()
-        return [arg for arg in args if arg.isprintable()]
+            return Argv()
+        procargv = getattr(hop, "HYPER_OP_READ_PROCARGV", None)
+        if procargv is not None:
+            raw, truncated = yield from self._read_argv_block(procargv, pid)
+            sep = b"\0"
+        else:
+            raw = yield PortalCmd(hop.HYPER_OP_READ_PROCARGS, pid=pid)
+            if raw is None:
+                return Argv()
+            # The old op stops one byte short of a chunk (it keeps room for a
+            # terminator), so a payload that long hit the cap. A block of
+            # exactly that length is reported as truncated too; it cannot be
+            # told apart.
+            truncated = len(raw) >= self._portal_chunk() - 1
+            sep = b" "
+        return Argv.parse(raw, sep, truncated)
+
+    def _portal_chunk(self) -> int:
+        """Bytes of payload one portal reply can carry (the driver's CHUNK_SIZE)."""
+        size = getattr(plugins.portal, "regions_size", None)
+        return size if isinstance(size, int) and size > 0 else DEFAULT_PORTAL_CHUNK
+
+    def _read_argv_block(self, op: int, pid: Optional[int]
+                         ) -> Generator[Any, None, Tuple[Optional[bytes], bool]]:
+        """Read [arg_start, arg_end) with HYPER_OP_READ_PROCARGV, chunk by chunk.
+
+        Returns ``(block, truncated)``; ``block`` is None if the first read
+        failed. A reply shorter than a full chunk ends the block, so the common
+        case is one round trip.
+        """
+        chunk = self._portal_chunk()
+        parts: List[bytes] = []
+        offset = 0
+        while True:
+            data = yield PortalCmd(op, addr=offset, pid=pid)
+            if data is None:
+                if offset == 0:
+                    return None, False
+                # It failed part way (the process exited or rewrote its argv
+                # area): keep what was read and say so.
+                return b"".join(parts), True
+            parts.append(data)
+            offset += len(data)
+            if len(data) < chunk:
+                return b"".join(parts), False
+            if offset >= ARGV_MAX_BYTES:
+                return b"".join(parts), True
 
     def get_proc_name(self, pid: Optional[int] = None) -> Generator[Any, None, str]:
         """
@@ -156,12 +254,13 @@ class OSI(Plugin):
         Returns
         -------
         str
-            Process name or '[???]' if not found.
+            ``argv[0]``, or '[???]' if the read failed or ``argv[0]`` is empty.
         """
         self.logger.debug("get_process_name called")
-        proc_name = yield from self.get_args(pid)
-        if proc_name:
-            return proc_name[0]
+        args = yield from self.get_args(pid)
+        # An empty argv[0] (execve with argv[0] == "") is real but is no name.
+        if args and args[0]:
+            return args[0]
         return CONST_UNKNOWN_STR
 
     def get_env(self, pid: Optional[int] = None) -> Generator[Any, None, Dict[str, str]]:
