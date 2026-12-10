@@ -4,6 +4,9 @@ core:
 plugins:
   qemu_mem:
     mmap_alignment: 64K
+    # 64K pages: each mmap-capable /dev node takes 64K, so 16M (the
+    # default) holds only 256 of them; devfs_many_conflict models 300.
+    mmap_size: 32M
 
 static_files:
   /igloo/utils/*:
