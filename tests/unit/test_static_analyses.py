@@ -262,6 +262,65 @@ class TestInterfaceFinder(unittest.TestCase):
         self.assertNotIn("set", found)
         self.assertNotIn("show", found)
 
+    def _commands(self, text):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "script.sh").write_text(text)
+            result = make_plugin(InterfaceFinder, tmpdir).interfaces or {}
+        return set(result.get("commands", []))
+
+    # Words that usage/help text puts right after a network command.
+    HELP_WORDS = [
+        "Specify", "bonding_masters", "command", "endpoints", "failed", "for",
+        "get", "implies", "inet6", "list", "must", "net", "option", "options",
+        "parms", "remove", "replace", "restore", "results", "save", "subnet",
+        "summary", "table", "together",
+    ]
+
+    def test_keep_iface_rejects_help_text_words(self):
+        plugin = make_plugin(InterfaceFinder, "/nonexistent")
+        for word in self.HELP_WORDS:
+            self.assertFalse(plugin._keep_iface(word), word)
+
+    def test_keep_iface_name_rules(self):
+        plugin = make_plugin(InterfaceFinder, "/nonexistent")
+        for name in ["eth0", "br-lan", "wlan0-1", "adm0", "ra0", "eth10", "lo"]:
+            self.assertTrue(plugin._keep_iface(name), name)
+        # Linux rules: at most 15 chars, no '/', no whitespace, not '.'/'..'.
+        for name in ["", ".", "..", "eth0/1", "eth 0", "eth0\t",
+                     "abcdefghijklmn01", "1234"]:
+            self.assertFalse(plugin._keep_iface(name), repr(name))
+
+    def test_help_text_yields_no_interfaces(self):
+        text = "".join(f"ifconfig {w} x\nip route {w} x\nifup {w}\n"
+                       for w in self.HELP_WORDS)
+        text += "Usage: ip [ OPTIONS ] OBJECT { COMMAND | help }\n"
+        text += "ifconfig must be given an interface\n"
+        self.assertEqual(self._commands(text), set())
+
+    def test_ip_dev_later_on_line(self):
+        found = self._commands(
+            "ip addr add 10.0.0.1/24 dev eth1\n"
+            "ip route add default via 10.0.0.254 dev wan0\n"
+            "ip -6 addr add fd00::1/64 dev br-lan\n"
+            "route add default dev ppp0\n"
+        )
+        self.assertEqual(found, {"eth1", "wan0", "br-lan", "ppp0"})
+
+    def test_brctl_port_and_vconfig_parent(self):
+        """Ports and VLAN parents must pre-exist; bridges/VLANs are made by the guest."""
+        found = self._commands(
+            "brctl addbr br0\n"
+            "brctl addif br0 eth2\n"
+            "vconfig add eth3 5\n"
+            "iwpriv ra0 set SSID=test\n"
+            "ip link set dev adm0 up\n"
+        )
+        self.assertEqual(found, {"eth2", "eth3", "ra0", "adm0"})
+
+    def test_command_name_needs_word_boundary(self):
+        found = self._commands("skip addr add eth5\nbypass -i eth6\n")
+        self.assertEqual(found, set())
+
 
 class TestEnvFinder(unittest.TestCase):
     def _run(self, tmpdir):

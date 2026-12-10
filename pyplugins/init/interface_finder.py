@@ -78,25 +78,39 @@ class InterfaceFinder(InitPlugin):
         # Look for patterns that match network interface names in the context of commands
         interface_regex = r"([a-zA-Z0-9][a-zA-Z0-9_-]{2,15})"
 
-        ifconfig_matches = re.compile(rf"ifconfig\s+{interface_regex}")
-        # iproute2: `ip [opts] OBJECT [COMMAND] [dev] <name>`. Match the OBJECT
-        # and optional COMMAND so the capture lands on the interface name, not
-        # the sub-command keyword (old pattern captured 'set' in `ip link set eth0`).
+        # Each pattern anchors on a word boundary so a command name embedded in
+        # another word ("skip addr", "pass -i") doesn't start a match.
+        ifconfig_matches = re.compile(rf"\bifconfig\s+{interface_regex}")
+        # iproute2: `ip [opts] link|addr set|show|list|flush [dev] <name>`. Match
+        # the OBJECT and COMMAND so the capture lands on the interface name, not
+        # the sub-command keyword ('set' in `ip link set eth0`). add/del/replace
+        # and the route/neigh/rule objects take an address or selector there
+        # (`ip -6 addr add fd00::1/64 ...` would yield 'fd00'), so they are left
+        # to the `dev <name>` pattern below.
         ip_link_matches = re.compile(
-            rf"ip\s+(?:-\S+\s+)*(?:addr|address|link|route|neigh|rule)\s+"
-            rf"(?:add|del|delete|set|show|list|flush|change|replace)?\s*(?:dev\s+)?{interface_regex}"
+            rf"\bip\s+(?:-\S+\s+)*(?:addr|address|link)\s+"
+            rf"(?:set|show|list|flush)?\s*(?:dev\s+)?{interface_regex}"
         )
-        ifup_down_matches = re.compile(rf"if(?:up|down)\s+{interface_regex}")
-        ethtool_matches = re.compile(rf"ethtool\s+{interface_regex}")
-        route_matches = re.compile(rf"route\s+(?:add|del)\s+{interface_regex}")
-        iwconfig_matches = re.compile(rf"iwconfig\s+{interface_regex}")
-        netstat_matches = re.compile(rf"netstat\s+-r\s+{interface_regex}")
-        ss_matches = re.compile(rf"ss\s+-i\s+{interface_regex}")
+        # `ip|route ... dev <name>` anywhere later on the same line, e.g.
+        # `ip addr add 10.0.0.1/24 dev eth0`, `route add default dev eth0`.
+        ip_dev_matches = re.compile(rf"\b(?:ip|route)\s+[^\n]*?\bdev\s+{interface_regex}")
+        ifup_down_matches = re.compile(rf"\bif(?:up|down)\s+{interface_regex}")
+        ethtool_matches = re.compile(rf"\bethtool\s+{interface_regex}")
+        route_matches = re.compile(rf"\broute\s+(?:add|del)\s+{interface_regex}")
+        iwconfig_matches = re.compile(rf"\biw(?:config|priv)\s+{interface_regex}")
+        netstat_matches = re.compile(rf"\bnetstat\s+-r\s+{interface_regex}")
+        ss_matches = re.compile(rf"\bss\s+-i\s+{interface_regex}")
+        # Interfaces the firmware expects to exist already: the port in
+        # `brctl addif <bridge> <port>` and the parent in `vconfig add <parent> <id>`.
+        # (The bridge and VLAN devices themselves are created by the firmware.)
+        brctl_port_matches = re.compile(rf"\bbrctl\s+addif\s+\S+\s+{interface_regex}")
+        vconfig_matches = re.compile(rf"\bvconfig\s+add\s+{interface_regex}")
 
         # Aggregate all patterns
         patterns = [
-            ifconfig_matches, ip_link_matches, ifup_down_matches, ethtool_matches,
-            route_matches, iwconfig_matches, netstat_matches, ss_matches
+            ifconfig_matches, ip_link_matches, ip_dev_matches, ifup_down_matches,
+            ethtool_matches, route_matches, iwconfig_matches, netstat_matches,
+            ss_matches, brctl_port_matches, vconfig_matches,
         ]
 
         for p in patterns:
