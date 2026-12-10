@@ -324,3 +324,88 @@ def test_entropy_unblock_runs_standalone_in_ci():
     # back to the compiled-in default would still pass every other check.
     served = unblock["plugins"]["verifier"]["conditions"]["entropy_unblock+setting_served"]
     assert served["subkeys"]["configured"]["random.mode"] == 1
+
+
+# --- the merged suite must be satisfiable ----------------------------------- #
+
+def _merged_fixtures():
+    cfg = _load(BASE_CONFIG)
+    return [TARGET / p for p in (cfg.get("patches") or []) if "patches/tests" in p]
+
+
+def _scalar_settings(obj, path=()):
+    """Yield (path, value) for every non-container leaf. Lists are skipped:
+    patch_config appends them, so two fixtures cannot disagree about one."""
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            yield from _scalar_settings(value, path + (str(key),))
+    elif not isinstance(obj, list):
+        yield path, obj
+
+
+def test_merged_suite_has_no_conflicting_settings():
+    """The merged suite is one config: when two fixtures set the same key to
+    different values, patch_config keeps the later one and only mentions it in a
+    verbose log, so the earlier fixture runs against a config it was not
+    written for.
+
+    netbinds_announce.yaml is the case that motivated this: it needs
+    announce_debounce_s 5, netbinds.yaml and netbinds_lifecycle.yaml need 0, and
+    only a misspelt patch path kept it from silently breaking one side. A fixture
+    that needs a different value belongs in a standalone `test.py -t` job.
+    """
+    base = {k: v for k, v in _load(BASE_CONFIG).items() if k != "patches"}
+    owner = {path: (value, "base_config.yaml")
+             for path, value in _scalar_settings(base)}
+    conflicts = []
+    for fixture in _merged_fixtures():
+        for path, value in _scalar_settings(_load(fixture) or {}):
+            if path in owner and owner[path][0] != value:
+                prev_value, prev_file = owner[path]
+                conflicts.append(
+                    f"{'.'.join(path)}: {prev_file}={prev_value!r} vs "
+                    f"{fixture.name}={value!r}")
+            owner[path] = (value, fixture.name)
+    assert not conflicts, (
+        "fixtures in base_config.yaml's patch list disagree, so one of them "
+        "cannot be getting the config it expects; run one standalone with "
+        f"`test.py -t` instead: {conflicts}")
+
+
+def test_the_conflict_check_catches_netbinds_announce():
+    """The check above would have flagged the original bug: put
+    netbinds_announce.yaml in the merged list and it conflicts."""
+    tests = TARGET / "patches" / "tests"
+    seen = {}
+    for name in ("netbinds.yaml", "netbinds_lifecycle.yaml",
+                 "netbinds_announce.yaml"):
+        for path, value in _scalar_settings(_load(tests / name)):
+            if path == ("plugins", "netbinds", "announce_debounce_s"):
+                seen[name] = value
+    assert len(set(seen.values())) > 1, seen
+
+
+def test_every_standalone_ci_fixture_exists():
+    """The other direction of test_every_fixture_is_run_by_something: a `-t`
+    in CI naming a file that is not there."""
+    names = {p.name for p in TEST_PATCHES}
+    named = set(re.findall(r"-t\s+(\S+\.yaml)", CI_WORKFLOW.read_text()))
+    assert named, "no standalone fixture jobs found in CI; did the -t form change?"
+    missing = sorted(named - names)
+    assert not missing, f"CI runs fixtures that do not exist: {missing}"
+
+
+def test_test_py_rejects_a_fixture_that_does_not_exist():
+    """load_config only logs a patch it cannot find, so `test.py -t <typo>`
+    would boot base_config with no fixture in it. It must refuse up front,
+    before it touches docker."""
+    import importlib.util
+    from click.testing import CliRunner
+    spec = importlib.util.spec_from_file_location("_test_target_cli",
+                                                  TARGET / "test.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    result = CliRunner().invoke(
+        mod.test, ["-a", "armel", "-k", "6.13", "-t", "netbinds-announce.yaml"])
+    assert result.exit_code != 0
+    assert "no such fixture" in result.output
