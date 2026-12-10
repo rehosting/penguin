@@ -228,6 +228,7 @@ class Portal(Plugin):
         """
         self.outdir = self.get_arg("outdir")
         conf = self.get_arg("conf")
+        smp = 1
 
         # in single-cpu mode we can just cache the cpu
         # otherwise call panda.get_cpu
