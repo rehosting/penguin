@@ -92,6 +92,7 @@ def _portal(tmp_path, isf):
         get_reg=lambda cpu, reg: regs[reg]))
     p._get_cpu = lambda: None
     p._pending_interrupts = False
+    p.mask = 0xFFFFFFFF          # read by the failure report on WRITE_FAIL
     written = []
     p._write_portalcmd = lambda cpum, cmd: written.append(cmd)
     mod = type(p).wrap.__globals__   # portal.py module namespace

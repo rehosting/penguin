@@ -51,6 +51,74 @@ kffi = plugins.kffi
 # Global singleton for a no-operation command
 _NONE_CMD = None
 
+# Requests whose failure is part of normal operation, logged at debug rather
+# than as a warning. Each one's caller already turns the failure into its own
+# result (None, [], a PortalFileError or its own log line), so a portal-level
+# warning adds nothing but noise:
+# - OSI and per-task reads: the task exited, or is a kernel thread with no mm,
+#   between being named and being asked about.
+# - READ_FILE / WRITE_FILE / VFS_*: fs.py raises or warns with the path. The
+#   pinned driver also answers READ_FILE at end of file with READ_FAIL.
+# - REGISTER_NETDEV / LOOKUP_NETDEV: the device already exists, or doesn't;
+#   net.py falls back or reports.
+# - KALLSYMS_LOOKUP: kffi logs the missing symbol by name.
+# Everything else, guest memory reads and writes in particular, stays a
+# warning: there a failure is either a bug or something a caller may silently
+# read as "empty".
+_EXPECTED_FAILURE_OPS = (
+    "OSI_PROC", "OSI_PROC_HANDLES", "OSI_PROC_ALL", "OSI_MAPPINGS",
+    "OSI_PROC_EXE", "READ_PROCARGS", "READ_PROCENV", "READ_FDS",
+    "READ_FILE", "WRITE_FILE", "VFS_OPEN", "VFS_READ", "VFS_CLOSE",
+    "REGISTER_NETDEV", "LOOKUP_NETDEV", "KALLSYMS_LOOKUP",
+)
+
+# Requests whose data is a NUL-terminated name worth showing in the message.
+_NAMED_DATA_OPS = (
+    "READ_FILE", "WRITE_FILE", "VFS_OPEN", "REGISTER_NETDEV",
+    "LOOKUP_NETDEV", "SET_NETDEV_STATE", "GET_NETDEV_STATE",
+    "KALLSYMS_LOOKUP",
+)
+
+
+def _op_values(names) -> frozenset:
+    """HYPER_OP values for `names`, skipping ones the pinned driver lacks."""
+    out = set()
+    for name in names:
+        v = getattr(hop, f"HYPER_OP_{name}", None)
+        if v is not None:
+            out.add(int(v))
+    return frozenset(out)
+
+
+def _caller_chain(it, limit: int = 4) -> str:
+    """Name the generators a portal request came through, outermost first.
+
+    Walks ``gi_yieldfrom`` from the iterator the portal is driving down to the
+    generator that yielded the request, and keeps the innermost `limit`
+    frames, e.g. ``lifeguard.on_signal_send_syscall_enter:328 >
+    osi.get_proc_name:147 > osi.get_args:124``.
+    """
+    frames = []
+    g = it
+    depth = 0
+    while g is not None and depth < 64:
+        fr = getattr(g, "gi_frame", None)
+        if fr is None:
+            break
+        co = fr.f_code
+        mod = co.co_filename.rsplit("/", 1)[-1]
+        if mod.endswith(".py"):
+            mod = mod[:-3]
+        frames.append(f"{mod}.{co.co_name}:{fr.f_lineno}")
+        g = getattr(g, "gi_yieldfrom", None)
+        depth += 1
+    if not frames:
+        return "unknown"
+    if len(frames) > limit:
+        frames = ["..."] + frames[-limit:]
+    return " > ".join(frames)
+
+
 # Max pseudofile installs (devfs/procfs/sysctl/sysfs) dispatched across all
 # plugins in a single portal interrupt window. Kept comfortably below the point
 # where the install burst corrupts guest kernel memory (empirically ~50+ at
@@ -196,6 +264,10 @@ class Portal(Plugin):
         # bounded and the guest runs between batches.
         self._install_budget_max = PORTAL_INSTALL_BUDGET_PER_WINDOW
         self._install_budget = self._install_budget_max
+        # Built on the first failed request (see _report_failure).
+        self._expected_failure_ops = None
+        self._named_data_ops = frozenset()
+        self._op_names = {}
         plugins.hypercall.hypercall(iconsts.IGLOO_HYPER_REGISTER_MEM_REGION)(
             self._register_cpu_memregion)
         plugins.hypercall.hypercall(iconsts.IGLOO_HYPER_ENABLE_PORTAL_INTERRUPT)(
@@ -476,23 +548,16 @@ class Portal(Plugin):
             _, _, data = self._read_memregion_state_and_data(cpum)
             in_op = (op, data)
         elif op == hop.HYPER_RESP_READ_FAIL:
-            # WARNING, not debug: the guest-side handler refused the read and we
-            # are about to return None, which every caller is free to read as
-            # "empty". A silent debug line here is how an unreadable file looks
-            # exactly like an empty one -- see the /proc case, where a failed
-            # read surfaced as "no processes" rather than as an error.
-            self.logger.warning(
-                "portal: guest returned READ_FAIL (op %#x) -- the read did not "
-                "happen; callers will see no data", op)
+            # Reported by the wrapper (_report_failure), which knows which
+            # request failed and who asked for it.
+            pass
         elif op == hop.HYPER_RESP_READ_PARTIAL:
             _, _, data = self._read_memregion_state_and_data(cpum)
             in_op = (op, data)
         elif op == hop.HYPER_RESP_WRITE_OK:
             pass
         elif op == hop.HYPER_RESP_WRITE_FAIL:
-            self.logger.warning(
-                "portal: guest returned WRITE_FAIL (op %#x) -- the write did "
-                "not happen", op)
+            pass  # reported by the wrapper, as READ_FAIL
         elif op == hop.HYPER_RESP_READ_NUM:
             _, size = self._read_memregion_state(cpum)
             in_op = (op, size)
@@ -501,6 +566,44 @@ class Portal(Plugin):
         else:
             self.logger.error(f"Unknown operation: {op:#x}")
         return in_op
+
+    def _report_failure(self, resp: int, cmd: Optional[PortalCmd], it: Any) -> None:
+        """Log a READ_FAIL / WRITE_FAIL with the request that caused it.
+
+        Only runs on a failure. The request is the last PortalCmd written to
+        this CPU's region, and the caller is read off the suspended generator
+        chain, so nothing extra is computed for requests that succeed.
+
+        A failure the caller expects and handles (see _EXPECTED_FAILURE_OPS)
+        is logged at debug, everything else as a warning: the caller is about
+        to get None, which it is free to read as "no data".
+        """
+        if getattr(self, "_expected_failure_ops", None) is None:
+            self._expected_failure_ops = _op_values(_EXPECTED_FAILURE_OPS)
+            self._named_data_ops = _op_values(_NAMED_DATA_OPS)
+            self._op_names = {}
+            for k in dir(hop):
+                if k.startswith("HYPER_OP_"):
+                    try:
+                        self._op_names[int(getattr(hop, k))] = k[len("HYPER_OP_"):]
+                    except (TypeError, ValueError):
+                        pass
+        what = "READ_FAIL" if resp == hop.HYPER_RESP_READ_FAIL else "WRITE_FAIL"
+        if cmd is None:
+            req, detail, expected = "unknown request", "", False
+        else:
+            op = int(cmd.op)
+            req = self._op_names.get(op, f"op {op:#x}")
+            detail = f" addr={(cmd.addr or 0) & self.mask:#x} size={cmd.size}"
+            if cmd.pid is not None and cmd.pid != CURRENT_PID_NUM:
+                detail += f" pid={cmd.pid}"
+            if op in self._named_data_ops and cmd.data:
+                name = bytes(cmd.data[:256]).split(b"\0", 1)[0]
+                detail += f" name={name.decode('latin-1')!r}"
+            expected = op in self._expected_failure_ops
+        log = self.logger.debug if expected else self.logger.warning
+        log("portal: %s failed in the guest (%s):%s; caller %s",
+            req, what, detail, _caller_chain(it))
 
     def _write_portalcmd(self, cpum: tuple, cmd: PortalCmd) -> None:
         """
@@ -550,11 +653,16 @@ class Portal(Plugin):
         HYPER_RESP_WRITE_FAIL = hop.HYPER_RESP_WRITE_FAIL
         HYPER_OP_NONE = hop.HYPER_OP_NONE
         HYPER_OP_WRITE = hop.HYPER_OP_WRITE
+        HYPER_RESP_READ_FAIL = hop.HYPER_RESP_READ_FAIL
+        report_failure = self._report_failure
         # Regions whose last command was a HYPER_OP_WRITE. Their next response
         # is sent into the generator as True (WRITE_OK) or False (WRITE_FAIL),
         # so mem.write_bytes can tell a refused write from a done one. Other
         # commands answered with WRITE_OK/FAIL keep receiving None.
         pending_writes = set()
+        # Last request written per region, so a failure can name it. One dict
+        # store per request; everything else happens only on failure.
+        last_cmd = {}
 
         @functools.wraps(f)
         def wrapper(*args, **kwargs):
@@ -594,6 +702,9 @@ class Portal(Plugin):
                 op = get_reg(cpu, op_reg)
                 in_op = handle_input_state(cpum, op)
                 new_iterator = False
+                if in_op is None and (op == HYPER_RESP_READ_FAIL
+                                      or op == HYPER_RESP_WRITE_FAIL):
+                    report_failure(op, last_cmd.get(cpu_memregion), current_iter)
                 if pending_writes and cpu_memregion in pending_writes:
                     pending_writes.discard(cpu_memregion)
                     if op == HYPER_RESP_WRITE_OK or op == HYPER_RESP_WRITE_FAIL:
@@ -659,6 +770,7 @@ class Portal(Plugin):
             if cmd.__class__.__name__ == "PortalCmd":
                 if not (new_iterator and cmd.op == HYPER_OP_NONE):
                     write_portalcmd(cpum, cmd)
+                    last_cmd[cpu_memregion] = cmd
                 if cmd.op == HYPER_OP_WRITE:
                     pending_writes.add(cpu_memregion)
             elif isinstance(cmd, Exception):
