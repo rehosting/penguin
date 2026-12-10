@@ -20,6 +20,7 @@ env:
 
 patches:
   - ./patches/tests/penguin_tools.yaml
+  - ./patches/tests/python_time.yaml
   - ./patches/tests/bash.yaml
   - ./patches/tests/core_dumps.yaml
   - ./patches/tests/core_pattern_guard.yaml
