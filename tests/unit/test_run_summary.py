@@ -403,3 +403,13 @@ def test_portal_drops_null_when_scored_without_console(tmp_path):
     (tmp_path / "console.log").write_text(CONSOLE_WITH_DROPS)
     summary = build_run_summary(str(tmp_path), SCORES, have_console=False)
     assert summary["portal_dropped"] is None
+
+
+def test_devfs_failures_absent_empty_and_counted(tmp_path):
+    # penguin#847/#931: /dev nodes that were not created are counted.
+    assert build_run_summary(str(tmp_path), SCORES)["devfs_failures"] is None
+    (tmp_path / "devfs_failures.yaml").write_text("{}\n")
+    assert build_run_summary(str(tmp_path), SCORES)["devfs_failures"] == 0
+    (tmp_path / "devfs_failures.yaml").write_text(
+        "/dev/a/b:\n  reason: conflict\n/dev/c:\n  reason: refused\n")
+    assert build_run_summary(str(tmp_path), SCORES)["devfs_failures"] == 2

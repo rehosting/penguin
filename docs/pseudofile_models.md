@@ -215,6 +215,33 @@ defaults self-report.
   write: {model: discard, provenance: default}
 ```
 
+## Disabling an entry, and `/dev` paths that conflict
+
+Patches merge into earlier patches and can't delete a key. To switch off an
+entry an earlier patch added (for example an auto-generated default), set
+`disabled: true` on it in a later patch. penguin then doesn't create it.
+
+```yaml
+pseudofiles:
+  /dev/foo/bar:
+    disabled: true
+```
+
+A `/dev` path can't be both a device node and a directory, so `/dev/foo` and
+`/dev/foo/bar` can't both be modeled. When a config has both, penguin keeps one
+and reports the other as an error that names both paths:
+
+- the device `/dev/foo` is kept and every path under it is dropped, unless
+- `/dev/foo` is an auto-generated default (all its models tagged
+  `provenance: default`) and a path under it is not; then `/dev/foo` is dropped.
+
+To choose the other way, set `disabled: true` on the entry penguin kept.
+
+Every `/dev` node penguin meant to create but didn't (dropped by this rule,
+conflicting with a node a plugin registered, or refused by the guest driver)
+is listed with its reason in `devfs_failures.yaml` in the results directory,
+and counted as `devfs_failures` in `summary.json`.
+
 ---
 
 ## Custom models (`@register_model`)

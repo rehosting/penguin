@@ -72,7 +72,7 @@ class MTD(Plugin):
         """
         for path, details in list(self.pseudofiles.items()):
             match = re.match(r"^/dev/mtd(\d+)$", path)
-            if match:
+            if match and not (details or {}).get("disabled"):
                 mtd_id = int(match.group(1))
                 name = details.get("name", f"mtd{mtd_id}")
                 read_model = details.get("read", {}).get("model", "zeros")

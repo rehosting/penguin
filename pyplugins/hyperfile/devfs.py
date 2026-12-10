@@ -1,8 +1,16 @@
+import os
+
 from penguin import Plugin, plugins
+from penguin.common import yaml
 from hyper.portal import PortalCmd
 from hyper.consts import HYPER_OP as hop
 from typing import List, Dict, Generator, Optional, Tuple
 from hyperfile.models.base import DevFile
+
+# Every /dev node penguin failed to create, with the reason. Written at init
+# (empty) and rewritten on each failure, so "devfs ran, nothing failed" ({})
+# is distinguishable from "devfs never ran" (no file). See penguin#847/#931.
+DEVFS_FAILURES_FILE = "devfs_failures.yaml"
 
 
 class Devfs(Plugin):
@@ -14,6 +22,15 @@ class Devfs(Plugin):
 
         # Cache for directory IDs (path -> id). Root "" is ID 0.
         self._dev_dirs: Dict[str, int] = {"": 0}
+
+        # Every ancestor directory of a registered node (relative to /dev).
+        # A /dev path cannot be both a device node and a directory, so a new
+        # node at one of these, or under an existing node, is refused.
+        self._dev_parents: Dict[str, str] = {}
+
+        # path (/dev/...) -> {"reason": ..., ...}; see DEVFS_FAILURES_FILE.
+        self.failures: Dict[str, dict] = {}
+        self._write_failures()
 
         plugins.portal.register_interrupt_handler(
             "devfs", self._hyperdevfs_interrupt_handler)
@@ -97,6 +114,26 @@ class Devfs(Plugin):
         if fname in self._devfs:
             raise ValueError(f"Cannot register '{fname}': A devfs file is already registered at this path.")
 
+        conflict = self._path_conflict(fname)
+        if conflict is not None:
+            # Registering both would make one of them silently unusable:
+            # devtmpfs can't create /dev/X/Y when /dev/X is a device node, and
+            # if /dev/X/Y goes first then /dev/X is a directory and opening
+            # the "device" yields EISDIR / ENOTTY (penguin#931). Refuse the
+            # later one, loudly.
+            self.record_failure(
+                f"/dev/{fname}",
+                f"conflicts with /dev/{conflict}, which is already registered: a /dev "
+                "path can't be both a device node and a directory. Not registering "
+                f"/dev/{fname}.",
+                conflicts_with=f"/dev/{conflict}",
+            )
+            return
+
+        parts = fname.split("/")
+        for i in range(1, len(parts)):
+            self._dev_parents.setdefault("/".join(parts[:i]), fname)
+
         # Check against the 4-tuple format (fname, devfs_file, major, minor)
         if not any(f == fname for f, _, _, _ in self._pending_devfs):
             plugins.portal.queue_interrupt("devfs")
@@ -104,6 +141,42 @@ class Devfs(Plugin):
                 (fname, devfs_file, major_num, minor_num))
 
         self._devfs[fname] = devfs_file
+
+    def _path_conflict(self, fname: str) -> Optional[str]:
+        """
+        Return a registered devfs path (relative to /dev) that can't coexist
+        with ``fname``, or None. ``fname`` conflicts with a registered node it
+        would sit under, and with a registered node that would sit under it.
+        """
+        if fname in self._dev_parents:
+            return self._dev_parents[fname]
+        parts = fname.split("/")
+        for i in range(1, len(parts)):
+            parent = "/".join(parts[:i])
+            if parent in self._devfs:
+                return parent
+        return None
+
+    def record_failure(self, path: str, reason: str, **details) -> None:
+        """
+        Record that the /dev node ``path`` was not created, log it at error
+        level, and rewrite ``devfs_failures.yaml``. Also used by the
+        pseudofiles plugin for config entries it drops.
+        """
+        self.logger.error(f"devfs: {path} not created: {reason}")
+        entry = {"reason": reason}
+        entry.update(details)
+        self.failures[path] = entry
+        self._write_failures()
+
+    def _write_failures(self) -> None:
+        if not self.outdir:
+            return
+        try:
+            with open(os.path.join(self.outdir, DEVFS_FAILURES_FILE), "w") as f:
+                yaml.dump(self.failures, f, sort_keys=True)
+        except OSError as e:
+            self.logger.warning(f"Could not write {DEVFS_FAILURES_FILE}: {e}")
 
     def _split_dev_path(self, path: str) -> Tuple[str, str]:
         """
@@ -172,12 +245,12 @@ class Devfs(Plugin):
             try:
                 parent_id = yield from self._get_or_create_dev_dir(parent_dir)
             except RuntimeError as e:
-                self.logger.error(f"Could not register {fname}: {e}")
+                self.record_failure(f"/dev/{fname}", str(e))
                 continue
 
             # Validate final filename (should be flat now)
             if not file_name or "/" in file_name:
-                self.logger.error(f"Invalid devfs device name after split: '{file_name}'")
+                self.record_failure(f"/dev/{fname}", f"invalid device name '{file_name}'")
                 continue
 
             ops = yield from self._make_ops_struct(devfs_file)
@@ -223,8 +296,16 @@ class Devfs(Plugin):
                 req_bytes
             )
 
-            if result == 0 or result is None:
-                self.logger.error(f"Failed to register devfs device '{fname}' (kernel returned 0)")
+            # The driver answers a failed create with WRITE_FAIL, which reaches
+            # us as None; a successful one returns a positive entry id.
+            if result is None or result <= 0:
+                self.record_failure(
+                    f"/dev/{fname}",
+                    "the guest driver refused to create the device (see the "
+                    "guest console for the kernel's reason, e.g. no free device "
+                    "numbers or a name that already exists)",
+                    major=major, minor=minor,
+                )
                 continue
 
             self.logger.debug(f"Registered devfs device '{fname}' with kernel")
@@ -258,3 +339,6 @@ class Devfs(Plugin):
         if self._pending_devfs:
             plugins.portal.queue_interrupt("devfs")
         return False
+
+    def uninit(self):
+        self._write_failures()

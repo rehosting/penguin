@@ -117,5 +117,9 @@ class LinksysHack(InitPlugin):
                     "val": 0xFFFFFFFF,
                 }
             }
+            # /dev/gpio/in needs /dev/gpio to be a directory, but the expert
+            # knowledge patch models /dev/gpio as a device. A path can't be both
+            # (penguin#931), so switch that device off for these targets.
+            result["pseudofiles"]["/dev/gpio"] = {"disabled": True}
 
         return result

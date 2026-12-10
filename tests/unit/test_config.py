@@ -1206,3 +1206,12 @@ def test_patch_switches_model_across_operations():
     write = entry.write.root if hasattr(entry.write, "root") else entry.write
     assert read.model == "cycle"
     assert write.model == "discard"
+
+
+def test_pseudofile_disabled_field():
+    # penguin#931: a patch switches off an entry an earlier patch added.
+    from penguin.penguin_config.structure import Pseudofiles
+    pf = Pseudofiles.model_validate({"/dev/foo": {"disabled": True},
+                                     "/dev/bar": {"read": {"model": "zero"}}})
+    assert pf.root["/dev/foo"].disabled is True
+    assert pf.root["/dev/bar"].disabled is False

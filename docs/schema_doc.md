@@ -822,6 +822,19 @@ Device files to emulate in the guest
 
 How to emulate a device file
 
+#### `pseudofiles.<string>.disabled` Don't model this file
+
+|||
+|-|-|
+|__Type__|boolean|
+|__Default__|`false`|
+
+Skip this entry: penguin does not create it. Patches can't delete a key, so this is how a later patch switches off an entry an earlier one added, e.g. an auto-generated /dev/X/Y that would turn a device /dev/X into a directory.
+
+```yaml
+true
+```
+
 #### `pseudofiles.<string>.name` MTD name
 
 |||
