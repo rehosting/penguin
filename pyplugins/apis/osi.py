@@ -53,6 +53,18 @@ CONST_UNKNOWN_STR = "[???]"
 AT_FDCWD = -100
 
 
+def _bad_pid(pid: Optional[int]) -> bool:
+    """
+    True for a pid the portal cannot carry.
+
+    The portal request header holds the pid as a u32, so a negative or larger
+    value (for example a process-group id taken straight from kill(2)) cannot
+    name a task. Packing it would raise inside the hypercall handler and end
+    the run, so the lookups below return their not-found value instead.
+    """
+    return pid is not None and not 0 <= pid <= 0xFFFFFFFF
+
+
 class OSI(Plugin):
     """
     OSI Plugin
@@ -117,6 +129,9 @@ class OSI(Plugin):
             List of argument strings (empty if not found).
         """
         self.logger.debug("read_process_args called")
+        if _bad_pid(pid):
+            self.logger.debug(f"get_args: pid {pid} out of range")
+            return []
         proc_args = yield PortalCmd(hop.HYPER_OP_READ_PROCARGS, pid=pid)
         if not proc_args:
             return []
@@ -171,6 +186,9 @@ class OSI(Plugin):
         else is kept verbatim.
         """
         self.logger.debug("get_process_env called")
+        if _bad_pid(pid):
+            self.logger.debug(f"get_env: pid {pid} out of range")
+            return {}
         proc_env = yield PortalCmd(hop.HYPER_OP_READ_PROCENV, pid=pid)
         if not proc_env:
             return {}
@@ -208,6 +226,9 @@ class OSI(Plugin):
         Wrapper or None
             Process information wrapper object, or None if not found.
         """
+        if _bad_pid(pid):
+            self.logger.debug(f"get_proc: pid {pid} out of range")
+            return None
         proc_bytes = yield PortalCmd(hop.HYPER_OP_OSI_PROC, 0, 0, pid)
         if proc_bytes:
             pb = kffi.from_buffer("osi_proc", proc_bytes)
@@ -229,6 +250,9 @@ class OSI(Plugin):
         Wrapper or None
             Process information wrapper object, or None if not found.
         """
+        if _bad_pid(pid):
+            self.logger.debug(f"get_proc_exe: pid {pid} out of range")
+            return CONST_UNKNOWN_STR
         exe_path_bytes = yield PortalCmd(hop.HYPER_OP_OSI_PROC_EXE, 0, 0, pid)
         if exe_path_bytes:
             return exe_path_bytes.decode('latin-1', errors='replace')
@@ -248,6 +272,9 @@ class OSI(Plugin):
         MappingsWrapper
             Wrapper containing all memory mappings (empty if not found).
         """
+        if _bad_pid(pid):
+            self.logger.debug(f"get_mappings: pid {pid} out of range")
+            return MappingsWrapper([])
         skip = 0
         self.logger.debug(
             f"get_proc_mappings called for pid={pid}, skip={skip}")
@@ -512,6 +539,9 @@ class OSI(Plugin):
         List[Wrapper]
             List of file descriptor objects with fd and name properties (empty if not found).
         """
+        if _bad_pid(pid):
+            self.logger.debug(f"get_fds: pid {pid} out of range")
+            return []
         # Ensure start_fd is an integer
         if start_fd is None:
             start_fd = 0

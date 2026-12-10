@@ -141,6 +141,41 @@ SIGNAL_SYSCALL_SPECS = {
     },
 }
 
+# Syscalls whose target is a pid_t that kill(2) semantics apply to: > 0 is one
+# process, 0 is the caller's process group, -1 is every process the caller may
+# signal, and < -1 is the process group -target.
+GROUP_TARGET_SYSCALLS = {"kill", "rt_sigqueueinfo"}
+
+
+def signed_pid(value):
+    """
+    Interpret a raw syscall argument as the kernel's signed 32-bit ``pid_t``.
+
+    Syscall arguments arrive as unsigned register values, so ``kill(-545, ...)``
+    shows up as ``0xfffffddf`` on a 32-bit guest or ``0xfffffffffffffddf`` on a
+    64-bit one. Both mean -545.
+    """
+    if value is None:
+        return None
+    value = int(value) & 0xFFFFFFFF
+    return value - (1 << 32) if value & 0x80000000 else value
+
+
+def describe_target(syscall_name: str, target) -> str:
+    """Describe a signal-send target for logging when it is not a single pid."""
+    if target is None:
+        return "[?]"
+    if syscall_name == "pidfd_send_signal":
+        return f"pidfd {target}"
+    if syscall_name in GROUP_TARGET_SYSCALLS:
+        if target == 0:
+            return "own process group"
+        if target == -1:
+            return "all processes"
+        if target < -1:
+            return f"process group {-target}"
+    return f"pid {target}"
+
 
 class Lifeguard(Plugin):
     """
@@ -309,6 +344,7 @@ class Lifeguard(Plugin):
             return
 
         syscall_name, target, sig = signal_args
+        target = signed_pid(target)
         save = sig in self.syscall_blocked_signals
         self.log_signal(
             sig,
@@ -323,14 +359,16 @@ class Lifeguard(Plugin):
         else:
             ppid = "[?]"
         pname = yield from plugins.osi.get_proc_name()
-        target_name = None
-        if target:
+        # Only a positive pid names one process. 0, -1 and -pgid name a group
+        # (or everything), and a pidfd is a file descriptor, not a pid.
+        if syscall_name != "pidfd_send_signal" and target is not None and target > 0:
             target_name = yield from plugins.osi.get_proc_name(target)
-        if not target_name:
-            target_name = "[?]"
+            target_desc = f"{target_name or '[?]'}({target})"
+        else:
+            target_desc = describe_target(syscall_name, target)
         expl = signals.get(sig, "[?]")
         self.logger.debug(
-            f"{pname}({ppid}) {syscall_name}({target_name}({target}), "
+            f"{pname}({ppid}) {syscall_name}({target_desc}, "
             f"{expl}({sig})) {'blocked' if save else ''}"
         )
 
