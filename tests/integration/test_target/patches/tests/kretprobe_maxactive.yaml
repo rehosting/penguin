@@ -1,0 +1,96 @@
+# A kretprobe must see every return while other tasks sleep inside the probed
+# function: tasks blocked opening a FIFO sit in do_filp_open while another task
+# opens a file N times. See pyplugins/testing/kretprobe_maxactive_test.py.
+plugins:
+  kretprobe_maxactive_test: {}
+  verifier:
+    conditions:
+      kretprobe_maxactive+ran:
+        type: file_contains
+        file: shared/tests/kretprobe_maxactive.sh/stdout
+        string: "kretprobe_maxactive: done"
+      kretprobe_maxactive+every_return:
+        type: file_contains
+        file: kretprobe_maxactive.txt
+        string: "kretprobe_maxactive: PASS"
+
+static_files:
+  /tests/kretprobe_maxactive.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      P=/sys/module/igloo/parameters
+      N=200
+      FIFO=/tmp/kmx_fifo
+
+      # More blocked tasks than the kernel's default instances, which are
+      # num_possible_cpus() or, with CONFIG_PREEMPT, max(10, 2 * that).
+      possible=$($BB cat /sys/devices/system/cpu/possible 2>/dev/null)
+      last=${possible##*[-,]}
+      case $last in ''|*[!0-9]*) last=0 ;; esac
+      B=$((2 * (last + 1) + 10))
+      [ $B -gt 40 ] && B=40
+
+      maxactive=-1
+      [ -r $P/portal_kretprobe_maxactive ] && maxactive=$($BB cat $P/portal_kretprobe_maxactive)
+      missed() {
+        if [ -r $P/portal_kretprobe_missed ]; then $BB cat $P/portal_kretprobe_missed; else echo -1; fi
+      }
+
+      $BB rm -f $FIFO
+      $BB mkfifo $FIFO || { echo "kretprobe_maxactive: mkfifo failed"; exit 1; }
+
+      # Each blocker sleeps in do_filp_open (the FIFO open waits for a writer).
+      i=0
+      while [ $i -lt $B ]; do
+        $BB sh -c "echo -n kmx_block > /proc/self/comm; read x < $FIFO" &
+        i=$((i + 1))
+      done
+
+      # Wait until every blocker is asleep.
+      t=0
+      while [ $t -lt 120 ]; do
+        asleep=0
+        for d in /proc/[0-9]*; do
+          [ "$($BB cat $d/comm 2>/dev/null)" = kmx_block ] || continue
+          case "$($BB cat $d/stat 2>/dev/null)" in *") S "*) asleep=$((asleep + 1)) ;; esac
+        done
+        [ $asleep -ge $B ] && break
+        $BB sleep 1
+        t=$((t + 1))
+      done
+      echo "kretprobe_maxactive: $asleep of $B blocked tasks asleep after ${t}s, possible CPUs '$possible', driver maxactive $maxactive"
+
+      before=$(missed)
+      $BB sh -c "
+        echo -n kmx_actor > /proc/self/comm
+        i=0
+        while [ \$i -lt $N ]; do
+          true < /kmx_nonexistent
+          i=\$((i + 1))
+        done
+      " 2>/dev/null
+      after=$(missed)
+      delta=-1
+      [ "$before" -ge 0 ] && delta=$((after - before))
+
+      # Let the blockers go: opening the write end wakes every waiting reader.
+      # Repeat for any blocker that only reached its open after that.
+      t=0
+      while [ $t -lt 30 ]; do
+        : > $FIFO
+        left=0
+        for d in /proc/[0-9]*; do
+          [ "$($BB cat $d/comm 2>/dev/null)" = kmx_block ] && left=$((left + 1))
+        done
+        [ $left -eq 0 ] && break
+        $BB sleep 1
+        t=$((t + 1))
+      done
+      $BB rm -f $FIFO
+
+      true < /kmx_done.$N.$B.$maxactive.$delta 2>/dev/null
+      echo "kretprobe_maxactive: done opens=$N blocked=$B maxactive=$maxactive missed=$delta"
+      exit 0
+    mode: 73
