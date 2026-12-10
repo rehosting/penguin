@@ -83,7 +83,12 @@ patches:
   - ./patches/tests/vfs_read.yaml
   - ./patches/tests/proctree.yaml
   - ./patches/tests/entropy.yaml
-  - ./patches/tests/portal_mem_pressure.yaml
+  # Needs a driver whose probe handlers never sleep (rehosting/igloo_driver#113).
+  # With the pinned one, a probe handler can sleep while it is the CPU's running
+  # kprobe: probes are missed (events lost) and on powerpc64 a kretprobe return
+  # can spin forever. Run it by name (test.py -t portal_mem_pressure.yaml) and
+  # put it back here with the driver bump.
+  # - ./patches/tests/portal_mem_pressure.yaml
   # - ./patches/tests/uboot_env_cmp.yaml
 
 
