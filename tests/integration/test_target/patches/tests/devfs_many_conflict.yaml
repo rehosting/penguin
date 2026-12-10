@@ -1,0 +1,684 @@
+# penguin#847: many /dev pseudofiles must all register (they share a char
+# major instead of taking one each), and penguin#931: /dev/X and /dev/X/Y
+# can't both be modeled, so penguin keeps one by a fixed rule and reports the
+# other in devfs_failures.yaml instead of silently losing one in the guest.
+plugins:
+  verifier:
+    conditions:
+      devfs_many_conflict+console:
+        type: file_contains
+        file: console.log
+        string: "/tests/devfs_many_conflict.sh PASS"
+      devfs_many_conflict+failures:
+        type: file_contains
+        file: devfs_failures.yaml
+        strings:
+          - "/dev/dfc_dev/auto_child:"
+          - "/dev/dfc_dir:"
+
+pseudofiles:
+  # Case 1, the reported shape: a scraped (auto-generated) child listed
+  # before a hand-modeled device. The device must win.
+  /dev/dfc_dev/auto_child:
+    read: {model: zero, provenance: default}
+    write: {model: discard, provenance: default}
+    ioctl:
+      "*": {model: return_const, val: 0, provenance: default}
+  /dev/dfc_dev:
+    read: {model: const_buf, val: "dfc-device"}
+  # Case 2: an auto-generated parent and a hand-modeled node under it. The
+  # node under it must win, so /dev/dfc_dir is a directory.
+  /dev/dfc_dir:
+    read: {model: zero, provenance: default}
+    write: {model: discard, provenance: default}
+    ioctl:
+      "*": {model: return_const, val: 0, provenance: default}
+  /dev/dfc_dir/leaf:
+    read: {model: const_buf, val: "dfc-leaf"}
+  /dev/dfc_many000:
+    read: {model: const_buf, val: "m000"}
+  /dev/dfc_many001:
+    read: {model: const_buf, val: "m001"}
+  /dev/dfc_many002:
+    read: {model: const_buf, val: "m002"}
+  /dev/dfc_many003:
+    read: {model: const_buf, val: "m003"}
+  /dev/dfc_many004:
+    read: {model: const_buf, val: "m004"}
+  /dev/dfc_many005:
+    read: {model: const_buf, val: "m005"}
+  /dev/dfc_many006:
+    read: {model: const_buf, val: "m006"}
+  /dev/dfc_many007:
+    read: {model: const_buf, val: "m007"}
+  /dev/dfc_many008:
+    read: {model: const_buf, val: "m008"}
+  /dev/dfc_many009:
+    read: {model: const_buf, val: "m009"}
+  /dev/dfc_many010:
+    read: {model: const_buf, val: "m010"}
+  /dev/dfc_many011:
+    read: {model: const_buf, val: "m011"}
+  /dev/dfc_many012:
+    read: {model: const_buf, val: "m012"}
+  /dev/dfc_many013:
+    read: {model: const_buf, val: "m013"}
+  /dev/dfc_many014:
+    read: {model: const_buf, val: "m014"}
+  /dev/dfc_many015:
+    read: {model: const_buf, val: "m015"}
+  /dev/dfc_many016:
+    read: {model: const_buf, val: "m016"}
+  /dev/dfc_many017:
+    read: {model: const_buf, val: "m017"}
+  /dev/dfc_many018:
+    read: {model: const_buf, val: "m018"}
+  /dev/dfc_many019:
+    read: {model: const_buf, val: "m019"}
+  /dev/dfc_many020:
+    read: {model: const_buf, val: "m020"}
+  /dev/dfc_many021:
+    read: {model: const_buf, val: "m021"}
+  /dev/dfc_many022:
+    read: {model: const_buf, val: "m022"}
+  /dev/dfc_many023:
+    read: {model: const_buf, val: "m023"}
+  /dev/dfc_many024:
+    read: {model: const_buf, val: "m024"}
+  /dev/dfc_many025:
+    read: {model: const_buf, val: "m025"}
+  /dev/dfc_many026:
+    read: {model: const_buf, val: "m026"}
+  /dev/dfc_many027:
+    read: {model: const_buf, val: "m027"}
+  /dev/dfc_many028:
+    read: {model: const_buf, val: "m028"}
+  /dev/dfc_many029:
+    read: {model: const_buf, val: "m029"}
+  /dev/dfc_many030:
+    read: {model: const_buf, val: "m030"}
+  /dev/dfc_many031:
+    read: {model: const_buf, val: "m031"}
+  /dev/dfc_many032:
+    read: {model: const_buf, val: "m032"}
+  /dev/dfc_many033:
+    read: {model: const_buf, val: "m033"}
+  /dev/dfc_many034:
+    read: {model: const_buf, val: "m034"}
+  /dev/dfc_many035:
+    read: {model: const_buf, val: "m035"}
+  /dev/dfc_many036:
+    read: {model: const_buf, val: "m036"}
+  /dev/dfc_many037:
+    read: {model: const_buf, val: "m037"}
+  /dev/dfc_many038:
+    read: {model: const_buf, val: "m038"}
+  /dev/dfc_many039:
+    read: {model: const_buf, val: "m039"}
+  /dev/dfc_many040:
+    read: {model: const_buf, val: "m040"}
+  /dev/dfc_many041:
+    read: {model: const_buf, val: "m041"}
+  /dev/dfc_many042:
+    read: {model: const_buf, val: "m042"}
+  /dev/dfc_many043:
+    read: {model: const_buf, val: "m043"}
+  /dev/dfc_many044:
+    read: {model: const_buf, val: "m044"}
+  /dev/dfc_many045:
+    read: {model: const_buf, val: "m045"}
+  /dev/dfc_many046:
+    read: {model: const_buf, val: "m046"}
+  /dev/dfc_many047:
+    read: {model: const_buf, val: "m047"}
+  /dev/dfc_many048:
+    read: {model: const_buf, val: "m048"}
+  /dev/dfc_many049:
+    read: {model: const_buf, val: "m049"}
+  /dev/dfc_many050:
+    read: {model: const_buf, val: "m050"}
+  /dev/dfc_many051:
+    read: {model: const_buf, val: "m051"}
+  /dev/dfc_many052:
+    read: {model: const_buf, val: "m052"}
+  /dev/dfc_many053:
+    read: {model: const_buf, val: "m053"}
+  /dev/dfc_many054:
+    read: {model: const_buf, val: "m054"}
+  /dev/dfc_many055:
+    read: {model: const_buf, val: "m055"}
+  /dev/dfc_many056:
+    read: {model: const_buf, val: "m056"}
+  /dev/dfc_many057:
+    read: {model: const_buf, val: "m057"}
+  /dev/dfc_many058:
+    read: {model: const_buf, val: "m058"}
+  /dev/dfc_many059:
+    read: {model: const_buf, val: "m059"}
+  /dev/dfc_many060:
+    read: {model: const_buf, val: "m060"}
+  /dev/dfc_many061:
+    read: {model: const_buf, val: "m061"}
+  /dev/dfc_many062:
+    read: {model: const_buf, val: "m062"}
+  /dev/dfc_many063:
+    read: {model: const_buf, val: "m063"}
+  /dev/dfc_many064:
+    read: {model: const_buf, val: "m064"}
+  /dev/dfc_many065:
+    read: {model: const_buf, val: "m065"}
+  /dev/dfc_many066:
+    read: {model: const_buf, val: "m066"}
+  /dev/dfc_many067:
+    read: {model: const_buf, val: "m067"}
+  /dev/dfc_many068:
+    read: {model: const_buf, val: "m068"}
+  /dev/dfc_many069:
+    read: {model: const_buf, val: "m069"}
+  /dev/dfc_many070:
+    read: {model: const_buf, val: "m070"}
+  /dev/dfc_many071:
+    read: {model: const_buf, val: "m071"}
+  /dev/dfc_many072:
+    read: {model: const_buf, val: "m072"}
+  /dev/dfc_many073:
+    read: {model: const_buf, val: "m073"}
+  /dev/dfc_many074:
+    read: {model: const_buf, val: "m074"}
+  /dev/dfc_many075:
+    read: {model: const_buf, val: "m075"}
+  /dev/dfc_many076:
+    read: {model: const_buf, val: "m076"}
+  /dev/dfc_many077:
+    read: {model: const_buf, val: "m077"}
+  /dev/dfc_many078:
+    read: {model: const_buf, val: "m078"}
+  /dev/dfc_many079:
+    read: {model: const_buf, val: "m079"}
+  /dev/dfc_many080:
+    read: {model: const_buf, val: "m080"}
+  /dev/dfc_many081:
+    read: {model: const_buf, val: "m081"}
+  /dev/dfc_many082:
+    read: {model: const_buf, val: "m082"}
+  /dev/dfc_many083:
+    read: {model: const_buf, val: "m083"}
+  /dev/dfc_many084:
+    read: {model: const_buf, val: "m084"}
+  /dev/dfc_many085:
+    read: {model: const_buf, val: "m085"}
+  /dev/dfc_many086:
+    read: {model: const_buf, val: "m086"}
+  /dev/dfc_many087:
+    read: {model: const_buf, val: "m087"}
+  /dev/dfc_many088:
+    read: {model: const_buf, val: "m088"}
+  /dev/dfc_many089:
+    read: {model: const_buf, val: "m089"}
+  /dev/dfc_many090:
+    read: {model: const_buf, val: "m090"}
+  /dev/dfc_many091:
+    read: {model: const_buf, val: "m091"}
+  /dev/dfc_many092:
+    read: {model: const_buf, val: "m092"}
+  /dev/dfc_many093:
+    read: {model: const_buf, val: "m093"}
+  /dev/dfc_many094:
+    read: {model: const_buf, val: "m094"}
+  /dev/dfc_many095:
+    read: {model: const_buf, val: "m095"}
+  /dev/dfc_many096:
+    read: {model: const_buf, val: "m096"}
+  /dev/dfc_many097:
+    read: {model: const_buf, val: "m097"}
+  /dev/dfc_many098:
+    read: {model: const_buf, val: "m098"}
+  /dev/dfc_many099:
+    read: {model: const_buf, val: "m099"}
+  /dev/dfc_many100:
+    read: {model: const_buf, val: "m100"}
+  /dev/dfc_many101:
+    read: {model: const_buf, val: "m101"}
+  /dev/dfc_many102:
+    read: {model: const_buf, val: "m102"}
+  /dev/dfc_many103:
+    read: {model: const_buf, val: "m103"}
+  /dev/dfc_many104:
+    read: {model: const_buf, val: "m104"}
+  /dev/dfc_many105:
+    read: {model: const_buf, val: "m105"}
+  /dev/dfc_many106:
+    read: {model: const_buf, val: "m106"}
+  /dev/dfc_many107:
+    read: {model: const_buf, val: "m107"}
+  /dev/dfc_many108:
+    read: {model: const_buf, val: "m108"}
+  /dev/dfc_many109:
+    read: {model: const_buf, val: "m109"}
+  /dev/dfc_many110:
+    read: {model: const_buf, val: "m110"}
+  /dev/dfc_many111:
+    read: {model: const_buf, val: "m111"}
+  /dev/dfc_many112:
+    read: {model: const_buf, val: "m112"}
+  /dev/dfc_many113:
+    read: {model: const_buf, val: "m113"}
+  /dev/dfc_many114:
+    read: {model: const_buf, val: "m114"}
+  /dev/dfc_many115:
+    read: {model: const_buf, val: "m115"}
+  /dev/dfc_many116:
+    read: {model: const_buf, val: "m116"}
+  /dev/dfc_many117:
+    read: {model: const_buf, val: "m117"}
+  /dev/dfc_many118:
+    read: {model: const_buf, val: "m118"}
+  /dev/dfc_many119:
+    read: {model: const_buf, val: "m119"}
+  /dev/dfc_many120:
+    read: {model: const_buf, val: "m120"}
+  /dev/dfc_many121:
+    read: {model: const_buf, val: "m121"}
+  /dev/dfc_many122:
+    read: {model: const_buf, val: "m122"}
+  /dev/dfc_many123:
+    read: {model: const_buf, val: "m123"}
+  /dev/dfc_many124:
+    read: {model: const_buf, val: "m124"}
+  /dev/dfc_many125:
+    read: {model: const_buf, val: "m125"}
+  /dev/dfc_many126:
+    read: {model: const_buf, val: "m126"}
+  /dev/dfc_many127:
+    read: {model: const_buf, val: "m127"}
+  /dev/dfc_many128:
+    read: {model: const_buf, val: "m128"}
+  /dev/dfc_many129:
+    read: {model: const_buf, val: "m129"}
+  /dev/dfc_many130:
+    read: {model: const_buf, val: "m130"}
+  /dev/dfc_many131:
+    read: {model: const_buf, val: "m131"}
+  /dev/dfc_many132:
+    read: {model: const_buf, val: "m132"}
+  /dev/dfc_many133:
+    read: {model: const_buf, val: "m133"}
+  /dev/dfc_many134:
+    read: {model: const_buf, val: "m134"}
+  /dev/dfc_many135:
+    read: {model: const_buf, val: "m135"}
+  /dev/dfc_many136:
+    read: {model: const_buf, val: "m136"}
+  /dev/dfc_many137:
+    read: {model: const_buf, val: "m137"}
+  /dev/dfc_many138:
+    read: {model: const_buf, val: "m138"}
+  /dev/dfc_many139:
+    read: {model: const_buf, val: "m139"}
+  /dev/dfc_many140:
+    read: {model: const_buf, val: "m140"}
+  /dev/dfc_many141:
+    read: {model: const_buf, val: "m141"}
+  /dev/dfc_many142:
+    read: {model: const_buf, val: "m142"}
+  /dev/dfc_many143:
+    read: {model: const_buf, val: "m143"}
+  /dev/dfc_many144:
+    read: {model: const_buf, val: "m144"}
+  /dev/dfc_many145:
+    read: {model: const_buf, val: "m145"}
+  /dev/dfc_many146:
+    read: {model: const_buf, val: "m146"}
+  /dev/dfc_many147:
+    read: {model: const_buf, val: "m147"}
+  /dev/dfc_many148:
+    read: {model: const_buf, val: "m148"}
+  /dev/dfc_many149:
+    read: {model: const_buf, val: "m149"}
+  /dev/dfc_many150:
+    read: {model: const_buf, val: "m150"}
+  /dev/dfc_many151:
+    read: {model: const_buf, val: "m151"}
+  /dev/dfc_many152:
+    read: {model: const_buf, val: "m152"}
+  /dev/dfc_many153:
+    read: {model: const_buf, val: "m153"}
+  /dev/dfc_many154:
+    read: {model: const_buf, val: "m154"}
+  /dev/dfc_many155:
+    read: {model: const_buf, val: "m155"}
+  /dev/dfc_many156:
+    read: {model: const_buf, val: "m156"}
+  /dev/dfc_many157:
+    read: {model: const_buf, val: "m157"}
+  /dev/dfc_many158:
+    read: {model: const_buf, val: "m158"}
+  /dev/dfc_many159:
+    read: {model: const_buf, val: "m159"}
+  /dev/dfc_many160:
+    read: {model: const_buf, val: "m160"}
+  /dev/dfc_many161:
+    read: {model: const_buf, val: "m161"}
+  /dev/dfc_many162:
+    read: {model: const_buf, val: "m162"}
+  /dev/dfc_many163:
+    read: {model: const_buf, val: "m163"}
+  /dev/dfc_many164:
+    read: {model: const_buf, val: "m164"}
+  /dev/dfc_many165:
+    read: {model: const_buf, val: "m165"}
+  /dev/dfc_many166:
+    read: {model: const_buf, val: "m166"}
+  /dev/dfc_many167:
+    read: {model: const_buf, val: "m167"}
+  /dev/dfc_many168:
+    read: {model: const_buf, val: "m168"}
+  /dev/dfc_many169:
+    read: {model: const_buf, val: "m169"}
+  /dev/dfc_many170:
+    read: {model: const_buf, val: "m170"}
+  /dev/dfc_many171:
+    read: {model: const_buf, val: "m171"}
+  /dev/dfc_many172:
+    read: {model: const_buf, val: "m172"}
+  /dev/dfc_many173:
+    read: {model: const_buf, val: "m173"}
+  /dev/dfc_many174:
+    read: {model: const_buf, val: "m174"}
+  /dev/dfc_many175:
+    read: {model: const_buf, val: "m175"}
+  /dev/dfc_many176:
+    read: {model: const_buf, val: "m176"}
+  /dev/dfc_many177:
+    read: {model: const_buf, val: "m177"}
+  /dev/dfc_many178:
+    read: {model: const_buf, val: "m178"}
+  /dev/dfc_many179:
+    read: {model: const_buf, val: "m179"}
+  /dev/dfc_many180:
+    read: {model: const_buf, val: "m180"}
+  /dev/dfc_many181:
+    read: {model: const_buf, val: "m181"}
+  /dev/dfc_many182:
+    read: {model: const_buf, val: "m182"}
+  /dev/dfc_many183:
+    read: {model: const_buf, val: "m183"}
+  /dev/dfc_many184:
+    read: {model: const_buf, val: "m184"}
+  /dev/dfc_many185:
+    read: {model: const_buf, val: "m185"}
+  /dev/dfc_many186:
+    read: {model: const_buf, val: "m186"}
+  /dev/dfc_many187:
+    read: {model: const_buf, val: "m187"}
+  /dev/dfc_many188:
+    read: {model: const_buf, val: "m188"}
+  /dev/dfc_many189:
+    read: {model: const_buf, val: "m189"}
+  /dev/dfc_many190:
+    read: {model: const_buf, val: "m190"}
+  /dev/dfc_many191:
+    read: {model: const_buf, val: "m191"}
+  /dev/dfc_many192:
+    read: {model: const_buf, val: "m192"}
+  /dev/dfc_many193:
+    read: {model: const_buf, val: "m193"}
+  /dev/dfc_many194:
+    read: {model: const_buf, val: "m194"}
+  /dev/dfc_many195:
+    read: {model: const_buf, val: "m195"}
+  /dev/dfc_many196:
+    read: {model: const_buf, val: "m196"}
+  /dev/dfc_many197:
+    read: {model: const_buf, val: "m197"}
+  /dev/dfc_many198:
+    read: {model: const_buf, val: "m198"}
+  /dev/dfc_many199:
+    read: {model: const_buf, val: "m199"}
+  /dev/dfc_many200:
+    read: {model: const_buf, val: "m200"}
+  /dev/dfc_many201:
+    read: {model: const_buf, val: "m201"}
+  /dev/dfc_many202:
+    read: {model: const_buf, val: "m202"}
+  /dev/dfc_many203:
+    read: {model: const_buf, val: "m203"}
+  /dev/dfc_many204:
+    read: {model: const_buf, val: "m204"}
+  /dev/dfc_many205:
+    read: {model: const_buf, val: "m205"}
+  /dev/dfc_many206:
+    read: {model: const_buf, val: "m206"}
+  /dev/dfc_many207:
+    read: {model: const_buf, val: "m207"}
+  /dev/dfc_many208:
+    read: {model: const_buf, val: "m208"}
+  /dev/dfc_many209:
+    read: {model: const_buf, val: "m209"}
+  /dev/dfc_many210:
+    read: {model: const_buf, val: "m210"}
+  /dev/dfc_many211:
+    read: {model: const_buf, val: "m211"}
+  /dev/dfc_many212:
+    read: {model: const_buf, val: "m212"}
+  /dev/dfc_many213:
+    read: {model: const_buf, val: "m213"}
+  /dev/dfc_many214:
+    read: {model: const_buf, val: "m214"}
+  /dev/dfc_many215:
+    read: {model: const_buf, val: "m215"}
+  /dev/dfc_many216:
+    read: {model: const_buf, val: "m216"}
+  /dev/dfc_many217:
+    read: {model: const_buf, val: "m217"}
+  /dev/dfc_many218:
+    read: {model: const_buf, val: "m218"}
+  /dev/dfc_many219:
+    read: {model: const_buf, val: "m219"}
+  /dev/dfc_many220:
+    read: {model: const_buf, val: "m220"}
+  /dev/dfc_many221:
+    read: {model: const_buf, val: "m221"}
+  /dev/dfc_many222:
+    read: {model: const_buf, val: "m222"}
+  /dev/dfc_many223:
+    read: {model: const_buf, val: "m223"}
+  /dev/dfc_many224:
+    read: {model: const_buf, val: "m224"}
+  /dev/dfc_many225:
+    read: {model: const_buf, val: "m225"}
+  /dev/dfc_many226:
+    read: {model: const_buf, val: "m226"}
+  /dev/dfc_many227:
+    read: {model: const_buf, val: "m227"}
+  /dev/dfc_many228:
+    read: {model: const_buf, val: "m228"}
+  /dev/dfc_many229:
+    read: {model: const_buf, val: "m229"}
+  /dev/dfc_many230:
+    read: {model: const_buf, val: "m230"}
+  /dev/dfc_many231:
+    read: {model: const_buf, val: "m231"}
+  /dev/dfc_many232:
+    read: {model: const_buf, val: "m232"}
+  /dev/dfc_many233:
+    read: {model: const_buf, val: "m233"}
+  /dev/dfc_many234:
+    read: {model: const_buf, val: "m234"}
+  /dev/dfc_many235:
+    read: {model: const_buf, val: "m235"}
+  /dev/dfc_many236:
+    read: {model: const_buf, val: "m236"}
+  /dev/dfc_many237:
+    read: {model: const_buf, val: "m237"}
+  /dev/dfc_many238:
+    read: {model: const_buf, val: "m238"}
+  /dev/dfc_many239:
+    read: {model: const_buf, val: "m239"}
+  /dev/dfc_many240:
+    read: {model: const_buf, val: "m240"}
+  /dev/dfc_many241:
+    read: {model: const_buf, val: "m241"}
+  /dev/dfc_many242:
+    read: {model: const_buf, val: "m242"}
+  /dev/dfc_many243:
+    read: {model: const_buf, val: "m243"}
+  /dev/dfc_many244:
+    read: {model: const_buf, val: "m244"}
+  /dev/dfc_many245:
+    read: {model: const_buf, val: "m245"}
+  /dev/dfc_many246:
+    read: {model: const_buf, val: "m246"}
+  /dev/dfc_many247:
+    read: {model: const_buf, val: "m247"}
+  /dev/dfc_many248:
+    read: {model: const_buf, val: "m248"}
+  /dev/dfc_many249:
+    read: {model: const_buf, val: "m249"}
+  /dev/dfc_many250:
+    read: {model: const_buf, val: "m250"}
+  /dev/dfc_many251:
+    read: {model: const_buf, val: "m251"}
+  /dev/dfc_many252:
+    read: {model: const_buf, val: "m252"}
+  /dev/dfc_many253:
+    read: {model: const_buf, val: "m253"}
+  /dev/dfc_many254:
+    read: {model: const_buf, val: "m254"}
+  /dev/dfc_many255:
+    read: {model: const_buf, val: "m255"}
+  /dev/dfc_many256:
+    read: {model: const_buf, val: "m256"}
+  /dev/dfc_many257:
+    read: {model: const_buf, val: "m257"}
+  /dev/dfc_many258:
+    read: {model: const_buf, val: "m258"}
+  /dev/dfc_many259:
+    read: {model: const_buf, val: "m259"}
+  /dev/dfc_many260:
+    read: {model: const_buf, val: "m260"}
+  /dev/dfc_many261:
+    read: {model: const_buf, val: "m261"}
+  /dev/dfc_many262:
+    read: {model: const_buf, val: "m262"}
+  /dev/dfc_many263:
+    read: {model: const_buf, val: "m263"}
+  /dev/dfc_many264:
+    read: {model: const_buf, val: "m264"}
+  /dev/dfc_many265:
+    read: {model: const_buf, val: "m265"}
+  /dev/dfc_many266:
+    read: {model: const_buf, val: "m266"}
+  /dev/dfc_many267:
+    read: {model: const_buf, val: "m267"}
+  /dev/dfc_many268:
+    read: {model: const_buf, val: "m268"}
+  /dev/dfc_many269:
+    read: {model: const_buf, val: "m269"}
+  /dev/dfc_many270:
+    read: {model: const_buf, val: "m270"}
+  /dev/dfc_many271:
+    read: {model: const_buf, val: "m271"}
+  /dev/dfc_many272:
+    read: {model: const_buf, val: "m272"}
+  /dev/dfc_many273:
+    read: {model: const_buf, val: "m273"}
+  /dev/dfc_many274:
+    read: {model: const_buf, val: "m274"}
+  /dev/dfc_many275:
+    read: {model: const_buf, val: "m275"}
+  /dev/dfc_many276:
+    read: {model: const_buf, val: "m276"}
+  /dev/dfc_many277:
+    read: {model: const_buf, val: "m277"}
+  /dev/dfc_many278:
+    read: {model: const_buf, val: "m278"}
+  /dev/dfc_many279:
+    read: {model: const_buf, val: "m279"}
+  /dev/dfc_many280:
+    read: {model: const_buf, val: "m280"}
+  /dev/dfc_many281:
+    read: {model: const_buf, val: "m281"}
+  /dev/dfc_many282:
+    read: {model: const_buf, val: "m282"}
+  /dev/dfc_many283:
+    read: {model: const_buf, val: "m283"}
+  /dev/dfc_many284:
+    read: {model: const_buf, val: "m284"}
+  /dev/dfc_many285:
+    read: {model: const_buf, val: "m285"}
+  /dev/dfc_many286:
+    read: {model: const_buf, val: "m286"}
+  /dev/dfc_many287:
+    read: {model: const_buf, val: "m287"}
+  /dev/dfc_many288:
+    read: {model: const_buf, val: "m288"}
+  /dev/dfc_many289:
+    read: {model: const_buf, val: "m289"}
+  /dev/dfc_many290:
+    read: {model: const_buf, val: "m290"}
+  /dev/dfc_many291:
+    read: {model: const_buf, val: "m291"}
+  /dev/dfc_many292:
+    read: {model: const_buf, val: "m292"}
+  /dev/dfc_many293:
+    read: {model: const_buf, val: "m293"}
+  /dev/dfc_many294:
+    read: {model: const_buf, val: "m294"}
+  /dev/dfc_many295:
+    read: {model: const_buf, val: "m295"}
+  /dev/dfc_many296:
+    read: {model: const_buf, val: "m296"}
+  /dev/dfc_many297:
+    read: {model: const_buf, val: "m297"}
+  /dev/dfc_many298:
+    read: {model: const_buf, val: "m298"}
+  /dev/dfc_many299:
+    read: {model: const_buf, val: "m299"}
+
+static_files:
+  /tests/devfs_many_conflict.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      N=300
+      # Report lines also go to the console, so before/after numbers are in
+      # console.log even when the shared directory isn't available.
+      say() { echo "$1"; echo "$1" > /dev/console 2>/dev/null || true; }
+      # devfs nodes are installed in batches after boot; wait (up to ~2 min)
+      # until the count stops at N.
+      tries=0
+      while :; do
+        made=$($BB ls /dev | $BB grep -c '^dfc_many[0-9]*$')
+        [ $made -ge $N ] && break
+        tries=$((tries+1)); [ $tries -ge 60 ] && break
+        $BB sleep 2
+      done
+      made=0; ok=0; i=0
+      while [ $i -lt $N ]; do
+        p=$($BB printf '/dev/dfc_many%03d' $i)
+        if [ -c "$p" ]; then
+          made=$((made+1))
+          [ "$($BB head -c 4 "$p" 2>/dev/null)" = "$($BB printf 'm%03d' $i)" ] && ok=$((ok+1))
+        fi
+        i=$((i+1))
+      done
+      say "DFC:many_nodes=$made/$N readable=$ok"
+      majors=$($BB ls -l /dev/ | $BB grep ' dfc_many' | $BB awk '{print $5}' | $BB sort -u | $BB wc -l)
+      say "DFC:many_majors=$majors"
+      fail=0
+      if [ -c /dev/dfc_dev ]; then
+        say "DFC:dfc_dev=chardev read=$($BB head -c 10 /dev/dfc_dev 2>/dev/null)"
+        [ "$($BB head -c 10 /dev/dfc_dev 2>/dev/null)" = "dfc-device" ] || fail=1
+      elif [ -d /dev/dfc_dev ]; then say "DFC:dfc_dev=directory"; fail=1
+      else say "DFC:dfc_dev=missing"; fail=1; fi
+      if [ -d /dev/dfc_dir ]; then
+        say "DFC:dfc_dir=directory leaf=$($BB head -c 8 /dev/dfc_dir/leaf 2>/dev/null)"
+        [ "$($BB head -c 8 /dev/dfc_dir/leaf 2>/dev/null)" = "dfc-leaf" ] || fail=1
+      elif [ -c /dev/dfc_dir ]; then say "DFC:dfc_dir=chardev"; fail=1
+      else say "DFC:dfc_dir=missing"; fail=1; fi
+      [ $made -eq $N ] && [ $ok -eq $N ] || fail=1
+      if [ $fail -eq 0 ]; then echo "/tests/devfs_many_conflict.sh PASS"; else echo "/tests/devfs_many_conflict.sh FAIL"; fi
+      exit $fail
+    mode: 73
