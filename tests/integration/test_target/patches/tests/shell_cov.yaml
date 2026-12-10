@@ -1,0 +1,72 @@
+# Shell coverage must name the script and line it came from, and the trace must
+# carry the line's text (#920). The line numbers below are those of
+# /tests/shell_cov.sh, so keep them in step if the script changes.
+plugins:
+  verifier:
+    conditions:
+      shell_cov+console:
+        type: file_contains
+        file: console.log
+        string: "/tests/shell_cov.sh PASS"
+      # Rows are filename,lineno,pid: one for each command the shell ran,
+      # including the function body (line 4).
+      shell_cov+rows:
+        type: file_contains
+        file: shell_cov.csv
+        strings:
+          - "/tests/shell_cov.sh,4,"
+          - "/tests/shell_cov.sh,6,"
+          - "/tests/shell_cov.sh,7,"
+          - "/tests/shell_cov.sh,8,"
+          - "/tests/shell_cov.sh,18,"
+      # Nothing from before the firmware handoff: the first row is the first
+      # command of the test init. Penguin's own /igloo/boot/preinit used to
+      # report its lines here, all as "[broken /proc/self/fd symlink]".
+      shell_cov+no_infra_rows:
+        type: file_contains
+        file: shell_cov.csv
+        string: "filename,lineno,pid\n/run_tests.sh,3,1\n"
+      # Lines 10, 13 and 16 run only in forked subshells (a pipeline stage,
+      # $(...), and ( ... )). The pinned busybox names those after the
+      # subshell's stdin rather than the script, so they are not checked here.
+      # Trace rows are filename:lineno,contents. Line 7 expands a variable, so
+      # its value is filled in from the environment report.
+      shell_cov+trace:
+        type: file_contains
+        file: shell_cov_trace.csv
+        strings:
+          - "/tests/shell_cov.sh:6,SHELLCOV_WORD=penguin"
+          - "/tests/shell_cov.sh:7,shellcov_greet \"$(SHELLCOV_WORD=>penguin)\""
+          - "/tests/shell_cov.sh:8,/igloo/utils/busybox true"
+          - "/tests/shell_cov.sh:18,exit 0"
+      # /run_tests.sh is a host_file with a relative host_path; its text is
+      # only found if that path is taken relative to the project directory.
+      # Its last line is written to the trace when the run ends.
+      shell_cov+trace_host_file:
+        type: file_contains
+        file: shell_cov_trace.csv
+        string: "/run_tests.sh:17,exit 0"
+
+static_files:
+  /tests/shell_cov.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      # Checked by the shell_cov verifier conditions: keep line numbers stable.
+      shellcov_greet() {
+        echo "shellcov_greet $1"
+      }
+      SHELLCOV_WORD=penguin
+      shellcov_greet "$SHELLCOV_WORD"
+      /igloo/utils/busybox true
+      echo piped | while read -r shellcov_line; do
+        echo "shellcov_read $shellcov_line"
+      done
+      shellcov_sub=$(
+        /igloo/utils/busybox echo "$shellcov_sub"
+      )
+      (
+        /igloo/utils/busybox true
+      )
+      exit 0
+    mode: 73

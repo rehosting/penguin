@@ -1,11 +1,14 @@
 #!/igloo/boot/sh
-# When analysis scoping is enabled, gen_image.py injects an
-# `export IGLOO_NO_SHELL_COV=1` line right below this comment. It marks this
-# process (and everything it spawns) as Penguin infrastructure so the busybox
-# shell-coverage instrumentation stays silent; the marker is inherited across
-# fork/exec through init.sh and the source.d helpers, and init.sh clears it at
-# the handoff into the firmware init so only the firmware is covered. With
-# core.analysis_scope: none the line is omitted and all shells report.
+# When analysis scoping is enabled, gen_image.py injects a line right after the
+# shebang that re-executes this script with IGLOO_NO_SHELL_COV=1 in its
+# environment (see gen_image.scope_preinit_script). It marks this process (and
+# everything it spawns) as Penguin infrastructure so the busybox shell-coverage
+# instrumentation stays silent; the marker is inherited across fork/exec through
+# init.sh and the source.d helpers, and init.sh clears it at the handoff into the
+# firmware init so only the firmware is covered. A plain `export` would not do:
+# busybox reads the marker with getenv(), and ash's export does not change the
+# exporting shell's own environment. With core.analysis_scope: none the line is
+# omitted and all shells report.
 # Everything below talks to the host through igloo.ko. If it did not load
 # (most often a kernel/driver mismatch: "invalid module format"), every later
 # step fails with errors that point elsewhere, so stop here and say why.

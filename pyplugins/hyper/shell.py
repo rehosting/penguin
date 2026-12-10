@@ -69,7 +69,6 @@ class BBCov(Plugin):
 
         **Returns:** None
         """
-        self.pointer_size = panda.bits // 8
         self.panda = panda
         self.outdir = self.get_arg("outdir")
         self.fs_tar = self.get_arg("fs")
@@ -152,29 +151,10 @@ class BBCov(Plugin):
             filename = f"[error reading guest memory at {file_str_ptr:#x}]"
         lineno = yield from self.try_read_int(cpu, lineno_ptr)
 
-        # Populate read_scripts or fs_missing_files with this script
-        if filename not in self.read_scripts and filename not in self.fs_missing_files:
-            f = plugins.static_fs.open(filename)
-            if f:
-                self.read_scripts[filename] = (
-                    f.read().decode("latin-1", errors="replace").splitlines()
-                )
-                f.close()
-            else:
-                self.fs_missing_files.add(filename)
-
-        # Read the line out of the file, if we can
-        try:
-            line = self.read_scripts[filename][lineno - 1]
-        except (KeyError, IndexError):
-            line = None
+        line = self.script_line(filename, lineno)
 
         # If we get here and still have a last line, we need to dump it
-        if self.last_line is not None:
-            old_filename, old_lineno, old_line = self.last_line
-            self.last_line = None
-            with open(join(self.outdir, outfile_trace), "a") as f:
-                f.write(f"{old_filename}:{old_lineno},{old_line}\n")
+        self.flush_last_line()
 
         if line:
             self.last_line = (filename, lineno, line)
@@ -183,6 +163,60 @@ class BBCov(Plugin):
 
         with open(join(self.outdir, outfile_cov), "a") as f:
             f.write(f"{filename},{lineno},{pid}\n")
+
+    def script_line(self, filename: Optional[str], lineno: Any) -> Optional[str]:
+        """
+        Return line ``lineno`` (1-based) of guest script ``filename``, read from
+        the static filesystem, or None if it cannot be found.
+
+        Busybox reports placeholders such as ``[in-memory string]`` or
+        ``[broken /proc/self/fd symlink]`` when it has no path for the script;
+        those are never looked up.
+        """
+        if not filename or filename.startswith("[") or not isinstance(lineno, int):
+            return None
+        if lineno < 1:
+            return None
+
+        # Populate read_scripts or fs_missing_files with this script
+        if filename not in self.read_scripts and filename not in self.fs_missing_files:
+            f = plugins.static_fs.open(filename)
+            if f:
+                try:
+                    self.read_scripts[filename] = (
+                        f.read().decode("latin-1", errors="replace").splitlines()
+                    )
+                finally:
+                    f.close()
+            else:
+                self.fs_missing_files.add(filename)
+
+        try:
+            return self.read_scripts[filename][lineno - 1]
+        except (KeyError, IndexError):
+            return None
+
+    def flush_last_line(self) -> None:
+        """
+        Write the pending trace line, if any, to ``shell_cov_trace.csv``.
+
+        A line is held back until the next event so that, if the next event is
+        the environment report for the same line, it can be written with its
+        variable values filled in. Whatever is still pending is written here.
+        """
+        if self.last_line is None:
+            return
+        old_filename, old_lineno, old_line = self.last_line
+        self.last_line = None
+        with open(join(self.outdir, outfile_trace), "a") as f:
+            f.write(f"{old_filename}:{old_lineno},{old_line}\n")
+
+    def uninit(self) -> None:
+        """
+        Write the last executed line to the trace; otherwise it is only written
+        when another line runs, so the final line of a run was always dropped.
+        """
+        self.flush_last_line()
 
     def log_env_args(self, cpu: Any, argv: list) -> None:
         """
