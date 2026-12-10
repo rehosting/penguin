@@ -200,7 +200,34 @@ class ArchId(InitPlugin):
     If the architecture can't be determined, this analysis (and everything
     consuming it, notably BasePatch) fails and is skipped - init still
     completes so the user can fill in core.arch by hand.
+
+    A user-chosen arch (``penguin init --arch``, or core.arch in an existing
+    project's config.yaml for ``penguin refresh``) arrives as
+    ``ctx.options["arch"]`` and replaces detection; see :attr:`override`.
     """
+    # Config arch names whose detection spelling (arch_filter's vocabulary,
+    # which LibrarySymbols' arch_end() expects) differs.
+    _DETECTED_SPELLING = {
+        "x86_64": "intel64",
+        "powerpc": "ppc",
+        "powerpc64": "ppc64",
+        "powerpc64le": "ppc64le",
+    }
+
+    @property
+    def override(self):
+        """The user-chosen arch as a canonical config name, or None."""
+        from penguin import arch_registry
+        value = self.ctx.options.get("arch")
+        if not value:
+            return None
+        if not arch_registry.is_known(value):
+            raise ValueError(
+                f"Unknown architecture {value!r}; expected one of "
+                f"{', '.join(arch_registry.canonical_names())}"
+            )
+        return arch_registry.normalize_arch(value)
+
     @cached_analysis
     def selection(self) -> ArchSelection:
         '''
@@ -259,19 +286,31 @@ class ArchId(InitPlugin):
     @cached_analysis
     def arch(self) -> str:
         '''
-        The detected guest architecture (see :attr:`selection`).
+        The guest architecture: the user's override if given (in detection
+        spelling), else the detected one (see :attr:`selection`).
 
         :return: Architecture string.
-        :raises ValueError: If unable to determine architecture.
+        :raises ValueError: If unable to determine architecture, or the
+            override is not a known arch.
         '''
+        override = self.override
+        if override:
+            logger.info(f"Using user-specified architecture {override} (detection skipped)")
+            return self._DETECTED_SPELLING.get(override, override)
         return self.selection.arch
 
     def static_result(self) -> str:
         arch = self.arch
+        if self.override:
+            # Detection was skipped: record that instead of counts, so a
+            # report from an earlier detection run isn't left behind.
+            report = {"arch": self.override, "override": True}
+        else:
+            report = self.selection.report()
         try:
             self.ctx.static_dir.mkdir(parents=True, exist_ok=True)
             with open(self.ctx.static_dir / "ArchIdReport.yaml", "w") as f:
-                yaml.safe_dump(self.selection.report(), f, sort_keys=False)
+                yaml.safe_dump(report, f, sort_keys=False)
         except OSError as e:
             logger.warning(f"Could not write ArchIdReport.yaml: {e}")
         return arch
