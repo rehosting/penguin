@@ -99,6 +99,8 @@ class Mem(Plugin):
     # Class defaults so a Mem built without __init__ (unit tests) still works.
     kernel_floor = 0
     _deferred = None
+    # Queued user writes the guest refused after write_bytes had returned.
+    deferred_write_failures = 0
 
     def __init__(self) -> None:
         """
@@ -214,6 +216,18 @@ class Mem(Plugin):
             Number of bytes written: ``len(data)`` on success, fewer when the
             guest refused a chunk (the write stops there), and, with
             ``verify``, the length of the prefix that reads back as written.
+
+            A user-address write made while the portal defers (inside a
+            ``portal.wrap`` handler, no ``pid``, and a driver with
+            ``HYPER_OP_WRITE_LAST``) is only queued, and ``len(data)`` then
+            means "queued", not "written": the guest performs it later. If it
+            fails there, the result reaches the host only when the queue is
+            sent while the handler is still running: by a read of guest
+            memory, by :meth:`flush_deferred` (which returns the refused byte
+            count), or before the handler's next guest op (a warning). The
+            write that ends the call (``HYPER_OP_WRITE_LAST``) gets no reply;
+            on a direct trampoline the guest caller sees -EFAULT. Pass
+            ``verify=True`` to write immediately and get the real count.
         """
         if isinstance(addr, Ptr):
             addr = addr.address
@@ -228,7 +242,8 @@ class Mem(Plugin):
 
         # Handle single chunk (Fast Path)
         direct = self.try_panda and self.is_kernel_addr(addr)
-        defer = self._deferred is not None and pid is None
+        # verify wants this write's real result, so it is not queued.
+        defer = self._deferred is not None and pid is None and not verify
 
         if total_len <= rsize:
             done = False
@@ -308,18 +323,47 @@ class Mem(Plugin):
                 f"write_bytes: wrote {written} of {total_len} bytes at {addr:#x}")
         return written
 
-    def flush_deferred(self) -> Generator[Any, Any, None]:
-        """Send queued user writes now (before a read that could see them)."""
+    def flush_deferred(self) -> Generator[Any, Any, int]:
+        """
+        Send queued user writes now, in order, and wait for each result.
+
+        Reads of guest memory call this first, so a handler reads what it
+        wrote. A handler that needs to know whether its queued writes landed
+        can call it too: ``refused = yield from plugins.mem.flush_deferred()``.
+
+        Returns
+        -------
+        int
+            Queued bytes that did not reach the guest: from the first
+            region it refused (WRITE_FAIL) to the end of that write. 0 when
+            everything was written or nothing was queued.
+        """
         q = self._deferred
+        refused = 0
         if q:
             pending = q[:]
             del q[:]
             rsize = self._get_rsize()
             for a, d in pending:
-                # A large write is queued whole; send it a region at a time.
+                # A large write is queued whole; send it a region at a time,
+                # and stop at the first refused region, as an unqueued write
+                # does: what is left is reported as not written.
                 for off in range(0, max(len(d), 1), rsize):
                     chunk = d[off:off + rsize]
-                    yield PortalCmd(hop.HYPER_OP_WRITE, a + off, len(chunk), None, chunk)
+                    ok = yield PortalCmd(hop.HYPER_OP_WRITE, a + off, len(chunk), None, chunk)
+                    if ok is False:
+                        refused += len(d) - off
+                        self.note_deferred_write_failed(a + off, len(d) - off)
+                        break
+        return refused
+
+    def note_deferred_write_failed(self, addr: int, size: int) -> None:
+        """A queued user write that write_bytes already counted as done was
+        refused by the guest (copy_to_user faulted)."""
+        self.deferred_write_failures += 1
+        self.logger.warning(
+            f"write_bytes: deferred write of {size} bytes at {addr:#x} was "
+            f"refused by the guest after write_bytes had returned")
 
     def write_bytes_panda(self, cpu, addr: Union[int, Ptr], data: bytes) -> None:
         '''
