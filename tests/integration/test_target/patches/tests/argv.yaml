@@ -1,0 +1,43 @@
+plugins:
+  argv_test: {}
+  verifier:
+    conditions:
+      argv+console:
+        type: file_contains
+        file: console.log
+        string: "/tests/argv.sh PASS"
+      argv+exact:
+        type: file_contains
+        file: argv_test.txt
+        string: "argv_test: PASS"
+
+static_files:
+  /tests/argv.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      set +e
+
+      # osi.get_args must return argv exactly: empty arguments, arguments
+      # containing whitespace or non-ASCII bytes, and an argv longer than one
+      # portal chunk. argv_test.py checks the background shell by pid and
+      # send_syscall itself.
+      BB=/igloo/utils/busybox
+      LONG=$(printf '%6000s' '' | $BB tr ' ' L)
+      TAB=$(printf 'tab\there')
+      NL=$(printf 'line1\nline2')
+      NBSP=$(printf '\302\240x')
+
+      /igloo/utils/sh -c "$BB sleep 600; :" bgname "" "a b" "$TAB" "$NL" "$NBSP" "$LONG" last &
+      BG=$!
+      $BB sleep 1
+
+      /igloo/utils/send_syscall ioctl 0x0 0x89f9 $(printf '%x' $BG) "" "with space" "$LONG" > /dev/null
+      RC=$?
+      kill $BG
+      if [ $RC -ne 42 ]; then
+        echo "Error: argv_test reported a mismatch (rc=$RC)"
+        exit 1
+      fi
+      exit 0
+    mode: 73

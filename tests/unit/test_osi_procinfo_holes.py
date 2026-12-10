@@ -18,20 +18,17 @@ What they found, in the order the datapath sees it:
    separator only -- which is what execve means by an entry -- and a nameless
    entry is skipped rather than aborting the walk.
 
-2. ``get_args`` cannot reproduce argv, because the boundaries were destroyed
-   before the host ever saw them. The driver's ``handle_op_read_procargs``
-   rewrites every NUL separator to a space (matching ``get_mm_cmdline``), and
-   ``get_args`` then does ``str.split()`` to get the list back. That round trip
-   is lossy in five distinct ways -- see the table in
-   ``test_get_args_cannot_reproduce_argv``. The information is not
-   irrecoverable in principle: the driver sets ``header.size`` to the true
-   length, so it could leave the NULs alone and let the host split on ``b"\\0"``
-   exactly. The conversion is pure loss with nothing bought.
-
-   NOT FIXED: that is a wire-format decision, not a cleanup. Its probes assert
-   the current lossy behaviour *and* the exact behaviour a fix would produce,
-   so a fix flips a documented assertion rather than silently changing an
-   untested one.
+2. ``get_args`` could not reproduce argv. The driver's
+   ``handle_op_read_procargs`` rewrites every NUL separator to a space, and
+   ``get_args`` then did ``str.split()`` and dropped any argument that was not
+   ``isprintable()``: a space, tab, newline or U+00A0 inside an argument became
+   a boundary, an empty argument vanished, and a control byte dropped a whole
+   argument and renumbered the rest. FIXED: with a driver that has
+   ``HYPER_OP_READ_PROCARGV`` the block arrives verbatim and is split on NUL;
+   with an older driver it is split on single spaces with no filter, which is
+   exact except for an argument that itself contains a space. Truncation is
+   reported in ``Argv.truncated`` instead of being invisible. The probes live
+   in ``test_osi_get_args.py``.
 
 3. ``get_fds`` paginated by *counting*. The driver walks fds by number and
    resumes at ``start_fd``, so ``current_fd += batch_count`` treated an fd
@@ -156,94 +153,8 @@ def test_get_env_returns_empty_when_the_read_failed(tmp_path, igloo_ko_isf):
 
 
 # ---------------------------------------------------------------------------
-# 2. get_args -- NOT fixed; these assert the loss
+# 2. get_args -- fixed; the probes moved to test_osi_get_args.py
 # ---------------------------------------------------------------------------
-
-def _driver_procargs(argv):
-    """Mirror handle_op_read_procargs: copy the argv block, NUL -> space.
-
-    The driver copies ``[arg_start, arg_end)`` verbatim, then rewrites every
-    NUL below the last byte to a space, then NUL-terminates. That is the whole
-    transform; everything the host gets has already been through it.
-    """
-    blob = bytearray(b"".join(a + b"\0" for a in argv))
-    for i in range(len(blob) - 1):
-        if blob[i] == 0:
-            blob[i] = 0x20
-    return bytes(blob)
-
-
-@pytest.mark.parametrize("argv,expected,why", [
-    ([b"httpd", b"-p", b"80"], ["httpd", "-p", "80"],
-     "no argument contains whitespace, so the round trip happens to work"),
-    ([b"sh", b"-c", b"echo hi > /tmp/x"],
-     ["sh", "-c", "echo", "hi", ">", "/tmp/x"],
-     "a space inside an argument becomes an argument boundary -- and 'sh -c' "
-     "is how essentially every init script runs"),
-    ([b"prog", b"", b"-x"], ["prog", "-x"],
-     "an empty argument leaves two adjacent separators, which split() eats"),
-    ([b"prog", b"a\tb"], ["prog", "a", "b"],
-     "str.split() with no argument splits on any whitespace, not just space"),
-    ([b"prog", b"--msg=one\ntwo"], ["prog", "--msg=one", "two"],
-     "a newline inside an argument splits it too"),
-    ([b"prog", b"\xa0x"], ["prog", "x"],
-     "latin-1 decodes byte 0xA0 to U+00A0 NO-BREAK SPACE, which str.split() "
-     "treats as whitespace -- so a UTF-8 argument is cut at its 0xA0 bytes"),
-    ([b"prog", b"a\x01b"], ["prog"],
-     "the isprintable() filter drops a whole argument containing a control "
-     "byte, silently shifting every later argument's index"),
-])
-def test_get_args_cannot_reproduce_argv(tmp_path, igloo_ko_isf, argv,
-                                        expected, why):
-    """Pin exactly how much of argv survives driver + host.
-
-    ``expected`` is what the plugin returns *today*. Where it differs from
-    ``argv`` the difference is unrecoverable host-side, because the NULs that
-    marked the boundaries are gone by the time the host sees the blob.
-    """
-    lp = _load(tmp_path, igloo_ko_isf)
-    got = drive(lp.plugin.get_args(pid=1), responses=[_driver_procargs(argv)])
-    assert got == expected, why
-
-
-def test_argv_boundaries_are_recoverable_if_the_driver_keeps_the_nuls(
-        tmp_path, igloo_ko_isf):
-    """The information loss is a choice, not a limit of the wire format.
-
-    ``header.size`` already carries the true blob length, so the host does not
-    need the separators to be printable. Splitting the *unconverted* blob on
-    NUL reproduces argv byte-exactly for every case the parametrized probe
-    above mangles -- including the empty argument and the embedded newline.
-    This is the assertion a driver-side fix should make get_args satisfy.
-    """
-    hard = [b"sh", b"-c", b"echo hi", b"", b"a\tb", b"--msg=one\ntwo"]
-    raw = b"".join(a + b"\0" for a in hard)          # what the driver copied
-    exact = [s.decode("latin-1") for s in raw.split(b"\0")[:-1]]
-    assert exact == [a.decode("latin-1") for a in hard]
-
-    lossy = drive(_load(tmp_path, igloo_ko_isf).plugin.get_args(pid=1),
-                  responses=[_driver_procargs(hard)])
-    assert lossy != exact
-    assert len(lossy) > len(exact)                    # split, not merged
-
-
-def test_get_proc_name_inherits_the_argv_split(tmp_path, igloo_ko_isf):
-    """get_proc_name is argv[0], so it is only as good as get_args.
-
-    argv[0] rarely contains whitespace, so this is usually right -- but when it
-    does, the process *name* is truncated at the first space rather than the
-    whole argument being kept.
-    """
-    lp = _load(tmp_path, igloo_ko_isf)
-    name = drive(lp.plugin.get_proc_name(pid=1),
-                 responses=[_driver_procargs([b"/opt/My App/httpd", b"-f"])])
-    assert name == "/opt/My"
-
-
-def test_get_proc_name_falls_back_when_the_read_failed(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
-    assert drive(lp.plugin.get_proc_name(pid=1), responses=[None]) == "[???]"
-
 
 # ---------------------------------------------------------------------------
 # 3. get_fds pagination

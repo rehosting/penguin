@@ -61,6 +61,7 @@ patches:
   - ./patches/tests/indiv_debug.yaml
   - ./patches/tests/ioctl_interaction.yaml
   - ./patches/tests/portal.yaml
+  - ./patches/tests/argv.yaml
   - ./patches/tests/kffi.yaml
   - ./patches/tests/uprobes.yaml
   - ./patches/tests/kprobes.yaml
