@@ -32,6 +32,11 @@ plugins:
     announce_debounce_s: 5
   verifier:
     conditions:
+      # The guest side ran to the end: httpd started and every tick ran.
+      netbinds_announce+console:
+        type: file_contains
+        file: console.log
+        string: "/tests/netbinds_announce.sh PASS"
       # The persistent service survives the window and is announced...
       netbinds_announce+listening:
         type: file_contains
@@ -59,8 +64,9 @@ plugins:
 static_files:
   # One tick: bind 8501, listen (so the release fires even with the driver's
   # TCP listener-only release guard), close, exit. Well inside the announce
-  # window -> transient.
-  /tests/netbinds_announce_tick.py:
+  # window -> transient. Kept out of /tests/, where run_tests.sh would run it
+  # as a test of its own.
+  /netbinds_announce_tick.py:
     type: inline_file
     contents: |
       #!/igloo/utils/python3
@@ -87,7 +93,7 @@ static_files:
       # python time.sleep, which is unreliable on some arch/kernel combos)
       # and keeps the guest alive well past 8500's announce deadline.
       for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-        /tests/netbinds_announce_tick.py
+        /netbinds_announce_tick.py
         /igloo/utils/busybox sleep 1
       done
       exit 0
