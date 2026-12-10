@@ -192,10 +192,10 @@ nonstandard arguments through these arguments.
 
 The init program will be given many of these values in its environment while regular applications may examine these arguemnts by reading from `/proc/cmdline`.
 
-**U-Boot Environment**: If the `U-Boot` bootloader is used, it may have its own set
-of environment variables that can be passed through to the Linux kernel through
-one of the `/dev/mtdX` devices (where X is a number).
-These are typically stored with a hash followed by
+**U-Boot Environment**: If the `U-Boot` bootloader is used, it keeps its own set
+of environment variables (`bootcmd`, `ethaddr`, vendor keys, ...) in a flash
+partition, exposed to Linux as one of the `/dev/mtdX` devices (where X is a number).
+These are typically stored as a CRC32 followed by
 null-terminated key=value pairs: `[crc32][key=value]\0[key=value]...`.
 
 A mapping of MTD device names to the corresponding `/dev/mtdX` is available
@@ -244,10 +244,60 @@ env:
 
 ### When to set U-Boot Environment variables
 
-If you see output in `env_mtd.txt`, penguin detected an application searching
-for an MTD device with a specified name; `env_uboot.txt` logs the U-Boot
-variable names it went looking for. When you see this, give the guest a flash
-device of that name.
+Penguin has two ways to give the guest a U-Boot environment. Which one you need
+depends on how the firmware reads it.
+
+**1. The `uboot_env:` config section (served by the `uboot` plugin).** This is a
+top-level map of variable names to string values. It is read by the `uboot`
+plugin (`pyplugins/hyper/uboot.py`), which is **not** in the default plugin set,
+so enable it as well:
+
+```yaml
+uboot_env:
+  ethaddr: "00:11:22:33:44:55"
+  bootcmd: run boot_flash
+
+plugins:
+  uboot: {}
+```
+
+The plugin answers guest `send_hypercall` requests; nothing is written to flash
+and no CRC'd environment image is built. From inside the guest:
+
+```sh
+/igloo/utils/send_hypercall fw_getenv bootcmd          # prints "run boot_flash", exit 0
+/igloo/utils/send_hypercall fw_setenv bootcmd "run x"  # updates the in-memory value, exit 0
+```
+
+What is and isn't supported:
+
+- `fw_getenv <name>` prints the value and exits 0, or prints nothing and exits 1
+  if the name is not set.
+- `fw_setenv <name> <value>` sets the value for the rest of the run. Changes are
+  held in memory only and are not saved back to the config.
+- `fw_printenv` is **not implemented**: the handler raises `NotImplementedError`,
+  so there is no way to list the whole environment through this path.
+- Each variable name is recorded once in `uboot.log` in the output directory:
+  `name=value` the first time it is set, or the bare `name` the first time a
+  lookup for it misses. Successful lookups are not logged. Missed names are the
+  ones to add to `uboot_env:`.
+- The firmware's own `fw_printenv` / `fw_setenv` binaries do **not** go through
+  this plugin. They read and write the flash partition named in
+  `/etc/fw_env.config`, so they only see what is in that MTD device (see below).
+  The `uboot_env:` section only reaches code that issues the `fw_getenv` /
+  `fw_setenv` hypercalls, such as your own scripts added with `static_files`.
+
+To find out what a value should be compared against, you can set one
+`uboot_env` value to the magic string `DYNVALDYNVALDYNVAL` and run with the `env`
+analysis plugin loaded (`plugins: {env: {}}`); comparisons against it are written
+to `env_cmp.txt`, the same as for boot arguments. Only one variable across `env`
+and `uboot_env` may hold the magic value at a time.
+
+**2. A flash device holding the environment.** If the firmware uses its own
+`fw_env`-style tool, or parses the partition directly, give it an MTD device
+whose contents are a U-Boot environment image (the `[crc32][key=value]\0...`
+layout above). Penguin does not generate this image for you; build it with a
+U-Boot tool such as `mkenvimage`, or dump it from the real device.
 
 Flash has its own subsystem, configured under `plugins.mtd.devices`. Each entry
 is named, and that name is what the guest matches on in `/proc/mtd`:
@@ -282,6 +332,19 @@ Python are documented in
 Legacy `pseudofiles:` entries for `/dev/mtdN` are migrated into this subsystem
 automatically, so older configs keep working — but new configs should use
 `plugins.mtd.devices` directly.
+
+**Discovery output.** The `env` analysis plugin, when loaded, also writes two
+files that only fill in under specific setups:
+
+- `env_mtd.txt` lists MTD partition names the guest searched `/proc/mtd` for.
+  It is only populated when the config has a legacy pseudofile entry for a
+  `/dev/mtdN` path with `name: fakemtd`; penguin then watches string searches
+  against that entry's `/proc/mtd` line to learn what name the guest wanted.
+  When you see a name here, add a flash device with that name.
+- `env_uboot.txt` lists U-Boot variable names the guest searched for in an
+  environment that contains the marker `igloo_uboot_env=placeholder`. Penguin
+  does not create that marker; it is only there if you put it in the flash image
+  yourself. For the `uboot_env:` route, `uboot.log` is the file to read instead.
 
 ## Stubbing library functions
 
