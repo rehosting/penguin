@@ -20,6 +20,10 @@ plugins:
         type: file_contains
         file: shared/tests/mmap_test/stdout
         string: "native mmap mtd PASS"
+      native_mmap_mtd_repeat:
+        type: file_contains
+        file: shared/tests/mmap_test/stdout
+        string: "native mmap mtd repeat bad=0/100"
       native_mmap_done:
         type: file_contains
         file: shared/tests/mmap_test/stdout
@@ -92,5 +96,22 @@ static_files:
       /igloo/utils/busybox cat /dev/${MTD} | /igloo/utils/busybox strings | /igloo/utils/busybox grep "mtd native mmap"
       /igloo/utils/busybox echo "mtd changed" > /dev/${MTD}
       /igloo/utils/busybox cat /dev/${MTD} | /igloo/utils/busybox strings | /igloo/utils/busybox grep "mtd changed"
+      # Read back through the same pipeline many times. On powerpc64 a member of this
+      # pipeline used to die with a silent SIGSEGV now and then (#831): the MTD read
+      # callback ran from a kprobe pre-handler that could sleep, and an execve() on the
+      # same CPU meanwhile had its clear_user() fault fixed up into -EFAULT.
+      set +x
+      bad=0
+      i=0
+      while [ $i -lt 100 ]; do
+        n=$(/igloo/utils/busybox cat /dev/${MTD} | /igloo/utils/busybox strings | /igloo/utils/busybox grep -c "mtd changed" || true)
+        if [ "$n" != "1" ]; then
+          bad=$((bad + 1))
+          /igloo/utils/busybox echo "mtd read-back $i: got '$n'"
+        fi
+        i=$((i + 1))
+      done
+      set -x
+      /igloo/utils/busybox echo "native mmap mtd repeat bad=$bad/100"
       /igloo/utils/busybox echo "native mmap mtd PASS"
       /igloo/utils/busybox echo "/tests/mmap_test PASS"
