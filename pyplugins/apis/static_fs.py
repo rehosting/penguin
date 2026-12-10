@@ -23,6 +23,19 @@ class StaticFS(Plugin):
         self._exists_cache = {}
         self._fileinfo_cache = {}
 
+    def _host_path(self, action: Dict[str, Any]) -> Optional[str]:
+        """
+        Host path of a ``host_file`` action. A relative ``host_path`` is
+        relative to the project directory, as when the image is built
+        (live_image), not to this process's working directory.
+        """
+        host_path = action.get("host_path")
+        if host_path and not os.path.isabs(host_path):
+            proj_dir = self.get_arg("proj_dir")
+            if proj_dir:
+                host_path = os.path.join(proj_dir, host_path)
+        return host_path
+
     def _normalize_path(self, path: str) -> str:
         # Ensure leading slash for ratarmountcore
         norm_path = os.path.normpath(path)
@@ -119,7 +132,7 @@ class StaticFS(Plugin):
                     contents = contents.encode()
                 return len(contents)
             elif action.get("type") == "host_file":
-                host_path = action.get("host_path")
+                host_path = self._host_path(action)
                 try:
                     return os.path.getsize(host_path)
                 except Exception:
@@ -145,7 +158,7 @@ class StaticFS(Plugin):
                     contents = contents.encode()
                 return io.BytesIO(contents)
             elif action.get("type") == "host_file":
-                host_path = action.get("host_path")
+                host_path = self._host_path(action)
                 try:
                     return open(host_path, "rb")
                 except Exception:
@@ -172,7 +185,7 @@ class StaticFS(Plugin):
                     contents = contents.encode()
                 return contents[offset:offset+size]
             elif action.get("type") == "host_file":
-                host_path = action.get("host_path")
+                host_path = self._host_path(action)
                 try:
                     with open(host_path, "rb") as f:
                         f.seek(offset)

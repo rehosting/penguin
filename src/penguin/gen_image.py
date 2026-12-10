@@ -57,6 +57,41 @@ def get_mount_type(path: str) -> str | None:
         return None
 
 
+PREINIT_PATH = "/igloo/boot/preinit"
+
+
+def scope_preinit_script(script: str, scope_on: bool) -> str:
+    """
+    Mark ``/igloo/boot/preinit`` as Penguin infrastructure for shell coverage.
+
+    Busybox decides whether to send shell-coverage hypercalls from
+    ``getenv("IGLOO_NO_SHELL_COV")``, read once per process. ash's ``export``
+    only changes the shell's own variable table, not the process environment,
+    so an ``export`` inside preinit silences preinit's children but never
+    preinit itself: its lines used to reach shell_cov.csv, all under the
+    ``[broken /proc/self/fd symlink]`` placeholder because ``/proc`` is not
+    mounted yet at that point (#920).
+
+    So when scoping is on, preinit re-executes itself with the marker in its
+    environment as its very first command. That command runs before
+    ``igloo.ko`` is loaded, so its own coverage hypercall goes nowhere; the
+    re-executed preinit sees the marker and stays silent. The marker is in the
+    real environment from then on, so it is still inherited by everything
+    preinit starts, as before.
+
+    With scoping off the script is returned unchanged and every shell reports.
+    """
+    if not scope_on:
+        return script
+    shebang, _, rest = script.partition("\n")
+    interp = shebang[2:].strip() if shebang.startswith("#!") else "/igloo/boot/sh"
+    marker = (
+        'if [ -z "$IGLOO_NO_SHELL_COV" ]; then '
+        f"export IGLOO_NO_SHELL_COV=1; exec {interp} {PREINIT_PATH}; fi"
+    )
+    return f"{shebang}\n{marker}\n{rest}"
+
+
 def tar_add_min_files(tf_path: str, config: dict) -> None:
     """
     Add minimal required files to a tar archive for the image.
@@ -95,10 +130,7 @@ def tar_add_min_files(tf_path: str, config: dict) -> None:
             scope_val is False
             or (isinstance(scope_val, str) and scope_val.strip().lower() == "none")
         )
-        preinit_script = default_preinit_script
-        if scope_on:
-            shebang, _, rest = preinit_script.partition("\n")
-            preinit_script = f"{shebang}\nexport IGLOO_NO_SHELL_COV=1\n{rest}"
+        preinit_script = scope_preinit_script(default_preinit_script, scope_on)
         init_bytes = preinit_script.encode()
         ti = tarfile.TarInfo(name="igloo/boot/preinit")
         ti.size = len(init_bytes)

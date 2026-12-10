@@ -58,6 +58,7 @@ patches:
   - ./patches/tests/pseudofile_poll_backing.yaml
   - ./patches/tests/pseudofile_poll_periodic.yaml
   - ./patches/tests/shared_dir.yaml
+  - ./patches/tests/shell_cov.yaml
   # - ./patches/tests/syscall.yaml
   - ./patches/tests/indiv_debug.yaml
   - ./patches/tests/ioctl_interaction.yaml
