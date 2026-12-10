@@ -65,7 +65,9 @@ class ConfigBuilder:
         init_plugin_dirs=(),
         enable=(),
         disable=(),
+        arch: str | None = None,
     ) -> None:
+        self.arch = arch
         # Create a 'base' directory for analysis results, copy fs into it
         base_dir = Path(output_dir, "base")
         base_dir.mkdir(exist_ok=True, parents=True)
@@ -87,7 +89,7 @@ class ConfigBuilder:
                 proj_dir=output_dir,
                 static_dir=Path(output_dir, "static"),
                 patch_dir=Path(output_dir, self.PATCH_DIR),
-                options={"enable": tuple(enable)},
+                options={"enable": tuple(enable), "arch": arch},
             )
             all_classes = discover_init_plugins(
                 init_plugin_search_dirs(output_dir, init_plugin_dirs)
@@ -138,8 +140,14 @@ class ConfigBuilder:
             if enabled:
                 patch_filenames.append(f"{self.PATCH_DIR}/{patch_name}.yaml")
 
+        core = {}
+        if self.arch:
+            # Recorded so `penguin refresh` keeps the user's choice instead of
+            # re-detecting (ArchId honors core.arch from config.yaml).
+            core["arch"] = self.arch
         return {
             "core": {
+                **core,
                 "root_shell": False,
                 "show_output": False,
                 "strace": False,
@@ -184,6 +192,7 @@ def initialize_and_build_config(
     init_plugin_dirs=(),
     enable=(),
     disable=(),
+    arch: str | None = None,
 ) -> str:
     """
     Given a filesystem as a .tar.gz analyze it to create a configuration file.
@@ -201,6 +210,7 @@ def initialize_and_build_config(
     :param enable: Init plugin names to force-enable (their patches join the
         config's patches list even if disabled by default).
     :param disable: Init plugin names to skip entirely.
+    :param arch: Guest architecture to use instead of detecting it.
 
     :return: Path to generated config file.
     :rtype: str
@@ -240,6 +250,7 @@ def initialize_and_build_config(
         init_plugin_dirs=init_plugin_dirs,
         enable=enable,
         disable=disable,
+        arch=arch,
     )
 
     outfile = os.path.join(output_dir, "config.yaml")
@@ -290,6 +301,11 @@ def refresh_project(
 
     config = load_unpatched_config(config_path)
     recorded = config.get("init_plugins") or {}
+    # A core.arch the user set in config.yaml replaces detection, so the
+    # regenerated base patch (kernel, serial device, utilities) matches it.
+    arch = (config.get("core") or {}).get("arch")
+    if arch:
+        logger.info(f"Using core.arch {arch!r} from {config_path} instead of detecting it")
 
     all_classes = discover_init_plugins(
         init_plugin_search_dirs(proj, init_plugin_dirs)
@@ -334,7 +350,7 @@ def refresh_project(
             proj_dir=proj,
             static_dir=proj / "static",
             patch_dir=proj / ConfigBuilder.PATCH_DIR,
-            options={"enable": tuple(enable)},
+            options={"enable": tuple(enable), "arch": arch},
         )
         runner = InitPluginRunner(all_classes, ctx, jobs=jobs, skip=skip)
         patches = runner.run()
@@ -440,6 +456,7 @@ def fakeroot_gen_config(
     init_plugin_dirs=(),
     enable=(),
     disable=(),
+    arch: str | None = None,
 ) -> str | None:
     """
     Run config generation under fakeroot.
@@ -456,6 +473,7 @@ def fakeroot_gen_config(
     :param init_plugin_dirs: Extra directories to search for init plugins.
     :param enable: Init plugin names to force-enable.
     :param disable: Init plugin names to skip entirely.
+    :param arch: Guest architecture to use instead of detecting it.
     :return: Path to generated config file or None.
     :rtype: str or None
     """
@@ -476,6 +494,8 @@ def fakeroot_gen_config(
         cmd.extend(["--enable", name])
     for name in disable:
         cmd.extend(["--disable", name])
+    if arch:
+        cmd.extend(["--arch", arch])
     if verbose:
         cmd.extend(["--verbose"])
     p = subprocess.Popen(cmd, stdout=sys.stdout, stderr=sys.stderr)
@@ -538,6 +558,7 @@ def main() -> None:
 @click.option("--init-plugin-path", multiple=True, help="Extra directory to search for init plugins (repeatable)")
 @click.option("--enable", multiple=True, help="Init plugin name to force-enable (repeatable)")
 @click.option("--disable", multiple=True, help="Init plugin name to skip (repeatable)")
+@click.option("--arch", default=None, help="Guest architecture to use instead of detecting it")
 @click.option("-v", "--verbose", count=True)
 def generate(
     fs: str,
@@ -547,6 +568,7 @@ def generate(
     init_plugin_path: tuple,
     enable: tuple,
     disable: tuple,
+    arch: str | None,
     verbose: int,
 ) -> str | None:
     """Generate a new config from a filesystem archive."""
@@ -561,6 +583,7 @@ def generate(
             init_plugin_dirs=init_plugin_path,
             enable=enable,
             disable=disable,
+            arch=arch,
         )
     except NotImplementedError as e:
         # Raised for unsupported architecture - don't need a full traceback, place in result file

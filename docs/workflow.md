@@ -55,6 +55,14 @@ When a project is initialized, Penguin uses a **static analysis** of the filesys
 generate an initial **configuration** specifying the rehosting process for this firmware.The static analysis results are stored in `./projects/stride/static/` and the configuration is
 stored at `./projects/stride/config.yaml`.
 
+The guest architecture is detected from the ELF binaries in the filesystem. If
+detection picks the wrong one, choose it yourself with
+`penguin init --arch ARCH stride.rootfs.tar.gz` (for example `armel`, `mipsel`,
+`aarch64`). For an existing project, set `core.arch` in `config.yaml` and run
+`penguin refresh projects/stride`: refresh uses that arch instead of detecting
+one and regenerates `static_patches/base.yaml` (kernel, serial device and guest
+utilities) to match.
+
 ### Static analysis outputs
 
 `./projects/stride/base/` holds `fs.tar.gz`, a copy of the input filesystem
