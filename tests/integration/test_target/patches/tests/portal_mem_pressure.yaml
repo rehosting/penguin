@@ -1,6 +1,8 @@
 # Probe-context portal events under memory pressure: every event the guest
 # causes must reach the host or be counted in the driver's portal_dropped.
 # The guest script is shared with portal_stress.yaml, which runs it longer.
+# Not in base_config.yaml until the pinned igloo_driver has the probe-context
+# fixes (rehosting/igloo_driver#113); run it with test.py -t portal_mem_pressure.yaml.
 plugins:
   signal_monitor: {}
   exit_monitor: {}

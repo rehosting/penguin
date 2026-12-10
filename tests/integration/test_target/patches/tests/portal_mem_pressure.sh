@@ -6,7 +6,7 @@
 # event the guest caused either arrived or is counted in the driver's
 # portal_dropped.
 #
-# Settings (defaults are for CI; a stress patch overrides them in
+# Settings (defaults are the light run; a stress patch overrides them in
 # /etc/portal_mem_pressure.env, see portal_stress.yaml):
 #   MP_N         events of each kind per actor group in phase p (200)
 #   MP_N_FORCED  the same for the forced phases a and n (50)
