@@ -198,3 +198,18 @@ def test_several_queued_writes_end_with_one_write_last(tmp_path, igloo_ko_isf, m
     assert [s[0] for s in sent] == [hop.HYPER_OP_WRITE, hop.HYPER_OP_WRITE_LAST]
     assert m.deferred_write_failures == 1
 
+
+def test_a_probe_context_handler_does_not_defer(tmp_path, igloo_ko_isf, monkeypatch):
+    # kprobes wraps its handlers with defer_user_writes=False: in probe
+    # context a write that needs a fault fails, and the handler gets that.
+    m, _ = _mem(tmp_path, igloo_ko_isf)
+    p, regs, hop, sent = _portal(tmp_path, igloo_ko_isf, m, monkeypatch)
+
+    def handler():
+        return (yield from m.write_bytes(USER, b"ab"))
+
+    w = p.wrap(handler, defer_user_writes=False)
+    assert w() is None
+    assert sent == [(hop.HYPER_OP_WRITE, USER, b"ab")]
+    regs["op"] = hop.HYPER_RESP_WRITE_FAIL
+    assert w() == 0

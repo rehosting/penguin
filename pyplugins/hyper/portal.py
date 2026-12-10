@@ -526,12 +526,17 @@ class Portal(Plugin):
         """
         self._write_memregion_state(cpum, cmd.op, cmd.addr, cmd.size, cmd.pid, cmd.data)
 
-    def wrap(self, f: Callable) -> Callable:
+    def wrap(self, f: Callable, defer_user_writes: bool = True) -> Callable:
         """
         Wrap a function to manage portal command iteration and state.
 
         **Parameters:**
         - `f` (Callable): Function to wrap.
+        - `defer_user_writes` (bool): queue the handler's user-memory writes
+          and send the last one as HYPER_OP_WRITE_LAST (default). Pass False
+          for handlers the guest runs in probe context (kprobes), where a
+          user write that needs a page fault fails: unqueued, each write gets
+          its real result.
 
         **Returns:**
         - `Callable`: Wrapped function.
@@ -552,6 +557,8 @@ class Portal(Plugin):
             HYPER_OP_WRITE_LAST = hop.HYPER_OP_WRITE_LAST
         except (AttributeError, KeyError):
             HYPER_OP_WRITE_LAST = None  # older driver: no deferral
+        if not defer_user_writes:
+            HYPER_OP_WRITE_LAST = None
         syscall_convention = self.panda.arch.call_conventions["syscall"]
         cpu_memregion_reg = syscall_convention[3]
         op_reg = syscall_convention[4]
