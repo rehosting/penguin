@@ -73,8 +73,21 @@ class BasePatch(InitPlugin):
         self.arch_dir = get_arch_subdir(mock_config)
         self.dylib_dir = get_dylib_subdir(self.arch_name)
 
+    def set_config_arch(self, arch_name: str) -> None:
+        '''
+        Set architecture info from a canonical config arch name (a user
+        override, already validated by ArchId) rather than a detected one.
+        '''
+        self.arch_name = arch_registry.normalize_arch(arch_name)
+        self.arch_dir = get_arch_subdir({"core": {"arch": self.arch_name}})
+        self.dylib_dir = get_dylib_subdir(self.arch_name)
+
     def patch(self, ctx: InitContext) -> dict:
-        self.set_arch_info(self.plugins.ArchId.arch)
+        override = self.plugins.ArchId.override
+        if override:
+            self.set_config_arch(override)
+        else:
+            self.set_arch_info(self.plugins.ArchId.arch)
         self.kernel_versions = self.plugins.KernelVersionFinder.versions
 
         inits = self.plugins.InitFinder.inits

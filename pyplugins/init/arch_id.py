@@ -22,9 +22,48 @@ class ArchId(InitPlugin):
     If the architecture can't be determined, this analysis (and everything
     consuming it, notably BasePatch) fails and is skipped - init still
     completes so the user can fill in core.arch by hand.
+
+    A user-chosen arch (``penguin init --arch``, or core.arch in an existing
+    project's config.yaml for ``penguin refresh``) arrives as
+    ``ctx.options["arch"]`` and replaces detection; see :attr:`override`.
     """
+    # Config arch names whose detection spelling (arch_filter's vocabulary,
+    # which LibrarySymbols' arch_end() expects) differs.
+    _DETECTED_SPELLING = {
+        "x86_64": "intel64",
+        "powerpc": "ppc",
+        "powerpc64": "ppc64",
+        "powerpc64le": "ppc64le",
+    }
+
+    @property
+    def override(self):
+        """The user-chosen arch as a canonical config name, or None."""
+        from penguin import arch_registry
+        value = self.ctx.options.get("arch")
+        if not value:
+            return None
+        if not arch_registry.is_known(value):
+            raise ValueError(
+                f"Unknown architecture {value!r}; expected one of "
+                f"{', '.join(arch_registry.canonical_names())}"
+            )
+        return arch_registry.normalize_arch(value)
+
     @cached_analysis
     def arch(self) -> str:
+        '''
+        The guest architecture: the user's override if given (in detection
+        spelling), else :attr:`detected_arch`.
+        '''
+        override = self.override
+        if override:
+            logger.info(f"Using user-specified architecture {override} (detection skipped)")
+            return self._DETECTED_SPELLING.get(override, override)
+        return self.detected_arch
+
+    @cached_analysis
+    def detected_arch(self) -> str:
         '''
         Count architectures to identify most common.
 
