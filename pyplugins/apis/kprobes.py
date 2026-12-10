@@ -65,7 +65,11 @@ class Kprobes(Plugin):
             self._kprobe_enter_handler)
         plugins.hypercall.hypercall(iconsts.IGLOO_HYP_KPROBE_RETURN)(
             self._kprobe_return_handler)
-        self._kprobe_event = self.plugins.portal.wrap(self._kprobe_event)
+        # kprobe handlers run in probe context (IRQs off or preemption
+        # disabled), where a user write that needs a page fault fails. Don't
+        # queue user writes, so write_bytes returns each write's real result.
+        self._kprobe_event = self.plugins.portal.wrap(
+            self._kprobe_event, defer_user_writes=False)
 
     def _resolve_callback(self, f, is_method, hook_ptr):
         if (is_method and hasattr(f, '__qualname__')
