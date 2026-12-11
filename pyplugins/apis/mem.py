@@ -94,6 +94,9 @@ class Mem(Plugin):
         Endianness format for struct packing/unpacking.
     try_panda : bool
         Whether to attempt PANDA-based memory access.
+    direct_kernel_reads : bool
+        Whether to attempt PANDA-based reads of kernel addresses even when
+        ``try_panda`` is off (see ``_read_direct``).
     """
 
     # Class defaults so a Mem built without __init__ (unit tests) still works.
@@ -101,6 +104,7 @@ class Mem(Plugin):
     _deferred = None
     # Queued user writes the guest refused after write_bytes had returned.
     deferred_write_failures = 0
+    direct_kernel_reads = False
 
     def __init__(self) -> None:
         """
@@ -114,7 +118,13 @@ class Mem(Plugin):
         else:
             self.endian_format = '>'
             self.endian_str = 'big'
+        # riscv64: a host read of a *user* address always fails. The kernel
+        # sets sstatus.SUM (S-mode access to U pages) only inside uaccess, and
+        # QEMU's debug translation honours it, so every attempt is a wasted
+        # call before the portal read. Kernel addresses read fine and match
+        # the guest's own copy_from_kernel, so only those still go direct.
         self.try_panda = True if self.panda.arch != "riscv64" else False
+        self.direct_kernel_reads = True
         # Lowest kernel address. Direct host writes (a QEMU debug write through
         # the current MMU) skip the guest's write-fault handling, so a write to
         # a *user* page would bypass copy-on-write, the zero page, read-only
@@ -168,6 +178,14 @@ class Mem(Plugin):
     def is_kernel_addr(self, addr: int) -> bool:
         """True if ``addr`` is a kernel address (safe for a direct host write)."""
         return (addr & self.addr_mask) >= self.kernel_floor
+
+    def _read_direct(self, addr: int) -> bool:
+        """
+        Whether a read of ``addr`` should try a direct host read first.
+        Everything when ``try_panda`` is on; otherwise kernel addresses only,
+        if ``direct_kernel_reads`` (riscv64, where user reads always fail).
+        """
+        return self.try_panda or (self.direct_kernel_reads and self.is_kernel_addr(addr))
 
     def _get_rsize(self) -> int:
         """
@@ -447,7 +465,7 @@ class Mem(Plugin):
 
         # --- FAST PATH: Single Chunk (Common Case) ---
         if size <= rsize:
-            if self.try_panda:
+            if self._read_direct(addr):
                 # We can assume CPU is needed here, get it once
                 cpu = self._get_cpu()
                 try:
@@ -485,7 +503,7 @@ class Mem(Plugin):
                 chunk_size = rsize
 
             chunk = None
-            if self.try_panda:
+            if self._read_direct(chunk_addr):
                 if cpu is None:
                     cpu = self._get_cpu()
                 try:
@@ -603,7 +621,7 @@ class Mem(Plugin):
                 from_portal = False
 
                 # 3. Attempt PANDA direct read first
-                if self.try_panda:
+                if self._read_direct(curr_addr):
                     try:
                         chunk = self.read_bytes_panda(cpu, curr_addr, to_read)
                     except ValueError:
