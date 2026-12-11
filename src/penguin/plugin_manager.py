@@ -1013,6 +1013,8 @@ class IGLOOPluginManager:
         self._uninit_lock = threading.Lock()
         self._pending_work: List[PendingWork] = []
         self._shutdown_thread: Optional[threading.Thread] = None
+        #: Name of the plugin whose :meth:`request_shutdown` ends the run, if any.
+        self.shutdown_requested_by: Optional[str] = None
 
     def load(self, pluginclasses: Union[Type[T], List[Type[T]], Tuple[str, List[str]]],
              args: Dict[str, Any] = None) -> None:
@@ -1389,6 +1391,7 @@ class IGLOOPluginManager:
             if self._shutdown_thread is not None:
                 return
             self._shutdown_thread = threading.Thread(target=self._run_shutdown, daemon=True)
+            self.shutdown_requested_by = str(getattr(requester, 'name', requester))
         self.logger.info(f"{getattr(requester, 'name', requester)} requested shutdown: {reason}")
         self._shutdown_thread.start()
 

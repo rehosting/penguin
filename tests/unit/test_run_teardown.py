@@ -6,6 +6,9 @@
   request until QEMU is up.
 - A run with no timeout says how to stop it without losing results.
 - The wrapper's ``down`` stops the container gracefully before removing it.
+- SIGUSR1 is a deprecated alias for SIGTERM.
+- A stopped run exits 143 (SIGTERM, SIGUSR1) or 130 (Ctrl+C), and the run
+  records how it ended (``end_reason`` in summary.json).
 """
 import logging
 import os
@@ -110,6 +113,68 @@ def test_sigterm_after_the_emulation_lets_scoring_finish(monkeypatch):
     assert sent == []
 
 
+def test_sigusr1_does_what_sigterm_does_and_warns(monkeypatch, caplog):
+    stop, sent = _stop(monkeypatch)
+    monkeypatch.setattr(stop.logger, "propagate", True)
+    stop.register(SimpleNamespace(pid=42))
+    with caplog.at_level(logging.WARNING):
+        stop._handler(signal.SIGUSR1, None)
+        stop._handler(signal.SIGUSR1, None)   # does not escalate either
+    assert sent == [(42, signal.SIGTERM)]
+    assert stop.requested and stop.exit_code == 143
+    assert any("deprecated" in r.getMessage() for r in caplog.records)
+    with pytest.raises(RuntimeError):
+        stop.check_not_stopped()
+
+
+def test_sigusr1_before_any_emulation_exits_like_sigterm(monkeypatch):
+    stop, sent = _stop(monkeypatch)
+    with pytest.raises(SystemExit) as e:
+        stop._handler(signal.SIGUSR1, None)
+    assert e.value.code == 143 and sent == []
+
+
+def test_install_covers_sigusr1(monkeypatch):
+    stop, sent = _stop(monkeypatch)
+    handlers = {}
+    monkeypatch.setattr(manager.signal, "signal", lambda sig, h: handlers.__setitem__(sig, h))
+    assert stop.install()
+    assert set(handlers) == {signal.SIGTERM, signal.SIGINT, signal.SIGUSR1}
+
+
+@pytest.mark.parametrize("signals, code", [
+    ([], None),
+    ([signal.SIGTERM], 143),
+    ([signal.SIGUSR1], 143),
+    ([signal.SIGINT], 130),
+    ([signal.SIGTERM, signal.SIGINT], 143),   # the first stop signal counts
+    ([signal.SIGINT, signal.SIGINT], 130),    # graceful, then kill
+])
+def test_exit_code_of_a_stopped_run(monkeypatch, signals, code):
+    stop, sent = _stop(monkeypatch)
+    stop.register(SimpleNamespace(pid=42))
+    for sig in signals:
+        stop._handler(sig, None)
+    assert stop.exit_code == code
+
+
+def test_exit_code_after_the_emulation_ended(monkeypatch):
+    # A stop during scoring: the results are complete, but the run was still
+    # asked to stop, and Ctrl+C interrupts.
+    stop, sent = _stop(monkeypatch)
+    p = SimpleNamespace(pid=42)
+    stop.register(p)
+    stop.unregister(p)
+    stop._handler(signal.SIGTERM, None)
+    assert stop.exit_code == 143
+    stop2, _ = _stop(monkeypatch)
+    stop2.register(p)
+    stop2.unregister(p)
+    with pytest.raises(KeyboardInterrupt):
+        stop2._handler(signal.SIGINT, None)
+    assert stop2.exit_code == 130
+
+
 def test_after_a_stop_request_no_emulation_starts(monkeypatch):
     stop, sent = _stop(monkeypatch)
     stop.register(SimpleNamespace(pid=42))
@@ -152,6 +217,7 @@ for t in threads:
 for t in threads:
     t.join()
 open(os.path.join(out, "summary"), "w").close()
+sys.exit(GRACEFUL_STOP.exit_code or 0)
 """
 
 
@@ -176,7 +242,7 @@ def test_sigterm_stops_compose_style_workers_gracefully(tmp_path):
     try:
         assert _wait_for(tmp_path / "final0.up") and _wait_for(tmp_path / "final1.up")
         proc.send_signal(signal.SIGTERM)
-        assert proc.wait(timeout=20) == 0
+        assert proc.wait(timeout=20) == 143
     finally:
         proc.kill()
     assert (tmp_path / "final0").read_text() == "done"
@@ -189,7 +255,23 @@ def test_ctrl_c_stops_compose_style_workers_gracefully(tmp_path):
     try:
         assert _wait_for(tmp_path / "final0.up") and _wait_for(tmp_path / "final1.up")
         proc.send_signal(signal.SIGINT)
-        assert proc.wait(timeout=20) == 0
+        assert proc.wait(timeout=20) == 130
+    finally:
+        proc.kill()
+    assert (tmp_path / "final0").read_text() == "done"
+    assert (tmp_path / "final1").read_text() == "done"
+    assert (tmp_path / "summary").exists()
+
+
+def test_sigusr1_is_an_alias_for_sigterm(tmp_path):
+    """The deprecated SIGUSR1, sent to the process that runs the emulations,
+    does what SIGTERM does: every emulation gets the graceful stop, the
+    results are written and the status is SIGTERM's."""
+    proc = _graceful_child(tmp_path, "devices")
+    try:
+        assert _wait_for(tmp_path / "final0.up") and _wait_for(tmp_path / "final1.up")
+        proc.send_signal(signal.SIGUSR1)
+        assert proc.wait(timeout=20) == 143
     finally:
         proc.kill()
     assert (tmp_path / "final0").read_text() == "done"
@@ -273,6 +355,33 @@ def test_down_rejects_a_non_numeric_stop_timeout(tmp_path):
     assert proc.returncode == 2
     assert "PENGUIN_STOP_TIMEOUT must be a whole number" in proc.stderr
     assert not any(c.startswith(("stop", "rm")) for c in calls)
+
+
+@needs_wrapper
+@pytest.mark.parametrize("status", [0, 130, 143])
+def test_wrapper_run_exits_with_the_containers_status(tmp_path, status):
+    # A stopped run exits 143 or 130 in the container. With --dev the wrapper
+    # ended with the status of its temp-dir cleanup (0) instead.
+    log = tmp_path / "engine.log"
+    engine = tmp_path / "bin" / "fake-engine"
+    engine.parent.mkdir()
+    engine.write_text(f"""#!/bin/sh
+echo "$*" >> "{log}"
+case "$1" in
+  run) exit {status} ;;
+  inspect) exit 1 ;;
+esac
+exit 0
+""")
+    engine.chmod(0o755)
+    (tmp_path / "proj" / "base").mkdir(parents=True)
+    env = dict(os.environ, PENGUIN_CONTAINER_ENGINE=str(engine),
+               PATH=f"{engine.parent}:{os.environ['PATH']}")
+    proc = subprocess.run(["bash", str(WRAPPER), "--image", "fake:img", "run", "proj"],
+                          cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60,
+                          stdin=subprocess.DEVNULL)
+    assert any(c.startswith("run ") for c in log.read_text().splitlines())
+    assert proc.returncode == status, proc.stderr
 
 
 class _Conf(dict):
@@ -375,6 +484,52 @@ def test_core_timeout_ends_the_run_even_if_unloading_raises(initialised_core, tm
         t.core.shutdown_after_timeout(0, threading.Event())
     assert t.ended == [True]
     assert not (tmp_path / ".ran").exists()
+
+
+def test_core_records_a_timeout_as_the_end_reason(initialised_core, tmp_path):
+    import threading
+    t = initialised_core
+    t.core.shutdown_after_timeout(0, threading.Event())
+    t.core.uninit()   # unload_all is recorded, not performed
+    assert (tmp_path / ".end_reason").read_text() == "timeout\n"
+
+
+def test_core_records_sigusr1_and_warns_it_is_deprecated(initialised_core, tmp_path, caplog, monkeypatch):
+    t = initialised_core
+    monkeypatch.setattr(t.core.logger, "propagate", True)
+    t.stop.machine_up(lambda: t.ended.append(True))
+    with caplog.at_level(logging.WARNING):
+        t.core.graceful_shutdown(signal.SIGUSR1, None)
+    assert t.ended == [True]
+    assert any("deprecated" in r.getMessage() for r in caplog.records)
+    t.core.uninit()
+    assert (tmp_path / ".end_reason").read_text() == "sigusr1\n"
+
+
+def test_core_records_a_plugin_request(initialised_core, tmp_path, monkeypatch):
+    import threading
+    t = initialised_core
+    g = type(t.core).graceful_shutdown.__globals__
+    monkeypatch.setattr(g["plugins"], "shutdown_requested_by", "verifier", raising=False)
+    # The timeout fires while the request waits for pending work: the request
+    # came first.
+    t.core.shutdown_after_timeout(0, threading.Event())
+    t.core.uninit()
+    assert (tmp_path / ".end_reason").read_text() == "plugin_request\n"
+
+
+def test_core_records_a_plugin_error(initialised_core, tmp_path):
+    t = initialised_core
+    t.core.panda._pending_exception = AssertionError("callback raised")
+    t.core.uninit()
+    assert (tmp_path / ".end_reason").read_text() == "plugin_error\n"
+
+
+def test_core_records_nothing_it_does_not_know(initialised_core, tmp_path):
+    # Guest exit, or a SIGTERM that QEMU handled: `penguin run` decides.
+    initialised_core.core.uninit()
+    assert (tmp_path / ".ran").exists()
+    assert not (tmp_path / ".end_reason").exists()
 
 
 def test_emulation_stop_before_and_after_the_machine_is_up():
@@ -485,7 +640,7 @@ def test_run_spawns_and_registers_inside_the_guard(tmp_path, monkeypatch):
     monkeypatch.setattr(manager.subprocess, "Popen", popen)
     conf = tmp_path / "config.yaml"
     conf.write_text("")
-    manager.PandaRunner().run(str(conf), str(tmp_path), str(tmp_path))
+    assert manager.PandaRunner().run(str(conf), str(tmp_path), str(tmp_path)) == "sigterm"
     assert sent == [(42, signal.SIGTERM)]
 
 
@@ -510,10 +665,100 @@ def test_run_backstop_stops_then_kills_the_group(tmp_path, monkeypatch):
     monkeypatch.setattr(manager.subprocess, "Popen", lambda cmd, **kw: HungChild())
     conf = tmp_path / "config.yaml"
     conf.write_text("")
+    runner = manager.PandaRunner()
     with pytest.raises(RuntimeError, match="Missing"):
-        manager.PandaRunner().run(str(conf), str(tmp_path), str(tmp_path), timeout=30)
+        runner.run(str(conf), str(tmp_path), str(tmp_path), timeout=30)
     assert waits == [150, 120, None]
     assert sent == [(42, signal.SIGTERM), (-42, signal.SIGKILL)]
+    assert runner.end_reason == "timeout_backstop"
+
+
+def _run_with_child_record(tmp_path, monkeypatch, recorded, stale=None):
+    """PandaRunner.run with a child that ends by itself after writing
+    ``recorded`` (None: nothing) as its end reason."""
+    stop, sent = _stop(monkeypatch)
+    monkeypatch.setattr(manager, "GRACEFUL_STOP", stop)
+    monkeypatch.setattr(stop, "install", lambda: True)
+    if stale is not None:
+        (tmp_path / manager.END_REASON_FILE).write_text(stale + "\n")
+
+    class Child:
+        pid = 42
+        returncode = 0
+
+        def wait(self, timeout=None):
+            if recorded is not None:
+                (tmp_path / manager.END_REASON_FILE).write_text(recorded + "\n")
+            (tmp_path / ".ran").touch()
+            return 0
+
+    monkeypatch.setattr(manager.subprocess, "Popen", lambda cmd, **kw: Child())
+    conf = tmp_path / "config.yaml"
+    conf.write_text("")
+    return manager.PandaRunner().run(str(conf), str(tmp_path), str(tmp_path), timeout=30)
+
+
+@pytest.mark.parametrize("recorded, expected", [
+    ("timeout", "timeout"),     # core.timeout ran out
+    ("sigusr1", "sigusr1"),     # the deprecated stop, sent to the emulation itself
+    (None, "guest_exit"),       # nothing asked it to stop
+])
+def test_run_reports_how_the_emulation_ended(tmp_path, monkeypatch, recorded, expected):
+    assert _run_with_child_record(tmp_path, monkeypatch, recorded) == expected
+
+
+def test_run_ignores_an_end_reason_left_by_an_earlier_run(tmp_path, monkeypatch):
+    assert _run_with_child_record(tmp_path, monkeypatch, None, stale="timeout") == "guest_exit"
+
+
+@pytest.mark.parametrize("received, end_reason, status", [
+    (None, "guest_exit", 0),
+    (None, "timeout", 0),
+    (None, "timeout_backstop", 0),
+    (None, None, 0),
+    (signal.SIGTERM, "sigterm", 143),
+    (signal.SIGINT, "sigint", 130),
+    (signal.SIGUSR1, "sigusr1", 143),
+    (None, "sigusr1", 143),          # sent to the emulation process directly
+    (signal.SIGTERM, "timeout", 143),  # during scoring, after a timeout
+])
+def test_penguin_run_exit_status(monkeypatch, received, end_reason, status):
+    stop = manager.GracefulStop()
+    stop.stop_signal = received
+    monkeypatch.setattr(penguin_main, "GRACEFUL_STOP", stop)
+    assert penguin_main._exit_status(end_reason) == status
+
+
+def _invoke_run(monkeypatch, outcome):
+    import click
+    stop = manager.GracefulStop()
+    monkeypatch.setattr(stop, "install", lambda: True)
+    monkeypatch.setattr(penguin_main, "GRACEFUL_STOP", stop)
+
+    def fake_run(*a, **kw):
+        return outcome(stop)
+    monkeypatch.setattr(penguin_main, "_run", fake_run)
+    ctx = click.Context(penguin_main.run, obj={"VERBOSE": False})
+    with pytest.raises(SystemExit) as e:
+        with ctx:
+            ctx.invoke(penguin_main.run, project_dir="proj", config=None, output=None, force=False,
+                       timeout=None, auto=False, from_snapshot=None, ignore_saved_config=False)
+        raise SystemExit(0)
+    return e.value.code
+
+
+def test_run_command_exits_143_after_a_graceful_sigterm(monkeypatch):
+    def stopped(stop):
+        stop.stop_signal = signal.SIGTERM
+        return "sigterm"
+    assert _invoke_run(monkeypatch, stopped) == 143
+    assert _invoke_run(monkeypatch, lambda stop: "timeout") == 0
+
+
+def test_run_command_exits_130_on_ctrl_c_with_nothing_running(monkeypatch):
+    def interrupted(stop):
+        raise KeyboardInterrupt
+    assert _invoke_run(monkeypatch, interrupted) == 130
 
 
 def test_run_command_has_no_timeout_wrapper(tmp_path, monkeypatch):

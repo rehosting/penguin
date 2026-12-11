@@ -7,9 +7,15 @@ and core logic for the penguin emulation environment. It is responsible for:
 
 - Validating required arguments at initialization.
 - Writing configuration and loaded plugin information to the output directory.
-- Handling SIGUSR1 for graceful shutdown of emulation (TCG only; `penguin run`
-  stops the emulation with SIGTERM, which QEMU handles).
+- Handling SIGUSR1 for graceful shutdown of emulation (deprecated, TCG only;
+  `penguin run` stops the emulation with SIGTERM, which QEMU handles, and
+  treats a SIGUSR1 sent to it as a SIGTERM).
 - Creating a `.ran` file in the output directory after a non-crash shutdown.
+- Recording in `.end_reason` why the emulation ended, when this process knows:
+  a fatal plugin error, its timeout, a stop signal sent to it directly, or a
+  plugin's shutdown request (see
+  penguin.manager.PandaRunner, which adds what it knows and puts the result in
+  summary.json).
 - Optionally enforcing a timeout for emulation and shutting down after the specified period.
 - Setting up environment variables for features like root shell, graphics, shared directory, strace, ltrace, and forced WWW.
 - Logging information about available services (e.g., root shell, VNC) based on configuration and environment.
@@ -40,7 +46,7 @@ import signal
 import threading
 import time
 from penguin import Plugin, yaml, plugins, common
-from penguin.common import EMULATION_STOP
+from penguin.common import EMULATION_STOP, END_REASON_FILE, SIGUSR1_DEPRECATED
 from penguin.defaults import vnc_password
 
 
@@ -106,6 +112,7 @@ class Core(Plugin):
         self.outdir = self.get_arg("outdir")
         self._graceful_lock = threading.Lock()
         self._graceful_started = False
+        self._end_reason = None
         self.pending_procname = None
         self.pending_sin_addr = None
 
@@ -307,6 +314,10 @@ class Core(Plugin):
             # During shutdown, stdout might be closed!
             pass
 
+        if not (EMULATION_STOP.requested or getattr(plugins, "shutdown_requested_by", None)):
+            # Unless the run was already ending. Read by uninit(), which writes it.
+            self._end_reason = "timeout"
+
         # Unload all plugins explicitly before ending analysis to ensure our
         # uninit methods are called. End the run whatever happens in them, and
         # mark it as run only after they have written their files.
@@ -406,6 +417,24 @@ class Core(Plugin):
             self._graceful_started = True
         EMULATION_STOP.request(signal.Signals(sig).name)
         self.logger.info(f"Caught {signal.Signals(sig).name} - gracefully shutdown emulation")
+        if sig == signal.SIGUSR1:
+            self.logger.warning(SIGUSR1_DEPRECATED)
+
+    def _ended_by(self) -> str | None:
+        """
+        Why the run is ending, if this process knows (``end_reason`` in
+        summary.json). A guest that powers off, or a SIGTERM that QEMU handled
+        itself, is not seen here: ``penguin run`` sent the SIGTERM and knows.
+        """
+        if getattr(self.panda, "_pending_exception", None) is not None:
+            return "plugin_error"
+        if self._end_reason:
+            return self._end_reason
+        if EMULATION_STOP.reason:
+            return EMULATION_STOP.reason.lower()
+        if getattr(plugins, "shutdown_requested_by", None):
+            return "plugin_request"
+        return None
 
     def uninit(self) -> None:
         """
@@ -413,6 +442,11 @@ class Core(Plugin):
         """
         # Create .ran
         open(os.path.join(self.outdir, ".ran"), "w").close()
+
+        reason = self._ended_by()
+        if reason:
+            with open(os.path.join(self.outdir, END_REASON_FILE), "w") as f:
+                f.write(reason + "\n")
 
         plugins = self.get_arg("plugins")
         # Record loaded plugins

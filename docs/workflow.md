@@ -158,7 +158,7 @@ rehosting continues to running.
 
 * Examine the console output by looking at `./projects/stride/results/0/console.log`. To view the output as it is updated you can run `tail -f ./projects/stride/results/0/console.log`.
 * Examine dynamically-traced shell script execution at `./projects/stride/results/0/shell_cov_trace.csv` and note that concrete values for each variable are included in the trace.
-* After the run completes, `./projects/stride/results/0/summary.json` holds a single machine-readable digest of the run (total and per-metric scores, network binds, unmodeled pseudofile count, panic state, whether init exited and its exit code, wallclock) aggregated from the other output files — handy for scripting and CI, e.g. `jq .score results/latest/summary.json`. Fields backed by an optional producer are `null` when that producer did not run, which is not the same as it running and finding nothing (`0`/`[]`/`false`) — so check for `null` before reading a field as good news.
+* After the run completes, `./projects/stride/results/0/summary.json` holds a single machine-readable digest of the run (total and per-metric scores, network binds, unmodeled pseudofile count, panic state, whether init exited and its exit code, wallclock, and how the run ended in `end_reason`: `timeout`, `plugin_request`, `plugin_error`, `guest_exit`, or the stop signal `sigterm`, `sigint` or `sigusr1`) aggregated from the other output files — handy for scripting and CI, e.g. `jq .score results/latest/summary.json`. Fields backed by an optional producer are `null` when that producer did not run, which is not the same as it running and finding nothing (`0`/`[]`/`false`) — so check for `null` before reading a field as good news.
 
 Note that some files will not be created or populated until the emulation terminates. To learn
 more about the outputs created in this directory, check out [docs/plugins.md](docs/plugins.md).
@@ -240,6 +240,11 @@ penguin run projects/stride/config.yaml
 
 While it runs examine the console.log file and wait until you see message saying "sxid not 
 found." At that point (or after a few minutes) press `ctrl + c` to stop the run.
+
+A stop with `ctrl + c`, `penguin down`, `docker stop` or a SIGTERM to `penguin run` is graceful:
+plugins unload and write their final result files before the run exits. A stopped run exits with
+status 130 (`ctrl + c`) or 143 (SIGTERM), so scripts can tell it from a run that reached its timeout.
+SIGUSR1 still works as an alias for SIGTERM but is deprecated.
 
 Examine the result file `env_cmp.txt` to view strings that were compared against the magic value:
 

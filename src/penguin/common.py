@@ -440,3 +440,11 @@ class EmulationStop:
 
 #: The emulation process's one stop request.
 EMULATION_STOP = EmulationStop()
+
+#: Written by the core plugin into the run's output directory: how the
+#: emulation ended, as far as the emulation process knows ("timeout", or the
+#: stop signal it received itself: "sigusr1", "sigterm").
+END_REASON_FILE = ".end_reason"
+
+SIGUSR1_DEPRECATED = ("SIGUSR1 to stop a run is deprecated; send SIGTERM instead "
+                      "(penguin down, docker stop, kill)")

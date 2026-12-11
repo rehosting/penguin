@@ -4,6 +4,7 @@ import click
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import glob
 from os.path import join
@@ -18,7 +19,7 @@ from penguin import VERSION, getColoredLogger, yaml
 
 from .common import get_inits_from_proj
 from .gen_config import fakeroot_gen_config, fakeroot_refresh
-from .manager import GRACEFUL_STOP, PandaRunner, calculate_score
+from .manager import GRACEFUL_STOP, PandaRunner, calculate_score, stop_exit_code
 from .run_summary import write_run_summary
 from penguin.penguin_config import load_config
 
@@ -101,6 +102,8 @@ def _warn_if_no_timeout(timeout, config):
 
 def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=False,
                     from_snapshot=None, ignore_saved_config=False):
+    """Run one config, score it and write its summary. Returns how the
+    emulation ended (``end_reason`` in summary.json), or None if unknown."""
     config = _validate_project(proj_dir, config_path)
     _warn_if_no_timeout(timeout, config)
 
@@ -139,8 +142,9 @@ def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=Fal
     extra_env = extra_env or None
 
     run_start = time.time()
+    runner = PandaRunner()
     try:
-        PandaRunner().run(
+        end_reason = runner.run(
             config_path,
             proj_dir,
             output_dir,
@@ -153,7 +157,7 @@ def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=Fal
         )
     except RuntimeError:
         logger.error("No post-run analysis since there was no .run file")
-        return
+        return getattr(runner, "end_reason", None)
     wallclock_s = time.time() - run_start
 
     # Single iteration: there is no best - don't report that
@@ -168,7 +172,7 @@ def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=Fal
         best_scores = calculate_score(output_dir, have_console=have_console)
     except RuntimeError as e:
         logger.error(f"Failed to calculate scores: {e}")
-        return
+        return end_reason
     with open(os.path.join(output_dir, "scores.txt"), "w") as f:
         f.write("score_type,score\n")
         for k, v in best_scores.items():
@@ -180,11 +184,23 @@ def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=Fal
     try:
         write_run_summary(
             output_dir, best_scores, wallclock_s=wallclock_s,
-            have_console=have_console,
+            have_console=have_console, end_reason=end_reason,
         )
     except Exception as e:
         # Never let a summary failure (I/O or serialization) kill run teardown.
         logger.error(f"Failed to write summary.json: {e}")
+    return end_reason
+
+
+def _exit_status(end_reason):
+    """Exit status of ``penguin run``: 128 + the signal when the run was
+    stopped by one (143 for SIGTERM and its deprecated alias SIGUSR1, 130 for
+    Ctrl+C), even when its results were written, so a script can tell it from
+    a run that ended by itself. 0 otherwise.
+
+    The signal ``penguin run`` received comes first. A stop signal sent to
+    the emulation process directly is known from ``end_reason``."""
+    return GRACEFUL_STOP.exit_code or stop_exit_code(end_reason) or 0
 
 
 def get_file_hash(filename):
@@ -737,6 +753,22 @@ def run(ctx, project_dir, config, output, force, timeout, auto, from_snapshot,
     # Before any preparation: a SIGTERM or Ctrl+C now exits at once, and once the
     # emulation runs it becomes a graceful stop.
     GRACEFUL_STOP.install()
+    try:
+        end_reason = _run(ctx, project_dir, config, output, force, timeout,
+                          from_snapshot, ignore_saved_config)
+    except KeyboardInterrupt:
+        # Ctrl+C with no emulation running (preparing, or scoring). Exit like
+        # a process stopped by SIGINT, not click's "Aborted!" with status 1.
+        logger.warning("Interrupted")
+        sys.exit(128 + signal.SIGINT)
+    status = _exit_status(end_reason)
+    if status:
+        logger.info(f"The run was stopped by a signal; exiting with status {status}")
+        sys.exit(status)
+
+
+def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
+         ignore_saved_config):
     _startup_checks(ctx.obj['VERBOSE'])
 
     project_dir, config = _resolve_project_and_config(project_dir, config)
@@ -791,8 +823,8 @@ def run(ctx, project_dir, config, output, force, timeout, auto, from_snapshot,
             "Note messages referencing /host paths reflect automatically-mapped shared directories based on your command line arguments"
         )
 
-    run_from_config(project_dir, config, output, timeout=timeout, verbose=ctx.obj['VERBOSE'],
-                    from_snapshot=from_snapshot, ignore_saved_config=ignore_saved_config)
+    return run_from_config(project_dir, config, output, timeout=timeout, verbose=ctx.obj['VERBOSE'],
+                           from_snapshot=from_snapshot, ignore_saved_config=ignore_saved_config)
 
 
 @cli.command()
