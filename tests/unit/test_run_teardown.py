@@ -734,6 +734,20 @@ def test_penguin_run_exit_status(monkeypatch, received, end_reason, status):
     assert penguin_main._exit_status(end_reason) == status
 
 
+@pytest.mark.parametrize("received, end_reasons, status", [
+    (None, (), 0),
+    (None, ("timeout", "guest_exit"), 0),
+    (None, ("timeout", "sigint", "sigterm"), 130),  # the first stopped device counts
+    (None, (None, "sigusr1"), 143),                   # a device that failed, one stopped directly
+    (signal.SIGTERM, ("sigint",), 143),               # the signal penguin received comes first
+])
+def test_compose_exit_status_over_devices(monkeypatch, received, end_reasons, status):
+    stop = manager.GracefulStop()
+    stop.stop_signal = received
+    monkeypatch.setattr(penguin_main, "GRACEFUL_STOP", stop)
+    assert penguin_main._exit_status(*end_reasons) == status
+
+
 def _invoke_run(monkeypatch, outcome):
     import click
     stop = manager.GracefulStop()

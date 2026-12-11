@@ -192,15 +192,39 @@ def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=Fal
     return end_reason
 
 
-def _exit_status(end_reason):
-    """Exit status of ``penguin run``: 128 + the signal when the run was
-    stopped by one (143 for SIGTERM and its deprecated alias SIGUSR1, 130 for
-    Ctrl+C), even when its results were written, so a script can tell it from
-    a run that ended by itself. 0 otherwise.
+def _exit_status(*end_reasons):
+    """Exit status of ``penguin run`` and ``penguin compose``: 128 + the
+    signal when the run was stopped by one (143 for SIGTERM and its
+    deprecated alias SIGUSR1, 130 for Ctrl+C), even when its results were
+    written, so a script can tell it from a run that ended by itself. 0
+    otherwise.
 
-    The signal ``penguin run`` received comes first. A stop signal sent to
-    the emulation process directly is known from ``end_reason``."""
-    return GRACEFUL_STOP.exit_code or stop_exit_code(end_reason) or 0
+    The signal penguin received comes first. A stop signal sent to an
+    emulation process directly is known from its ``end_reason``; compose
+    passes one per device, and the first stopped device counts."""
+    if GRACEFUL_STOP.exit_code:
+        return GRACEFUL_STOP.exit_code
+    return next((code for code in map(stop_exit_code, end_reasons) if code), 0)
+
+
+def _run_then_exit(work, what):
+    """Run ``work`` (the body of ``penguin run`` or ``penguin compose``,
+    returning the end reason of each emulation it ran) with the graceful-stop
+    handlers installed, then exit with :func:`_exit_status`."""
+    # Before any preparation: a SIGTERM or Ctrl+C now exits at once, and once the
+    # emulation runs it becomes a graceful stop.
+    GRACEFUL_STOP.install()
+    try:
+        end_reasons = work()
+    except KeyboardInterrupt:
+        # Ctrl+C with no emulation running (preparing, or scoring). Exit like
+        # a process stopped by SIGINT, not click's "Aborted!" with status 1.
+        logger.warning("Interrupted")
+        sys.exit(128 + signal.SIGINT)
+    status = _exit_status(*end_reasons)
+    if status:
+        logger.info(f"The {what} was stopped by a signal; exiting with status {status}")
+        sys.exit(status)
 
 
 def get_file_hash(filename):
@@ -750,21 +774,8 @@ def run(ctx, project_dir, config, output, force, timeout, auto, from_snapshot,
 
     PROJECT_DIR is the path to project directory. For backwards compatability, a path to a config file within a project directory is also accepted.
     """
-    # Before any preparation: a SIGTERM or Ctrl+C now exits at once, and once the
-    # emulation runs it becomes a graceful stop.
-    GRACEFUL_STOP.install()
-    try:
-        end_reason = _run(ctx, project_dir, config, output, force, timeout,
-                          from_snapshot, ignore_saved_config)
-    except KeyboardInterrupt:
-        # Ctrl+C with no emulation running (preparing, or scoring). Exit like
-        # a process stopped by SIGINT, not click's "Aborted!" with status 1.
-        logger.warning("Interrupted")
-        sys.exit(128 + signal.SIGINT)
-    status = _exit_status(end_reason)
-    if status:
-        logger.info(f"The run was stopped by a signal; exiting with status {status}")
-        sys.exit(status)
+    _run_then_exit(lambda: [_run(ctx, project_dir, config, output, force, timeout,
+                                 from_snapshot, ignore_saved_config)], "run")
 
 
 def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
@@ -1346,9 +1357,9 @@ def _scaffold_compose_from_project_dirs(
         raise click.ClickException(str(e))
 
 
-def _run_compose_target(ctx, target: str, output: str | None, force: bool, timeout: int | None) -> None:
+def _run_compose_target(ctx, target: str, output: str | None, force: bool, timeout: int | None) -> dict:
     compose_file = _compose_file_from_target(target)
-    run_compose(
+    return run_compose(
         compose_file,
         output,
         timeout=timeout,
@@ -1357,7 +1368,7 @@ def _run_compose_target(ctx, target: str, output: str | None, force: bool, timeo
     )
 
 
-def _run_compose_shortcut(ctx, targets, output, force, timeout) -> None:
+def _run_compose_shortcut(ctx, targets, output, force, timeout) -> dict:
     project_dirs = [t for t in targets if _looks_like_compose_device_project_dir(t)]
 
     if len(project_dirs) == len(targets) and len(targets) >= 2:
@@ -1365,7 +1376,7 @@ def _run_compose_shortcut(ctx, targets, output, force, timeout) -> None:
             compose_file = scaffold_compose(list(targets))
         except (ValueError, RuntimeError) as e:
             raise click.ClickException(str(e))
-        run_compose(
+        return run_compose(
             compose_file,
             output,
             timeout=timeout,
@@ -1373,7 +1384,7 @@ def _run_compose_shortcut(ctx, targets, output, force, timeout) -> None:
             verbose=ctx.obj['VERBOSE'],
         )
     elif len(targets) == 1:
-        _run_compose_target(ctx, targets[0], output, force, timeout)
+        return _run_compose_target(ctx, targets[0], output, force, timeout)
     else:
         raise click.ClickException(
             "Cannot interpret compose arguments. Expected one of: "
@@ -1443,8 +1454,10 @@ def compose_run(ctx, target, output, force, timeout):
 
     TARGET is a compose.yaml file or a directory containing compose.yaml.
     """
-    _startup_checks(ctx.obj['VERBOSE'])
-    _run_compose_target(ctx, target, output, force, timeout)
+    def work():
+        _startup_checks(ctx.obj['VERBOSE'])
+        return _run_compose_target(ctx, target, output, force, timeout).values()
+    _run_then_exit(work, "compose run")
 
 
 @compose.command("_shortcut", hidden=True, context_settings={"ignore_unknown_options": True})
@@ -1458,8 +1471,10 @@ def compose_shortcut(ctx, targets, output, force, timeout):
     """
     Compatibility path for `penguin compose <target...>`.
     """
-    _startup_checks(ctx.obj['VERBOSE'])
-    _run_compose_shortcut(ctx, targets, output, force, timeout)
+    def work():
+        _startup_checks(ctx.obj['VERBOSE'])
+        return _run_compose_shortcut(ctx, targets, output, force, timeout).values()
+    _run_then_exit(work, "compose run")
 
 
 cli.add_command(_utils_group)

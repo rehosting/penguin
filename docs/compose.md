@@ -53,6 +53,11 @@ Pass a directory containing a `compose.yaml`, or the YAML file directly:
 Results land in `<compose-dir>/results/<N>/`, with `results/latest` updated
 to point at the most recent numbered run.
 
+A stop with `ctrl + c`, `penguin down` or a SIGTERM stops every device
+gracefully, as for `penguin run`, and compose then exits with status 130
+(`ctrl + c`) or 143 (SIGTERM). It does the same when a stop signal was sent
+to one device's emulation process directly. Otherwise it exits 0.
+
 ### Shortcut: scaffold and run
 
 For quick smoke runs, pass two or more device project directories directly

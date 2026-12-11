@@ -520,8 +520,10 @@ def _run_device(
     device_meta_dir: str,
     timeout: int | None,
     verbose: bool,
-) -> dict:
-    """Prepare, run, and score a single device. Returns score dict.
+) -> tuple[dict, str | None]:
+    """Prepare, run, and score a single device. Returns the score dict and
+    how the emulation ended (``end_reason`` in summary.json, None if the
+    run failed).
 
     device_out_dir is PandaRunner's out_dir for this device (the flat
     `<run>/<device_name>/` directory). device_meta_dir is the bookkeeping
@@ -581,14 +583,14 @@ def _run_device(
         )
     except RuntimeError as e:
         logger.error(f"Device '{device.name}' run failed: {e}")
-        return {}
+        return {}, None
     wallclock_s = time.time() - run_start
 
     try:
         scores = calculate_score(device_out_dir)
     except Exception as e:
         logger.warning(f"Device '{device.name}' score calculation failed: {e}")
-        return {}
+        return {}, end_reason
     if scores:
         try:
             # calculate_score above used its have_console default (True);
@@ -599,7 +601,7 @@ def _run_device(
             )
         except Exception as e:
             logger.warning(f"Device '{device.name}': failed to write summary.json: {e}")
-    return scores
+    return scores, end_reason
 
 
 # ---------------------------------------------------------------------------
@@ -612,9 +614,12 @@ def run_compose(
     timeout: int | None,
     force: bool,
     verbose: bool,
-) -> None:
+) -> dict[str, str | None]:
     """
     Parse compose.yaml, start all devices in parallel, and collect results.
+
+    Returns how each device's emulation ended, by device name (None for a
+    device that failed), so the caller can exit like ``penguin run``.
     """
     # Wire up colored logging once we're inside the penguin environment
     try:
@@ -662,6 +667,7 @@ def run_compose(
         logger.info(f"  device  '{name}': {dev.proj_dir}")
 
     results: dict[str, dict] = {}
+    end_reasons: dict[str, str | None] = {}
     errors: dict[str, str] = {}
 
     meta_base_dir = os.path.join(output_dir, ".compose")
@@ -685,7 +691,7 @@ def run_compose(
         for future in as_completed(futures):
             name = futures[future]
             try:
-                results[name] = future.result()
+                results[name], end_reasons[name] = future.result()
                 logger.info(f"Device '{name}' complete. Scores: {results[name]}")
             except Exception as e:
                 errors[name] = str(e)
@@ -710,3 +716,4 @@ def run_compose(
         )
     else:
         logger.info(f"Compose complete. Results in: {output_dir}")
+    return end_reasons
