@@ -1,0 +1,165 @@
+# A kprobe or kretprobe handler that writes a user buffer runs in probe
+# context, where a write that needs a page fault can fail. Whatever the guest
+# kernel does with each write, mem.write_bytes must tell the handler the truth:
+# a full count only if the guest sees the bytes, 0 (or the written prefix) if
+# it does not. The kprobe_user_writes_test plugin probes the write syscall; this
+# script calls write() on /dev/null with a buffer of each page kind and checks
+# the handlers' results (fetched over send_hypercall) against its memory.
+plugins:
+  kprobe_user_writes_test: {}
+  verifier:
+    conditions:
+      kprobe_user_writes:
+        type: file_contains
+        file: console.log
+        string: "/tests/kprobe_user_writes.sh PASS"
+      kprobe_user_writes_probe:
+        type: file_contains
+        file: kprobe_user_writes.txt
+        string: "case=0 return=2 queued=False"
+
+static_files:
+  /tests/kprobe_user_writes.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/python3
+      import ctypes, os, sys
+      libc = ctypes.CDLL(None, use_errno=True)
+      libc.mmap.restype = ctypes.c_void_p
+      libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                            ctypes.c_int, ctypes.c_int, ctypes.c_long]
+      libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+      libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+      libc.write.restype = ctypes.c_ssize_t
+      libc.write.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+      PROT_READ, PROT_WRITE = 1, 2
+      MAP_PRIVATE = 2
+      MAP_ANON = 0x800 if os.uname().machine.startswith("mips") else 0x20
+      PG = os.sysconf("SC_PAGESIZE")
+      BASE, LONG = 0x4B500, 0x100000      # must match the plugin
+      fails = []
+
+      # The probes are scoped to this comm (inherited by forked children).
+      with open("/proc/self/comm", "w") as f:
+          f.write("kpuw_actor")
+      null = os.open("/dev/null", os.O_WRONLY)
+
+      def mmap(prot, flags, fd=-1, size=PG):
+          a = libc.mmap(None, size, prot, flags, fd, 0)
+          assert a and a != ctypes.c_void_p(-1).value, "mmap failed"
+          return a
+
+      def anon(size=PG):
+          return mmap(PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, size=size)
+
+      def hit(case, addr):
+          return libc.write(null, addr, BASE + case)
+
+      def result(case):
+          # The handlers' write_bytes results: "enter return queued".
+          rd, wr = os.pipe()
+          pid = os.fork()
+          if pid == 0:
+              os.dup2(wr, 1)
+              os.execv("/igloo/utils/send_hypercall",
+                       ["send_hypercall", "kpuw_result", str(case)])
+          os.close(wr)
+          out = b""
+          while True:
+              b = os.read(rd, 256)
+              if not b:
+                  break
+              out += b
+          os.close(rd)
+          os.waitpid(pid, 0)
+          enter, ret, queued = out.decode().split()
+          return enter, ret, queued
+
+      def b4(addr):
+          return ctypes.string_at(addr, 4)
+
+      def check(name, ok, *detail):
+          print(name, "OK" if ok else "FAIL", *detail)
+          sys.stdout.flush()
+          if not ok:
+              fails.append(name)
+
+      def told_the_truth(name, res, got, old, strict=None):
+          # Each handler's result must match what this process sees: 2 and
+          # the new bytes, or 0 and the old ones. strict pins the result.
+          enter, ret, queued = res
+          want = {"2": b"KP", "0": old[:2]}.get(enter), \
+                 {"2": b"RT", "0": old[2:]}.get(ret)
+          ok = queued == "False" and None not in want and got == want[0] + want[1]
+          if strict is not None:
+              ok = ok and (enter, ret) == strict
+          check(name, ok, "result", res, "memory", got, "was", old)
+
+      # 0. control: present, writable, dirty anon page: both writes land
+      a = anon(); ctypes.memset(a, ord("A"), PG)
+      hit(0, a)
+      told_the_truth("anon_present", result(0), b4(a), b"AAAA", ("2", "2"))
+
+      # 1. anon page never touched (not present)
+      a = anon()
+      hit(1, a)
+      told_the_truth("anon_notpresent", result(1), b4(a), bytes(4))
+
+      # 2. zero page (read-faulted anon): a fresh anon page must stay zero
+      a = anon(); b4(a)
+      hit(2, a)
+      told_the_truth("zero_page", result(2), b4(a), bytes(4))
+      fresh = anon()
+      check("zero_page_untouched", ctypes.string_at(fresh, 64) == bytes(64))
+
+      # 3. fork COW: the child's write must never reach the parent's page
+      a = anon(); ctypes.memset(a, ord("P"), PG)
+      rd, wr = os.pipe()
+      pid = os.fork()
+      if pid == 0:
+          hit(3, a)
+          os.write(wr, b4(a)); os._exit(0)
+      os.waitpid(pid, 0)
+      child = os.read(rd, 4)
+      told_the_truth("fork_cow_child", result(3), child, b"PPPP")
+      check("fork_cow_parent", b4(a) == b"PPPP", b4(a))
+
+      # 4. MAP_PRIVATE file page, read-faulted: the file must not change
+      f = "/kpuw_priv.dat"
+      with open(f, "wb") as fh:
+          fh.write(b"F" * PG)
+      fd = os.open(f, os.O_RDWR)
+      m = mmap(PROT_READ | PROT_WRITE, MAP_PRIVATE, fd); b4(m)
+      hit(4, m)
+      told_the_truth("private_file", result(4), b4(m), b"FFFF")
+      libc.munmap(m, PG); os.close(fd)
+      with open(f, "rb") as fh:
+          head = fh.read(4)
+      check("private_file_untouched", head == b"FFFF", head)
+      os.unlink(f)
+
+      # 5. read-only mapping: refused, and reported as refused
+      a = anon(); ctypes.memset(a, ord("R"), PG); libc.mprotect(a, PG, PROT_READ)
+      hit(5, a)
+      told_the_truth("read_only", result(5), b4(a), b"RRRR", ("0", "0"))
+
+      # 6. one write over a present page and a not-present one, longer than a
+      #    portal region: the count must be a prefix the process sees, and
+      #    nothing past the first page may change unless all of it was written.
+      n = PG + 100
+      a = anon(2 * PG); ctypes.memset(a, ord("A"), PG)
+      libc.write(null, a, LONG + n)
+      enter, _, queued = result("long")
+      got = ctypes.string_at(a, n)
+      w = int(enter) if enter.isdigit() else -1
+      ok = queued == "False" and 0 <= w <= n and got[:w] == b"L" * w
+      if 0 <= w < n:
+          # The guest may have copied part of the refused chunk.
+          ok = ok and set(got[w:PG]) <= {ord("A"), ord("L")}
+          ok = ok and got[PG:] == bytes(n - PG)
+      check("straddle", ok, "result", enter, queued, "written", w, "of", n,
+            "page0 L", got[:PG].count(b"L"), "page1 L", got[PG:].count(b"L"))
+
+      assert not fails, fails
+      print("tests pass")
+    mode: 73
