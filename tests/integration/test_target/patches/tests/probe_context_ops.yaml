@@ -1,0 +1,33 @@
+# Portal ops from a kprobe handler: the ones the driver runs in probe context
+# return real data, and two it must refuse come back as WOULDBLOCK.
+# Needs a driver with HYPER_RESP_WOULDBLOCK (igloo_driver#131 and its
+# follow-up). Run it by name (test.py -t probe_context_ops.yaml) and add it to
+# base_config.yaml with the driver bump.
+plugins:
+  probe_ops_test: {}
+  verifier:
+    conditions:
+      probe_context_ops:
+        type: file_contains
+        file: probe_ops_test.txt
+        string: "probe ops test passed"
+
+static_files:
+  /probe_ops_trigger:
+    type: inline_file
+    contents: |
+      opened by the probe_context_ops actor
+    mode: 420
+  /tests/probe_context_ops.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      # The kprobe is scoped to comm "po_actor"; the renamed shell opens the
+      # trigger through a redirection, so the opening task is the actor.
+      PROBE_OPS_ENV=1 /igloo/utils/busybox sh -c '
+        echo -n po_actor > /proc/self/comm
+        true < /probe_ops_trigger
+        /igloo/utils/busybox sleep 2
+      ' 2>/dev/null
+      exit 0
+    mode: 73

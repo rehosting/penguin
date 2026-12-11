@@ -230,6 +230,10 @@ KNOWN_UNRUN = {
     # probe-context portal fixes (rehosting/igloo_driver#113); run by hand
     # with test.py -t portal_mem_pressure.yaml.
     "portal_mem_pressure.yaml",
+    # Needs a driver with HYPER_RESP_WOULDBLOCK (igloo_driver#131 and its
+    # follow-up); run by hand with test.py -t probe_context_ops.yaml until the
+    # pinned driver has it.
+    "probe_context_ops.yaml",
     # Stress run of portal_mem_pressure.yaml (minutes per cell), run by hand
     # with test.py -t portal_stress.yaml.
     "portal_stress.yaml",
