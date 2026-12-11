@@ -164,14 +164,14 @@ def test_flush_in_a_handler_gets_the_refusal(tmp_path, igloo_ko_isf, monkeypatch
 def test_queue_sent_before_the_next_op_is_checked_and_the_handlers_write_answered(
         tmp_path, igloo_ko_isf, monkeypatch):
     # A queued user write goes out ahead of the handler's next guest op, here
-    # an unqueued write (explicit pid). Both are refused: the queued one is
+    # an unqueued write (verify=True). Both are refused: the queued one is
     # counted by the portal, the handler's own gets its 0.
     m, _ = _mem(tmp_path, igloo_ko_isf)
     p, regs, hop, sent = _portal(tmp_path, igloo_ko_isf, m, monkeypatch)
 
     def handler():
         a = yield from m.write_bytes(USER, b"ab")
-        b = yield from m.write_bytes(USER + 8, b"cd", pid=7)
+        b = yield from m.write_bytes(USER + 8, b"cd", verify=True)
         return a, b
 
     w = p.wrap(handler)

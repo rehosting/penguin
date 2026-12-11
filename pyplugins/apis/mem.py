@@ -207,7 +207,6 @@ class Mem(Plugin):
         return 4096
 
     def write_bytes(self, addr: Union[int, Ptr], data: bytes,
-                    pid: Optional[int] = None,
                     verify: bool = False,
                     owned: bool = False) -> Generator[Any, Any, int]:
         """
@@ -221,8 +220,6 @@ class Mem(Plugin):
             Address to write to.
         data : bytes
             Data to write.
-        pid : int, optional
-            Process ID for context.
         verify : bool, optional
             Read the range back after writing and compare. Default False. A
             write that the guest acknowledged can still be invisible to the
@@ -237,7 +234,7 @@ class Mem(Plugin):
             ``verify``, the length of the prefix that reads back as written.
 
             A user-address write made while the portal defers (inside a
-            ``portal.wrap`` handler, no ``pid``, and a driver with
+            ``portal.wrap`` handler, no ``verify``, and a driver with
             ``HYPER_OP_WRITE_LAST``) is only queued, and ``len(data)`` then
             means "queued", not "written": the guest performs it later. If it
             fails there, the result reaches the host only when the queue is
@@ -275,9 +272,9 @@ class Mem(Plugin):
         # Handle single chunk (Fast Path)
         direct = self.try_panda and (owned or self.is_kernel_addr(addr))
         # verify wants this write's real result, so it is not queued.
-        defer = self._deferred is not None and pid is None and not verify
+        defer = self._deferred is not None and not verify
 
-        if owned and direct and pid is None and total_len > rsize:
+        if owned and direct and total_len > rsize:
             # One host write for the whole buffer. If the host cannot reach
             # it (a page not mapped yet; on armel the host never reaches user
             # pages), write it as any other user buffer, through the guest.
@@ -306,7 +303,7 @@ class Mem(Plugin):
                 done = True
             if not done:
                 # The portal sends False for a refused write (WRITE_FAIL).
-                ok = yield PortalCmd(hop.HYPER_OP_WRITE, addr, total_len, pid, data)
+                ok = yield PortalCmd(hop.HYPER_OP_WRITE, addr, total_len, None, data)
                 if ok is False:
                     written = 0
         elif not direct and defer:
@@ -343,7 +340,7 @@ class Mem(Plugin):
 
                 if not success:
                     # Convert view back to bytes for the portal command if needed
-                    ok = yield PortalCmd(hop.HYPER_OP_WRITE, chunk_addr, chunk_len, pid, chunk_view.tobytes())
+                    ok = yield PortalCmd(hop.HYPER_OP_WRITE, chunk_addr, chunk_len, None, chunk_view.tobytes())
                     if ok is False:
                         # Stop at the first refused chunk: the count returned
                         # is then the contiguous prefix that was written.
@@ -351,7 +348,7 @@ class Mem(Plugin):
                         break
 
         if written and verify:
-            back = yield from self.read_bytes(addr, written, pid, required=True)
+            back = yield from self.read_bytes(addr, written, required=True)
             if back is None:
                 self.logger.warning(
                     f"write_bytes: could not read back {written} bytes at {addr:#x} to verify the write")
@@ -427,7 +424,6 @@ class Mem(Plugin):
             raise ValueError(f"Memory write failed with err={err}")  # TODO: make a PANDA Exn class
 
     def read_bytes(self, addr: Union[int, Ptr], size: int,
-                   pid: Optional[int] = None,
                    required: bool = False) -> Generator[Any, Any, Optional[bytes]]:
         """
         Reads bytes from guest memory.
@@ -439,8 +435,6 @@ class Mem(Plugin):
             Address to read from.
         size : int
             Number of bytes to read.
-        pid : int, optional
-            Process ID for context.
         required : bool, optional
             Whether the caller needs to know that the read failed. Default
             False, which is the total contract described in the class
@@ -475,7 +469,7 @@ class Mem(Plugin):
                     pass
 
             # Fallback to Portal
-            chunk = yield PortalCmd(hop.HYPER_OP_READ, addr, size, pid)
+            chunk = yield PortalCmd(hop.HYPER_OP_READ, addr, size)
             if not chunk:
                 if required:
                     return None
@@ -512,7 +506,7 @@ class Mem(Plugin):
                     pass
 
             if not chunk:
-                chunk = yield PortalCmd(hop.HYPER_OP_READ, chunk_addr, chunk_size, pid)
+                chunk = yield PortalCmd(hop.HYPER_OP_READ, chunk_addr, chunk_size)
 
             if not chunk:
                 if required:
@@ -549,7 +543,6 @@ class Mem(Plugin):
         return self.ffi.unpack(buf, size)
 
     def read_str(self, addr: Union[int, Ptr],
-                 pid: Optional[int] = None,
                  required: bool = False) -> Generator[Any, Any, Optional[str]]:
         """
         Read a null-terminated string from guest memory.
@@ -562,8 +555,6 @@ class Mem(Plugin):
         ----------
         addr : int or Ptr
             Address to read from.
-        pid : int, optional
-            Process ID for context.
         required : bool, optional
             Whether the caller needs to know that the string is incomplete.
             Default False, which is the total contract: a read that fails
@@ -634,7 +625,7 @@ class Mem(Plugin):
                 if chunk is None:
                     # We pass `to_read` to ensure we don't request across a page boundary
                     # even via the portal, although the portal handles its own safety.
-                    chunk = yield PortalCmd(hop.HYPER_OP_READ_STR, curr_addr, to_read, pid)
+                    chunk = yield PortalCmd(hop.HYPER_OP_READ_STR, curr_addr, to_read)
                     from_portal = True
 
                 if not chunk:
@@ -735,7 +726,6 @@ class Mem(Plugin):
         return result.decode('latin-1', errors='replace')
 
     def read_int(self, addr: Union[int, Ptr],
-                 pid: Optional[int] = None,
                  required: bool = False) -> Generator[Any, Any, Optional[int]]:
         """
         Read a 4-byte integer from guest memory.
@@ -746,8 +736,6 @@ class Mem(Plugin):
         ----------
         addr : int or Ptr
             Address to read from.
-        pid : int, optional
-            Process ID for context.
         required : bool, optional
             Whether the caller needs to know that the read failed. Default
             False: unreadable memory reads as zero and ``None`` is never
@@ -763,7 +751,7 @@ class Mem(Plugin):
             addr = addr.address
 
         self.logger.debug(f"read_int called: addr={addr:#x}")
-        data = yield from self.read_bytes(addr, 4, pid, required=required)
+        data = yield from self.read_bytes(addr, 4, required=required)
         if data is None or len(data) != 4:
             self.logger.error(
                 f"Failed to read int at addr={addr:#x}, "
@@ -773,7 +761,7 @@ class Mem(Plugin):
         return value
 
     def read_long(
-            self, addr: Union[int, Ptr], pid: Optional[int] = None,
+            self, addr: Union[int, Ptr],
             required: bool = False) -> Generator[Any, Any, Optional[int]]:
         """
         Read an 8-byte long integer from guest memory.
@@ -784,8 +772,6 @@ class Mem(Plugin):
         ----------
         addr : int or Ptr
             Address to read from.
-        pid : int, optional
-            Process ID for context.
         required : bool, optional
             Whether the caller needs to know that the read failed. Default
             False: unreadable memory reads as zero and ``None`` is never
@@ -801,7 +787,7 @@ class Mem(Plugin):
             addr = addr.address
 
         self.logger.debug(f"read_long called: addr={addr:#x}")
-        data = yield from self.read_bytes(addr, 8, pid, required=required)
+        data = yield from self.read_bytes(addr, 8, required=required)
         if data is None or len(data) != 8:
             self.logger.error(
                 f"Failed to read long at addr={addr:#x}, "
@@ -811,7 +797,6 @@ class Mem(Plugin):
         return value
 
     def read_ptr(self, addr: Union[int, Ptr],
-                 pid: Optional[int] = None,
                  required: bool = False) -> Generator[Any, Any, Optional[int]]:
         """
         Read a pointer-sized value from guest memory.
@@ -822,8 +807,6 @@ class Mem(Plugin):
         ----------
         addr : int or Ptr
             Address to read from.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -835,8 +818,7 @@ class Mem(Plugin):
         # this function is bound in __init__ to read_int or read_long
         pass
 
-    def write_int(self, addr: Union[int, Ptr], value: int,
-                  pid: Optional[int] = None) -> Generator[Any, Any, int]:
+    def write_int(self, addr: Union[int, Ptr], value: int) -> Generator[Any, Any, int]:
         """
         Write a 4-byte integer to guest memory.
 
@@ -848,8 +830,6 @@ class Mem(Plugin):
             Address to write to.
         value : int
             Integer value to write.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -861,11 +841,10 @@ class Mem(Plugin):
 
         # Pack the integer according to system endianness
         data = value.to_bytes(4, self.endian_str)
-        bytes_written = yield from self.write_bytes(addr, data, pid)
+        bytes_written = yield from self.write_bytes(addr, data)
         return bytes_written
 
-    def write_long(self, addr: Union[int, Ptr], value: int,
-                   pid: Optional[int] = None) -> Generator[Any, Any, int]:
+    def write_long(self, addr: Union[int, Ptr], value: int) -> Generator[Any, Any, int]:
         """
         Write an 8-byte long integer to guest memory.
 
@@ -877,8 +856,6 @@ class Mem(Plugin):
             Address to write to.
         value : int
             Long value to write.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -890,11 +867,10 @@ class Mem(Plugin):
 
         # Pack the long according to system endianness
         data = value.to_bytes(8, self.endian_str)
-        bytes_written = yield from self.write_bytes(addr, data, pid)
+        bytes_written = yield from self.write_bytes(addr, data)
         return bytes_written
 
-    def write_ptr(self, addr: Union[int, Ptr], value: int,
-                  pid: Optional[int] = None) -> Generator[Any, Any, None]:
+    def write_ptr(self, addr: Union[int, Ptr], value: int) -> Generator[Any, Any, None]:
         """
         Write a pointer-sized value to guest memory.
 
@@ -906,8 +882,6 @@ class Mem(Plugin):
             Address to write to.
         value : int
             Pointer value to write.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -916,8 +890,7 @@ class Mem(Plugin):
         # this function is bound in __init__
         pass
 
-    def write_str(self, addr: Union[int, Ptr], string: Union[str, bytes], null_terminate: bool = True,
-                  pid: Optional[int] = None) -> Generator[Any, Any, int]:
+    def write_str(self, addr: Union[int, Ptr], string: Union[str, bytes], null_terminate: bool = True) -> Generator[Any, Any, int]:
         """
         Write a string to guest memory.
 
@@ -931,8 +904,6 @@ class Mem(Plugin):
             String to write.
         null_terminate : bool, optional
             Whether to append a null terminator (default: True).
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -954,12 +925,11 @@ class Mem(Plugin):
         if null_terminate:
             data = data + b'\0'
 
-        bytes_written = yield from self.write_bytes(addr, data, pid)
+        bytes_written = yield from self.write_bytes(addr, data)
         self.logger.debug(f"String written successfully: {len(data)} bytes")
         return bytes_written
 
     def read_ptrlist(self, addr: Union[int, Ptr], length: int,
-                     pid: Optional[int] = None,
                      required: bool = False) -> Generator[Any, Any, Optional[List[int]]]:
         """
         Read a list of pointer values from guest memory.
@@ -972,8 +942,6 @@ class Mem(Plugin):
             Address to start reading from.
         length : int
             Maximum number of pointers to read.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -986,7 +954,7 @@ class Mem(Plugin):
         ptrs = []
         ptrsize = self.ptr_size
         for start in range(length):
-            ptr = yield from self.read_ptr(addr + (start * ptrsize), pid,
+            ptr = yield from self.read_ptr(addr + (start * ptrsize),
                                            required=required)
             if ptr is None:
                 # `required` only. An unreadable slot is not the end of the
@@ -1000,7 +968,6 @@ class Mem(Plugin):
         return ptrs
 
     def read_char_ptrlist(self, addr: Union[int, Ptr], length: int,
-                          pid: Optional[int] = None,
                           required: bool = False) -> Generator[Any, Any, Optional[List[str]]]:
         """
         Read a list of null-terminated strings from a list of pointers.
@@ -1013,8 +980,6 @@ class Mem(Plugin):
             Address to start reading pointer list from.
         length : int
             Maximum number of pointers to read.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -1024,13 +989,13 @@ class Mem(Plugin):
         if isinstance(addr, Ptr):
             addr = addr.address
 
-        ptrlist = yield from self.read_ptrlist(addr, length, pid,
+        ptrlist = yield from self.read_ptrlist(addr, length,
                                                required=required)
         if ptrlist is None:
             return None
         vals = []
         for start in range(len(ptrlist)):
-            strs = yield from self.read_str(ptrlist[start], pid,
+            strs = yield from self.read_str(ptrlist[start],
                                             required=required)
             if strs is None:
                 return None
@@ -1038,7 +1003,6 @@ class Mem(Plugin):
         return vals
 
     def read_int_array(self, addr: Union[int, Ptr], count: int,
-                       pid: Optional[int] = None,
                        required: bool = False) -> Generator[Any, Any, Optional[List[int]]]:
         """
         Read an array of 4-byte integers from guest memory.
@@ -1051,8 +1015,6 @@ class Mem(Plugin):
             Address to start reading from.
         count : int
             Number of integers to read.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -1062,7 +1024,7 @@ class Mem(Plugin):
         if isinstance(addr, Ptr):
             addr = addr.address
 
-        data = yield from self.read_bytes(addr, 4 * count, pid,
+        data = yield from self.read_bytes(addr, 4 * count,
                                           required=required)
         if data is None or len(data) != 4 * count:
             self.logger.error(
@@ -1073,7 +1035,7 @@ class Mem(Plugin):
         return list(unpack(f"{self.endian_format}{count}I", data))
 
     def write_int_array(
-            self, addr: Union[int, Ptr], values: List[int], pid: Optional[int] = None) -> Generator[Any, Any, int]:
+            self, addr: Union[int, Ptr], values: List[int]) -> Generator[Any, Any, int]:
         """
         Write an array of 4-byte integers to guest memory.
 
@@ -1085,8 +1047,6 @@ class Mem(Plugin):
             Address to start writing to.
         values : list of int
             List of integers to write.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -1097,10 +1057,9 @@ class Mem(Plugin):
             addr = addr.address
 
         data = pack(f"{self.endian_format}{len(values)}I", *values)
-        return (yield from self.write_bytes(addr, data, pid))
+        return (yield from self.write_bytes(addr, data))
 
     def read_long_array(self, addr: Union[int, Ptr], count: int,
-                        pid: Optional[int] = None,
                         required: bool = False) -> Generator[Any, Any, Optional[List[int]]]:
         """
         Read an array of 8-byte long integers from guest memory.
@@ -1113,8 +1072,6 @@ class Mem(Plugin):
             Address to start reading from.
         count : int
             Number of longs to read.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -1124,7 +1081,7 @@ class Mem(Plugin):
         if isinstance(addr, Ptr):
             addr = addr.address
 
-        data = yield from self.read_bytes(addr, 8 * count, pid,
+        data = yield from self.read_bytes(addr, 8 * count,
                                           required=required)
         if data is None or len(data) != 8 * count:
             self.logger.error(
@@ -1135,7 +1092,6 @@ class Mem(Plugin):
         return list(unpack(f"{self.endian_format}{count}Q", data))
 
     def read_uint64_array(self, addr: Union[int, Ptr], count: int,
-                          pid: Optional[int] = None,
                           required: bool = False) -> Generator[Any, Any, Optional[List[int]]]:
         """
         Read an array of 8-byte unsigned integers from guest memory.
@@ -1148,8 +1104,6 @@ class Mem(Plugin):
             Address to start reading from.
         count : int
             Number of uint64s to read.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -1159,11 +1113,11 @@ class Mem(Plugin):
         if isinstance(addr, Ptr):
             addr = addr.address
 
-        return (yield from self.read_long_array(addr, count, pid,
+        return (yield from self.read_long_array(addr, count,
                                                 required=required))
 
     def read_utf8_str(
-            self, addr: Union[int, Ptr], pid: Optional[int] = None,
+            self, addr: Union[int, Ptr],
             required: bool = False) -> Generator[Any, Any, Optional[str]]:
         """
         Read a null-terminated UTF-8 string from guest memory.
@@ -1174,8 +1128,6 @@ class Mem(Plugin):
         ----------
         addr : int or Ptr
             Address to read from.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -1186,7 +1138,7 @@ class Mem(Plugin):
             addr = addr.address
 
         if addr != 0:
-            chunk = yield from self.read_str(addr, pid, required=required)
+            chunk = yield from self.read_str(addr, required=required)
             if chunk is None:
                 return None
             if chunk:
@@ -1195,7 +1147,7 @@ class Mem(Plugin):
         return None if required else ""
 
     def read_byte(
-            self, addr: Union[int, Ptr], pid: Optional[int] = None,
+            self, addr: Union[int, Ptr],
             required: bool = False) -> Generator[Any, Any, Optional[int]]:
         """
         Read a single byte from guest memory.
@@ -1206,8 +1158,6 @@ class Mem(Plugin):
         ----------
         addr : int or Ptr
             Address to read from.
-        pid : int, optional
-            Process ID for context.
         required : bool, optional
             Whether the caller needs to know that the read failed. Default
             False: unreadable memory reads as zero and ``None`` is never
@@ -1222,14 +1172,13 @@ class Mem(Plugin):
         if isinstance(addr, Ptr):
             addr = addr.address
 
-        data = yield from self.read_bytes(addr, 1, pid, required=required)
+        data = yield from self.read_bytes(addr, 1, required=required)
         if data is None or len(data) != 1:
             self.logger.error(f"Failed to read byte at addr={addr:#x}")
             return None
         return data[0]
 
-    def write_byte(self, addr: Union[int, Ptr], value: int,
-                   pid: Optional[int] = None) -> Generator[Any, Any, int]:
+    def write_byte(self, addr: Union[int, Ptr], value: int) -> Generator[Any, Any, int]:
         """
         Write a single byte to guest memory.
 
@@ -1241,8 +1190,6 @@ class Mem(Plugin):
             Address to write to.
         value : int
             Byte value to write (0-255).
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -1253,10 +1200,10 @@ class Mem(Plugin):
             addr = addr.address
 
         data = bytes([value & 0xFF])
-        return (yield from self.write_bytes(addr, data, pid))
+        return (yield from self.write_bytes(addr, data))
 
     def read_word(
-            self, addr: Union[int, Ptr], pid: Optional[int] = None,
+            self, addr: Union[int, Ptr],
             required: bool = False) -> Generator[Any, Any, Optional[int]]:
         """
         Read a 2-byte word from guest memory.
@@ -1267,8 +1214,6 @@ class Mem(Plugin):
         ----------
         addr : int or Ptr
             Address to read from.
-        pid : int, optional
-            Process ID for context.
         required : bool, optional
             Whether the caller needs to know that the read failed. Default
             False: unreadable memory reads as zero and ``None`` is never
@@ -1283,14 +1228,13 @@ class Mem(Plugin):
         if isinstance(addr, Ptr):
             addr = addr.address
 
-        data = yield from self.read_bytes(addr, 2, pid, required=required)
+        data = yield from self.read_bytes(addr, 2, required=required)
         if data is None or len(data) != 2:
             self.logger.error(f"Failed to read word at addr={addr:#x}")
             return None
         return int.from_bytes(data, self.endian_str)
 
-    def write_word(self, addr: Union[int, Ptr], value: int,
-                   pid: Optional[int] = None) -> Generator[Any, Any, int]:
+    def write_word(self, addr: Union[int, Ptr], value: int) -> Generator[Any, Any, int]:
         """
         Write a 2-byte word to guest memory.
 
@@ -1302,8 +1246,6 @@ class Mem(Plugin):
             Address to write to.
         value : int
             Word value to write.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -1314,10 +1256,9 @@ class Mem(Plugin):
             addr = addr.address
 
         data = value.to_bytes(2, self.endian_str)
-        return (yield from self.write_bytes(addr, data, pid))
+        return (yield from self.write_bytes(addr, data))
 
-    def memset(self, addr: Union[int, Ptr], value: int, size: int,
-               pid: Optional[int] = None) -> Generator[Any, Any, int]:
+    def memset(self, addr: Union[int, Ptr], value: int, size: int) -> Generator[Any, Any, int]:
         """
         Set a region of guest memory to a specific byte value.
 
@@ -1331,8 +1272,6 @@ class Mem(Plugin):
             Byte value to set (0-255).
         size : int
             Number of bytes to set.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -1343,10 +1282,9 @@ class Mem(Plugin):
             addr = addr.address
 
         data = bytes([value & 0xFF]) * size
-        return (yield from self.write_bytes(addr, data, pid))
+        return (yield from self.write_bytes(addr, data))
 
     def memcmp(self, addr1: Union[int, Ptr], addr2: Union[int, Ptr], size: int,
-               pid: Optional[int] = None,
                required: bool = False) -> Generator[Any, Any, Optional[bool]]:
         """
         Compare two regions of guest memory for equality.
@@ -1361,8 +1299,6 @@ class Mem(Plugin):
             Second address.
         size : int
             Number of bytes to compare.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -1374,9 +1310,9 @@ class Mem(Plugin):
         if isinstance(addr2, Ptr):
             addr2 = addr2.address
 
-        data1 = yield from self.read_bytes(addr1, size, pid,
+        data1 = yield from self.read_bytes(addr1, size,
                                            required=required)
-        data2 = yield from self.read_bytes(addr2, size, pid,
+        data2 = yield from self.read_bytes(addr2, size,
                                            required=required)
         if data1 is None or data2 is None:
             # `required` only. By default two unreadable regions both come back
@@ -1385,7 +1321,7 @@ class Mem(Plugin):
             return None
         return data1 == data2
 
-    def read_ptr_array(self, addr: Union[int, Ptr], pid: Optional[int] = None) -> Generator[Any, Any, List[str]]:
+    def read_ptr_array(self, addr: Union[int, Ptr]) -> Generator[Any, Any, List[str]]:
         """
         Read a NULL-terminated array of pointers to strings from guest memory using the portal's optimized handler.
 
@@ -1395,8 +1331,6 @@ class Mem(Plugin):
         ----------
         addr : int or Ptr
             Address of the pointer array in guest memory.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -1406,7 +1340,7 @@ class Mem(Plugin):
         if isinstance(addr, Ptr):
             addr = addr.address
 
-        buf = yield PortalCmd(hop.HYPER_OP_READ_PTR_ARRAY, addr, 0, pid)
+        buf = yield PortalCmd(hop.HYPER_OP_READ_PTR_ARRAY, addr, 0)
         if not buf:
             return []
         # The buffer is a sequence of null-terminated strings
@@ -1459,7 +1393,7 @@ class Mem(Plugin):
             yield from self.write_bytes(guest_addr + offset, view[offset:], None)
         return guest_addr
 
-    def write_deref(self, ptr: Ptr, value: Any, pid: Optional[int] = None) -> Generator[Any, Any, int]:
+    def write_deref(self, ptr: Ptr, value: Any) -> Generator[Any, Any, int]:
         """
         Write a Python value or dictionary directly to the memory address pointed
         to by a dwarffi Ptr. Automatically handles size, endianness, padding,
@@ -1472,8 +1406,6 @@ class Mem(Plugin):
         value : Any
             The value to write. Can be a primitive (int, bytes) or a dict
             for deep struct initialization.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -1499,11 +1431,10 @@ class Mem(Plugin):
             raise
 
         # Write the packed bytes directly to the physical/virtual address
-        yield from self.write_bytes(ptr.address, packed_bytes, pid)
+        yield from self.write_bytes(ptr.address, packed_bytes)
         return len(packed_bytes)
 
-    def write(self, addr: Union[int, Ptr], data: Any, size: Optional[int] = None,
-              pid: Optional[int] = None) -> Generator[Any, Any, int]:
+    def write(self, addr: Union[int, Ptr], data: Any, size: Optional[int] = None) -> Generator[Any, Any, int]:
         """
         Smart dispatcher for memory writes. Examines the address type and data type
         to automatically select the correct write method.
@@ -1516,8 +1447,6 @@ class Mem(Plugin):
             The data to write (bytes, str, int, list, or dict/object for Ptrs).
         size : int, optional
             Explicit size override for integer writes.
-        pid : int, optional
-            Process ID for context.
 
         Returns
         -------
@@ -1528,39 +1457,39 @@ class Mem(Plugin):
         # If the payload is bytes or str, the user explicitly wants a buffer write,
         # which overrides dwarffi's single-element pointer sizing.
         if isinstance(data, bytes):
-            return (yield from self.write_bytes(addr, data, pid))
+            return (yield from self.write_bytes(addr, data))
 
         elif isinstance(data, str):
-            return (yield from self.write_str(addr, data, pid=pid))
+            return (yield from self.write_str(addr, data))
 
         # 2. Pointer-Driven Write (Deep Structs / Primitives)
         if isinstance(addr, Ptr):
-            return (yield from self.write_deref(addr, data, pid))
+            return (yield from self.write_deref(addr, data))
 
         # 3. Primitive Fallbacks
         elif isinstance(data, int):
             if size == 1:
-                return (yield from self.write_byte(addr, data, pid))
+                return (yield from self.write_byte(addr, data))
             elif size == 2:
-                return (yield from self.write_word(addr, data, pid))
+                return (yield from self.write_word(addr, data))
             elif size == 8:
-                return (yield from self.write_long(addr, data, pid))
+                return (yield from self.write_long(addr, data))
             elif size == 4:
-                return (yield from self.write_int(addr, data, pid))
+                return (yield from self.write_int(addr, data))
             else:
                 # Default to the architecture's native pointer size
-                return (yield from self.write_ptr(addr, data, pid))
+                return (yield from self.write_ptr(addr, data))
 
         elif isinstance(data, list):
             # Heuristic: assume a list of integers
-            return (yield from self.write_int_array(addr, data, pid))
+            return (yield from self.write_int_array(addr, data))
 
         else:
             raise TypeError(
                 f"Cannot dispatch write for unsupported data type: {type(data)}")
 
     def read(self, addr: Union[int, Ptr], size: Optional[int] = None,
-             fmt: Union[type, str, None] = None, pid: Optional[int] = None,
+             fmt: Union[type, str, None] = None,
              required: bool = False) -> Generator[Any, Any, Any]:
         """
         Smart dispatcher for memory reads. Automatically infers sizes and types
@@ -1574,8 +1503,6 @@ class Mem(Plugin):
             Number of bytes (or elements) to read. Can be inferred from Ptr.
         fmt : type or str, optional
             The requested return format (bytes, str, int, list, 'ptr'). Default is bytes.
-        pid : int, optional
-            Process ID for context.
         required : bool, optional
             Forwarded to whichever reader this dispatches to. Default False:
             unreadable memory is reported as zeros/an empty string. Pass True
@@ -1618,29 +1545,29 @@ class Mem(Plugin):
         if actual_fmt is bytes or actual_fmt == "bytes":
             if size is None:
                 raise ValueError("Size required for bytes read.")
-            return (yield from self.read_bytes(addr, size, pid,
+            return (yield from self.read_bytes(addr, size,
                                                required=required))
         elif actual_fmt is str or actual_fmt == "str":
-            return (yield from self.read_str(addr, pid, required=required))
+            return (yield from self.read_str(addr, required=required))
         elif actual_fmt is int or actual_fmt == "int":
             if size == 1:
-                return (yield from self.read_byte(addr, pid,
+                return (yield from self.read_byte(addr,
                                                   required=required))
             if size == 2:
-                return (yield from self.read_word(addr, pid,
+                return (yield from self.read_word(addr,
                                                   required=required))
             if size == 8:
-                return (yield from self.read_long(addr, pid,
+                return (yield from self.read_long(addr,
                                                   required=required))
             if size == 4:
-                return (yield from self.read_int(addr, pid,
+                return (yield from self.read_int(addr,
                                                  required=required))
-            return (yield from self.read_ptr(addr, pid, required=required))
+            return (yield from self.read_ptr(addr, required=required))
         elif actual_fmt == "ptr":
-            return (yield from self.read_ptr(addr, pid, required=required))
+            return (yield from self.read_ptr(addr, required=required))
         elif actual_fmt is list or actual_fmt == "list":
             if size is None:
                 raise ValueError("Count required for list read.")
-            return (yield from self.read_int_array(addr, size, pid,
+            return (yield from self.read_int_array(addr, size,
                                                    required=required))
         raise ValueError(f"Unknown read format: {actual_fmt}")
