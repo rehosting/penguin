@@ -8,6 +8,7 @@ read. The in-guest path is covered by the tests/integration test_target
 netbinds.yaml verifier conditions.
 """
 import importlib.util
+import socket
 import sys
 import types
 from pathlib import Path
@@ -204,3 +205,127 @@ def test_fixed_map_wildcard_bind_bridges_every_seen_ip():
         ("tcp", "192.168.1.1", 22, "dropbear"),
         ("tcp", "127.0.0.1", 22, "dropbear"),
     ])
+
+
+# --- host port availability per protocol -------------------------------------
+#
+# TCP and UDP have separate port spaces on the host, so a TCP service and a
+# UDP service may share a host port number. Two services of the same protocol
+# may not. Both the plugin's own record of claimed ports and the host probe
+# must be protocol-aware.
+
+
+def _port_vpn(mod):
+    vpn = mod.VPN.__new__(mod.VPN)
+    vpn.mapped_ports = set()
+    vpn.has_perms = True
+    return vpn
+
+
+def _held_port(kind):
+    """A socket of the given kind bound to an OS-chosen localhost port."""
+    s = socket.socket(socket.AF_INET, kind)
+    s.bind(("localhost", 0))
+    return s, s.getsockname()[1]
+
+
+@pytest.mark.parametrize("claimed, other", [("tcp", "udp"), ("udp", "tcp")])
+def test_mapped_port_blocks_only_its_own_protocol(claimed, other):
+    mod = _load_vpn_module(f"vpn_plugin_port_mapped_{claimed}")
+    vpn = _port_vpn(mod)
+    # Pick a host port free for both protocols, then record it as ours.
+    s, port = _held_port(socket.SOCK_STREAM)
+    s.close()
+    vpn.mapped_ports.add((claimed, port))
+
+    assert not vpn._is_port_available(port, claimed)
+    assert vpn._is_port_available(port, other)
+
+
+@pytest.mark.parametrize("held, other", [
+    (socket.SOCK_STREAM, "udp"),
+    (socket.SOCK_DGRAM, "tcp"),
+])
+def test_host_probe_uses_the_protocols_socket_type(held, other):
+    """A port held on the host by one protocol is busy for that protocol only."""
+    mod = _load_vpn_module("vpn_plugin_port_probe")
+    vpn = _port_vpn(mod)
+    same = "tcp" if held == socket.SOCK_STREAM else "udp"
+    s, port = _held_port(held)
+    try:
+        assert not vpn._is_port_available(port, same)
+        assert vpn._is_port_available(port, other)
+    finally:
+        s.close()
+
+
+def test_udp_host_conflict_is_detected():
+    """A UDP port in use on the host is not offered to a UDP bridge (the old
+    TCP-only probe missed this) and the search moves past it."""
+    mod = _load_vpn_module("vpn_plugin_port_udp_conflict")
+    vpn = _port_vpn(mod)
+    s, port = _held_port(socket.SOCK_DGRAM)
+    try:
+        assert not vpn._is_port_available(port, "udp")
+        assert vpn._find_free_port(port, "udp") != port
+    finally:
+        s.close()
+
+
+def _mapping_vpn(mod):
+    vpn = _port_vpn(mod)
+    vpn.fixed_maps = {}
+    vpn.exposed_ip = "192.168.100.2"
+    vpn.container_name = None
+    vpn.logger = _Logger()
+    return vpn
+
+
+def test_tcp_and_udp_share_a_host_port():
+    """Same guest port over TCP then UDP: both land on the same host port."""
+    mod = _load_vpn_module("vpn_plugin_port_share")
+    vpn = _mapping_vpn(mod)
+    s, port = _held_port(socket.SOCK_STREAM)
+    s.close()
+
+    tcp_port = vpn.map_bound_socket("tcp", "0.0.0.0", port, "dnsmasq")
+    vpn.mapped_ports.add(("tcp", tcp_port))
+    udp_port = vpn.map_bound_socket("udp", "0.0.0.0", port, "dnsmasq")
+
+    assert tcp_port == port
+    assert udp_port == port
+
+
+@pytest.mark.parametrize("proto", ["tcp", "udp"])
+def test_same_protocol_does_not_share_a_host_port(proto):
+    """A second bind of the same protocol on the same guest port (e.g. on
+    another guest IP) is moved to a different host port."""
+    mod = _load_vpn_module(f"vpn_plugin_port_same_{proto}")
+    vpn = _mapping_vpn(mod)
+    s, port = _held_port(socket.SOCK_STREAM)
+    s.close()
+
+    first = vpn.map_bound_socket(proto, "0.0.0.0", port, "svc")
+    vpn.mapped_ports.add((proto, first))
+    second = vpn.map_bound_socket(proto, "192.168.1.1", port, "svc")
+
+    assert first == port
+    assert second != first
+
+
+def test_fixed_map_may_reuse_a_port_held_by_the_other_protocol():
+    """A user fixed map for UDP on a host port already bridged for TCP is
+    accepted; a second TCP fixed map on it is still refused."""
+    mod = _load_vpn_module("vpn_plugin_port_fixed_share")
+    vpn = _mapping_vpn(mod)
+    s, port = _held_port(socket.SOCK_STREAM)
+    s.close()
+    vpn.fixed_maps = {
+        ("udp", "0.0.0.0", 53): port,
+        ("tcp", "192.168.1.1", 53): port,
+    }
+    vpn.mapped_ports.add(("tcp", port))
+
+    assert vpn.map_bound_socket("udp", "0.0.0.0", 53, "dnsmasq") == port
+    with pytest.raises(RuntimeError, match="not free"):
+        vpn.map_bound_socket("tcp", "192.168.1.1", 53, "dnsmasq")

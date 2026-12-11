@@ -215,7 +215,9 @@ class VPN(Plugin):
         port_maps = self.get_arg("IGLOO_VPN_PORT_MAPS")
         self.seen_ips = set()  # IPs we've seen
         self.wild_ips = set()  # (sock_type, port, procname) tuples
-        self.mapped_ports = set()  # Ports we've mapped
+        # (proto, host_port) pairs we've mapped. Keyed by protocol so a TCP and
+        # a UDP service may share a host port number.
+        self.mapped_ports = set()
         self.active_listeners = set()  # (proto, port)
         # (sock_type, ip, guest_port) -> {procname, ipvn, host_port}; recorded so
         # bridges can be re-established on the same host ports after a snapshot
@@ -516,16 +518,16 @@ class VPN(Plugin):
         reason = ""
         if mapped_host_port := self.fixed_maps.get((sock_type, ip, guest_port), None):
             host_port = mapped_host_port
-            if not self._is_port_available(host_port):
+            if not self._is_port_available(host_port, sock_type):
                 raise RuntimeError(
                     f"User requested to map host port {host_port} but it is not free"
                 )
             reason = "via fixed mapping"
         elif guest_port < 1024 and not self.has_perms:
-            host_port = self._find_free_port(guest_port)
+            host_port = self._find_free_port(guest_port, sock_type)
             reason = f"{guest_port} is privileged and user cannot bind"
-        elif not self._is_port_available(guest_port):
-            host_port = self._find_free_port(guest_port)
+        elif not self._is_port_available(guest_port, sock_type):
+            host_port = self._find_free_port(guest_port, sock_type)
             reason = f"{guest_port} is already in use"
 
         if self.exposed_ip:
@@ -650,7 +652,7 @@ class VPN(Plugin):
         """
         with self.port_map_lock:
             host_port = self.map_bound_socket(sock_type, ip, guest_port, procname)
-            self.mapped_ports.add(host_port)
+            self.mapped_ports.add((sock_type, host_port))
             self.bridges_made[(sock_type, ip, guest_port)] = {
                 "procname": procname, "ipvn": ipvn, "host_port": host_port,
             }
@@ -662,7 +664,7 @@ class VPN(Plugin):
 
         return host_port
 
-    def _find_free_port(self, requested_port: int) -> int:
+    def _find_free_port(self, requested_port: int, sock_type: str = "tcp") -> int:
         '''
         Find a free port on the host, preferring deterministic offsets.
 
@@ -674,6 +676,7 @@ class VPN(Plugin):
 
         Args:
             requested_port (int): Guest port to map from.
+            sock_type (str): Protocol the port must be free for ('tcp' or 'udp').
         Returns:
             int: Free host port.
         '''
@@ -683,7 +686,7 @@ class VPN(Plugin):
         MAX_OFFSET_ATTEMPTS = 66
 
         if requested_port > MAX_PORT:
-            return self._get_random_port()
+            return self._get_random_port(sock_type)
 
         # Outer loop: The "shift" (0, 1, 2...)
         for small_offset in range(MAX_OFFSET_ATTEMPTS):
@@ -706,13 +709,13 @@ class VPN(Plugin):
                 # We use a helper to try and bind.
                 # Check if the port is available for binding.
                 # This ensures the port is free and not currently in use.
-                if self._is_port_available(current_port):
+                if self._is_port_available(current_port, sock_type):
                     return current_port
 
                 current_port += STRIDE
 
         # Fallback: Ask OS for a random ephemeral port
-        return self._get_random_port()
+        return self._get_random_port(sock_type)
 
     @staticmethod
     def _can_bind_privileged() -> bool:
@@ -739,19 +742,28 @@ class VPN(Plugin):
         # If we couldn't bind to ANY of them, we assume we can't
         return False
 
-    def _is_port_available(self, port: int) -> bool:
+    @staticmethod
+    def _socket_kind(sock_type: str) -> int:
+        """Host socket type used to probe a port for the given protocol."""
+        return socket.SOCK_DGRAM if sock_type == "udp" else socket.SOCK_STREAM
+
+    def _is_port_available(self, port: int, sock_type: str = "tcp") -> bool:
         """
-        Check if a port is available for binding.
+        Check if a port is available for binding with the given protocol.
+
+        TCP and UDP have separate port spaces, so a port held by one protocol
+        is still free for the other.
 
         Args:
             port (int): Port to check.
+            sock_type (str): Protocol to check ('tcp' or 'udp').
         Returns:
             bool: True if port is available for binding, False otherwise.
         """
         # First check our mapped ports
-        if port in self.mapped_ports:
+        if (sock_type, port) in self.mapped_ports:
             return False
-        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as sock:
+        with closing(socket.socket(socket.AF_INET, self._socket_kind(sock_type))) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.bind(("localhost", port))
@@ -759,15 +771,17 @@ class VPN(Plugin):
             except OSError:
                 return False
 
-    @staticmethod
-    def _get_random_port() -> int:
+    @classmethod
+    def _get_random_port(cls, sock_type: str = "tcp") -> int:
         """
         Bind to port 0 to let the OS assign an ephemeral port.
 
+        Args:
+            sock_type (str): Protocol to allocate for ('tcp' or 'udp').
         Returns:
             int: The ephemeral port assigned by the OS.
         """
-        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
+        with closing(socket.socket(socket.AF_INET, cls._socket_kind(sock_type))) as s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(("localhost", 0))
             return s.getsockname()[1]
