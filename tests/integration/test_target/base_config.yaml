@@ -93,6 +93,7 @@ patches:
   # put it back here with the driver bump.
   # - ./patches/tests/portal_mem_pressure.yaml
   - ./patches/tests/user_write_faults.yaml
+  - ./patches/tests/kprobe_user_writes.yaml
   # - ./patches/tests/uboot_env_cmp.yaml
 
 
