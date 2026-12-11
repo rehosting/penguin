@@ -24,6 +24,16 @@ plugins:
         type: file_contains
         file: udp_echo_test.txt
         string: "UDP echo successful!"
+      # A UDP service on the httpd's TCP port (8000) is bridged too, answers,
+      # and gets the same host port as the TCP one (rehosting/penguin#513).
+      udp_same_port_echo:
+        type: file_contains
+        file: udp_share_test.txt
+        string: "UDP echo successful!"
+      udp_same_port_host_port:
+        type: file_contains
+        file: vpn_shared_port.txt
+        string: "bridged on same host port"
       # VPN endpoints listing: the httpd (8000) bridge is listed host -> guest.
       vpn_endpoints:
         type: file_contains
@@ -60,20 +70,27 @@ static_files:
     contents: |
       #!/igloo/utils/sh
       # The host-side vpn_test probe needs the guest to (a) bind UDP 4444 so the
-      # bind is detected and the port forwarded, and (b) echo replies back. Bind
+      # bind is detected and the port forwarded, and (b) echo replies back. It
+      # also binds UDP 8000 -- the same port number httpd holds on TCP -- to
+      # check a TCP and a UDP service can share a port end to end. Bind
       # directly with AF_INET/SOCK_DGRAM (no getaddrinfo: it's a heavier code
       # path and resolves nothing for a numeric address) and run in a restart
       # loop -- CPython is occasionally unstable under MIPS emulation and a
       # long-lived server can take a wild-jump SIGSEGV, so each relaunch re-binds
       # (re-triggering bind detection) while the host retries for ~10s.
       /igloo/utils/busybox cat > /tmp/udp_echo.py <<'PY'
+      import select
       import socket
-      s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-      s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-      s.bind(("0.0.0.0", 4444))
+      socks = []
+      for port in (4444, 8000):
+          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          s.bind(("0.0.0.0", port))
+          socks.append(s)
       while True:
-          data, addr = s.recvfrom(65535)
-          s.sendto(b"NETCAT_UDP_ECHO_OK\n", addr)
+          for s in select.select(socks, [], [])[0]:
+              data, addr = s.recvfrom(65535)
+              s.sendto(b"NETCAT_UDP_ECHO_OK\n", addr)
       PY
       while true; do
         /igloo/utils/python3 /tmp/udp_echo.py
