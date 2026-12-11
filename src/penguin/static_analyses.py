@@ -23,7 +23,8 @@ class FileSystemHelper:
     def find_regex(
         target_regex: re.Pattern,
         extract_root: str,
-        ignore: list | tuple | None = None
+        ignore: list | tuple | None = None,
+        prefilter: re.Pattern | None = None,
     ) -> dict:
         """
         Search the filesystem for matches to a regex pattern using ripgrep.
@@ -31,6 +32,10 @@ class FileSystemHelper:
         :param target_regex: Compiled regex pattern to match.
         :param extract_root: Root directory to search.
         :param ignore: Optional list/tuple of matches to ignore.
+        :param prefilter: Optional pattern ripgrep uses to select files, in
+            place of ``target_regex`` (e.g. when ``target_regex`` needs
+            lookaround, which ripgrep lacks). It must match every file that
+            ``target_regex`` matches. The pure-Python fallback ignores it.
         :return: Dict of {match: {"count": int, "files": [str]}}
         """
         results = {}
@@ -39,7 +44,7 @@ class FileSystemHelper:
         elif isinstance(ignore, list):
             ignore = tuple(ignore)
 
-        pattern_str = target_regex.pattern
+        pattern_str = (prefilter or target_regex).pattern
         extract_path_str = str(extract_root)
 
         try:
