@@ -122,3 +122,53 @@ def test_a_read_sends_a_large_queued_write_a_region_at_a_time(tmp_path, igloo_ko
     assert [c.addr for c in writes] == [USER, USER + 4072, USER + 8144]
     assert all(c.size <= 4072 for c in writes) and b"".join(c.data for c in writes) == data
     assert cmds[-1].op == hop.HYPER_OP_READ
+
+
+def test_owned_user_buffer_is_written_directly_in_one_go(tmp_path, igloo_ko_isf):
+    # hyp_file_op memsets its buffer before each call: owned=True.
+    m, _ = _load(tmp_path, igloo_ko_isf)
+    m._deferred = []
+    data = bytes(range(256)) * 400  # 102400 bytes, many regions
+    cmds, n = _drive(m.write_bytes(USER, data, owned=True))
+    assert (cmds, n, m._deferred) == ([], len(data), [])
+    assert m.direct == [(USER, data)]
+
+
+def test_owned_small_user_buffer_is_written_directly(tmp_path, igloo_ko_isf):
+    m, _ = _load(tmp_path, igloo_ko_isf)
+    m._deferred = []
+    cmds, n = _drive(m.write_bytes(USER, b"ab", owned=True))
+    assert (cmds, n, m._deferred) == ([], 2, [])
+    assert m.direct == [(USER, b"ab")]
+
+
+def test_owned_buffer_the_host_cannot_reach_goes_through_the_guest(tmp_path, igloo_ko_isf):
+    # One page not mapped (or, on armel, no user page reachable): the whole
+    # direct write fails once and the buffer goes through the guest.
+    m, hop = _load(tmp_path, igloo_ko_isf)
+    rs = m._rsize
+    data = bytes(range(256)) * 40  # three regions
+    bad = USER + rs
+    tries = []
+
+    def panda_write(cpu, addr, d):
+        tries.append((addr, len(d)))
+        if addr <= bad < addr + len(d):
+            raise ValueError("unmapped")
+        m.direct.append((addr, bytes(d)))
+    m.write_bytes_panda = panda_write
+    cmds, n = _drive(m.write_bytes(USER, data, owned=True))
+    assert n == len(data) and m.direct == []
+    assert tries == [(USER, len(data))]
+    assert all(c.op == hop.HYPER_OP_WRITE for c in cmds)
+    assert b"".join(c.data for c in cmds) == data
+
+
+def test_owned_write_without_host_access_goes_through_the_guest(tmp_path, igloo_ko_isf):
+    # riscv64: try_panda is off, so owned changes nothing.
+    m, hop = _load(tmp_path, igloo_ko_isf)
+    m.try_panda = False
+    data = bytes(range(256)) * 40
+    cmds, n = _drive(m.write_bytes(USER, data, owned=True))
+    assert n == len(data) and m.direct == []
+    assert b"".join(c.data for c in cmds) == data
