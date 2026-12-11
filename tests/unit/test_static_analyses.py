@@ -16,6 +16,9 @@ PseudofilesTailored = dict(
 InterfaceFinder = dict(
     _import_plugin_classes(str(REPO_ROOT / "pyplugins/init/interface_finder.py"))
 )["InterfaceFinder"]
+NetdevsTailored = dict(
+    _import_plugin_classes(str(REPO_ROOT / "pyplugins/init/netdevs.py"))
+)["NetdevsTailored"]
 EnvFinder = dict(
     _import_plugin_classes(str(REPO_ROOT / "pyplugins/init/env_finder.py"))
 )["EnvFinder"]
@@ -403,6 +406,40 @@ class TestInterfaceFinder(unittest.TestCase):
         ("ethtool eth0", {"eth0"}),
         # names that only look odd: collected because the context is a command
         ("ip link set dev adm0 up", {"adm0"}),
+        # tc / bridge: `dev X` later on the line, like ip/route
+        ("tc qdisc add dev eth0 root handle 1: htb default 10", {"eth0"}),
+        ("tc filter add dev eth1 parent 1: protocol ip u32 match ip dst 10.0.0.1/32 flowid 1:10", {"eth1"}),
+        ("bridge link set dev eth7 learning off", {"eth7"}),
+        ("bridge vlan add dev eth2 vid 10 pvid untagged", {"eth2"}),
+        # iw dev, wl -i
+        ("iw dev wlan1 set type monitor", {"wlan1"}),
+        ("iw dev wlan0 interface add mon0 type monitor", {"wlan0"}),
+        ("wl -i eth5 radio on", {"eth5"}),
+        ("wl -i wl0.1 ssid testnet", {"wl0"}),
+        # DHCP clients
+        ("udhcpc -i eth6 -p /var/run/udhcpc.pid", {"eth6"}),
+        ("udhcpc -b -i wan0 -s /etc/udhcpc.script", {"wan0"}),
+        ("udhcpc -i eth1 -p /var/run/udhcpc.pid", {"eth1"}),
+        ("dhclient eth1", {"eth1"}),
+        ("dhclient -v -6 eth2", {"eth2"}),
+        # VLAN/macvlan parent from `ip link add ... link <parent>`
+        ("ip link add link eth0 name eth0.10 type vlan id 10", {"eth0"}),
+        ("ip link add eth3.20 link eth3 type vlan id 20", {"eth3"}),
+        ("ip link add name mv0 link eth4 type macvlan mode bridge", {"eth4"}),
+        # iproute2 abbreviations
+        ("ip a s eth15", {"eth15"}),
+        ("ip addr sh dev eth14", {"eth14"}),
+        ("ip l set eth16 up", {"eth16"}),
+        ("ip -4 a f dev eth13", {"eth13"}),
+        ("ip li set dev wlan3 down", {"wlan3"}),
+        # nvram defaults / ini-style keys
+        ("wan_ifname=eth1", {"eth1"}),
+        ("lan_ifnames=eth0 eth2 wl0", {"eth0", "eth2", "wl0"}),
+        ('nvram set lan_ifnames="eth0 eth3"', {"eth0", "eth3"}),
+        ("wl0_ifname = eth4", {"eth4"}),
+        ("wan_ifnames='eth5'", {"eth5"}),
+        ("lan_ifnames=vlan1 eth1 eth2", {"eth1", "eth2"}),     # vlan1: guest-made
+        ("wan0_ifname=eth0.2", {"eth0"}),                     # dotted: parent
     ]
 
     def test_positive_example_lines(self):
@@ -463,7 +500,6 @@ class TestInterfaceFinder(unittest.TestCase):
         "ifconfig tunl0 down",
         "brctl addbr br0",
         "ip link add br0 type bridge",
-        "ip link add link eth0 name eth0.10 type vlan id 10",
         "vconfig rem eth0.2",
         "brctl delif br0 eth3",
         # bare commands and non-device operands
@@ -503,8 +539,40 @@ class TestInterfaceFinder(unittest.TestCase):
         "vconfig add [interface-name] [vlan_id]",
         "iwpriv usage: iwpriv interface [private-command [private-arguments]]",
         "udhcpc: -i,--interface IFACE  Interface to use (default eth0)",
+        # runtime-created names in the new contexts are still dropped
+        "tc qdisc add dev imq0 root",
+        "tc qdisc add dev ppp0 root handle 1: htb",
+        "bridge link set dev br0 mcast_flood off",
+        "bridge vlan add dev vlan2 vid 2",
+        "iw dev tap0 set type monitor",
+        "wl -i br0 ssid testnet",
+        "udhcpc -i br0 -s /etc/udhcpc.script",
+        "udhcpc -i ppp0",
+        "dhclient tun0",
+        "ip link add link vlan1 name vlan1.5 type vlan id 5",
+        "ip link add br0 type bridge",
+        "ip link add dummy0 type dummy",
+        "ip l add veth0 type veth peer name veth1",
+        "lan_ifname=br0",
+        'lan_ifnames="br0 vlan1 ppp0"',
+        "wan_ifname=pppoe-wan",
+        # non-device operands and unresolved values in the new contexts
+        "iw phy0 info",
+        "iw phy phy0 interface add mon0 type monitor",
+        "iw reg set US",
+        "ip -6 a add fd00::1/64",
+        "ip a add 10.0.0.1/24",
+        "wan_ifname=$WAN_IF",
+        'snprintf(buf, sizeof(buf), "%s_ifname=%s", prefix, name);',
+        "lan_ifnames=",
+        "dhclient -pf /var/run/dhclient.pid",
+        "Usage: wl [-a|i <adapter>] <command> [args]",
+        "udhcpc --interface=IFACE --script=PROG",
         # command names embedded in longer words
         "zip addr list",
+        "etc dev eth9",
+        "nowl -i eth10",
+        "xudhcpc -i eth11",
         "myifconfig eth7 up",
         "chip link set eth8 up",
     ]
@@ -606,7 +674,7 @@ echo 1 > /proc/sys/net/ipv4/ip_forward
         """An `ip `/`route ` in one NUL-terminated string must not pair with a
         `dev X` in a later string."""
         for data in [
-            b"\0ip prio 100\0\0tc class add dev eth7\0",
+            b"\0ip prio 100\0\0class add dev eth7\0",
             b"\0route \0x\0 dev mtd3\0",
             b"\0skip ip \0%s\0\0some text\0 dev cpu0\0",
             b"ip " + b"x" * 200 + b" dev eth9\n",   # too far on one line
@@ -616,6 +684,8 @@ echo 1 > /proc/sys/net/ipv4/ip_forward
         # Within one string it is still found.
         found, _ = self._scan_bytes(b"\0ip addr add 10.0.0.1/24 dev eth6\0")
         self.assertEqual(found, {"eth6"})
+        found, _ = self._scan_bytes(b"\0ip prio 100\0tc class add dev eth7\0")
+        self.assertEqual(found, {"eth7"})
 
     def test_no_match_across_newline(self):
         for text in [
@@ -645,19 +715,20 @@ echo 1 > /proc/sys/net/ipv4/ip_forward
     # gap is visible; a change that starts collecting one fails the test below
     # for that line, which should then move to POSITIVE_LINES.
     NOT_COLLECTED_YET = [
-        ("udhcpc -i eth1 -p /var/run/udhcpc.pid", {"eth1"}),
-        ("udhcpc -b -i wan0 -s /etc/udhcpc.script", {"wan0"}),
         ("dnsmasq --interface=eth1 --dhcp-range=192.168.1.100,192.168.1.200", {"eth1"}),
         ("interface=eth2", {"eth2"}),                      # dnsmasq.conf
         ("interface=wlan0\nbridge=br0\nssid=testnet", {"wlan0"}),  # hostapd.conf
         ("echo 1 > /proc/sys/net/ipv4/conf/eth0/proxy_arp", {"eth0"}),
         ("echo 0 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6", {"eth1"}),
-        ("wan_ifname=eth1", {"eth1"}),                     # nvram-style key=value
-        ("lan_ifnames=eth0 eth2 wl0", {"eth0", "eth2", "wl0"}),
         ("route add default gw 192.168.1.1 eth0", {"eth0"}),
         ("ethtool -s eth1 speed 100 duplex full", {"eth1"}),
-        ("ip link add link eth0 name eth0.10 type vlan id 10", {"eth0"}),
         ("pppd plugin rp-pppoe.so nic-eth1 persist", {"eth1"}),
+        # Left out on purpose: deletion is mostly cleanup of devices the guest
+        # created itself, so a stub for the name would collide with its create.
+        # (`ip link del dev X` is still found by the `dev X` pattern.)
+        ("ip link delete eth2", {"eth2"}),
+        # Bare strings are only collected with the opt-in bare scan.
+        ("\"eth1\"", {"eth1"}),
     ]
 
     def test_not_collected_yet(self):
@@ -665,6 +736,106 @@ echo 1 > /proc/sys/net/ipv4/ip_forward
             with self.subTest(line=line):
                 found, sysfs = self._scan({"etc/config/net": line + "\n"})
                 self.assertFalse(expected & (found | sysfs))
+
+    def test_new_contexts_do_not_cross_lines_or_strings(self):
+        for text in [
+            "udhcpc -i\neth6\n",
+            "udhcpc -b\n-i eth6\n",
+            "wl -i\neth5 radio on\n",
+            "iw dev\nwlan1 set type monitor\n",
+            "dhclient\neth1\n",
+            "tc qdisc add dev\neth0 root\n",
+            "bridge link set dev\neth7\n",
+            "ip link add link\neth1 name x\n",
+            "ip a s\neth15\n",
+            "wan_ifname=\neth0\n",
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(self._commands(text), set())
+        # An nvram list ends at the line end.
+        self.assertEqual(self._commands("lan_ifnames=eth0\neth1 eth2\n"), {"eth0"})
+        for data in [
+            b"\0udhcpc -b\0-i eth3\0",
+            b"\0tc qdisc add\0 dev eth4\0",
+            b"\0wl -i\0eth5\0",
+            b"\0dhclient\0eth6\0",
+        ]:
+            with self.subTest(data=data):
+                self.assertEqual(self._scan_bytes(data), (set(), set()))
+        found, _ = self._scan_bytes(b"\0lan_ifnames=eth0\0eth1\0wan_ifname=eth2\0")
+        self.assertEqual(found, {"eth0", "eth2"})
+
+    # ---- Opt-in bare-name scan (SCAN_BARE_NAMES / netdev_bare_scan) ----
+
+    BARE_BLOB = (
+        b"\x7fELF\0\0junk\0eth1\0eth2\0ra0\0"   # adjacent NUL-terminated strings
+        b"%s: ioctl failed\0rai0\0wifi0\0adm0\0"
+        b'cfg = "enp3s0"; alt = \'eno1\'\0'
+    )
+    BARE_EXPECTED = {"eth1", "eth2", "ra0", "rai0", "wifi0", "adm0", "enp3s0", "eno1"}
+
+    # Delimited strings the bare scan must still ignore.
+    BARE_NEGATIVE = (
+        b"\0br0\0br-lan\0vlan1\0ppp0\0tun0\0tap0\0bond0\0wg0\0"  # runtime-created
+        b"\0wl0\0wlan0\0usb0\0"            # not a hardware-driver prefix in the hybrid
+        b"\0eth0_\0eth0-\0eth0.5\0eth0:1\0"   # trailing _/-, VLAN, alias
+        b"\0eth1234\0eth\0eth%d\0"             # too many digits, no digit, format
+        b"\0partition0\0sda1\0mtd0\0mmcblk0\0"  # storage names
+        b"\0eth\n3\0\0eth4\nx\0"               # across a newline
+        b"\0xeth5\0eth6x\0"                      # not the whole string
+        b"use eth7 for wan\n"                     # whitespace-delimited prose
+    )
+
+    def _bare(self, data, options=None, attr=None):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "bin").mkdir()
+            Path(tmpdir, "bin", "netd").write_bytes(data)
+            plugin = make_plugin(InterfaceFinder, tmpdir)
+            if options is not None:
+                plugin.ctx.options.update(options)
+            if attr is not None:
+                plugin.SCAN_BARE_NAMES = attr
+            result = plugin.interfaces or {}
+        return set(result.get("strings", [])), set(result.get("commands", []))
+
+    def test_bare_scan_off_by_default(self):
+        self.assertFalse(InterfaceFinder.SCAN_BARE_NAMES)
+        strings, commands = self._bare(self.BARE_BLOB)
+        self.assertEqual((strings, commands), (set(), set()))
+        for off in [False, "false", "0", 0]:
+            with self.subTest(off=off):
+                self.assertEqual(self._bare(self.BARE_BLOB, {"netdev_bare_scan": off})[0], set())
+
+    def test_bare_scan_on(self):
+        for kwargs in [{"options": {"netdev_bare_scan": True}},
+                       {"options": {"netdev_bare_scan": "true"}},
+                       {"attr": True}]:
+            with self.subTest(**kwargs):
+                strings, commands = self._bare(self.BARE_BLOB, **kwargs)
+                self.assertEqual(strings, self.BARE_EXPECTED)
+                self.assertEqual(commands, set())
+        # The option overrides the class attribute.
+        self.assertEqual(self._bare(self.BARE_BLOB, {"netdev_bare_scan": False}, attr=True)[0], set())
+
+    def test_bare_scan_filters(self):
+        strings, _ = self._bare(self.BARE_NEGATIVE, {"netdev_bare_scan": True})
+        self.assertEqual(strings, set())
+
+    def test_bare_scan_quoted_config_value(self):
+        strings, _ = self._bare(b'option device "eth3"\nport=\'adm1\'\nname="br0"\n',
+                                {"netdev_bare_scan": True})
+        self.assertEqual(strings, {"eth3", "adm1"})
+
+    def test_bare_scan_feeds_netdevs_patch(self):
+        """NetdevsTailored merges every source, so bare names reach the config."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "netd").write_bytes(b"\0adm0\0")
+            Path(tmpdir, "rc").write_text("ifconfig eth1 up\n")
+            finder = make_plugin(InterfaceFinder, tmpdir)
+            finder.ctx.options["netdev_bare_scan"] = True
+            tailored = NetdevsTailored.__new__(NetdevsTailored)
+            tailored.plugins = types.SimpleNamespace(InterfaceFinder=finder)
+            self.assertEqual(tailored.patch(finder.ctx), {"netdevs": ["adm0", "eth1"]})
 
 
 class TestEnvFinder(unittest.TestCase):
