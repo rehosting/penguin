@@ -2,6 +2,7 @@
 Unit tests for penguin.compose — pure logic only, no QEMU required.
 """
 import os
+import signal
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -383,9 +384,9 @@ class TestComposeOutputDirs(unittest.TestCase):
             if extra:
                 f.write(extra)
 
-    def _run_compose(self, output=None, force=False):
-        with patch("penguin.compose._run_device", return_value={"nopanic": 1}):
-            run_compose(
+    def _run_compose(self, output=None, force=False, end_reason="guest_exit"):
+        with patch("penguin.compose._run_device", return_value=({"nopanic": 1}, end_reason)):
+            return run_compose(
                 self.compose_path,
                 output,
                 timeout=1,
@@ -444,6 +445,11 @@ output:
         self.assertTrue(os.path.isfile(os.path.join(output, "compose_summary.yaml")))
         self.assertFalse(os.path.exists(marker))
 
+    def test_returns_each_devices_end_reason(self):
+        self._write_compose()
+        self.assertEqual(self._run_compose(end_reason="sigterm"),
+                         {"router": "sigterm", "client": "sigterm"})
+
     def test_utils_resolve_base_dir_uses_latest(self):
         self._write_compose()
         self._run_compose()
@@ -470,13 +476,81 @@ output:
 
 class TestComposeCli(unittest.TestCase):
     def setUp(self):
+        from penguin.manager import GracefulStop
         self.tmpdir = tempfile.mkdtemp()
         self.router_dir = _make_project_dir(self.tmpdir, "router")
         self.client_dir = _make_project_dir(self.tmpdir, "client")
+        # A fresh stop state, and no real signal handlers in the test process.
+        self.stop = GracefulStop()
+        self.stop.install = lambda: True
+        p = patch("penguin.__main__.GRACEFUL_STOP", self.stop)
+        p.start()
+        self.addCleanup(p.stop)
 
     def tearDown(self):
         import shutil
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _compose_run_status(self, run_compose_effect):
+        """Exit status of `penguin compose run` when run_compose does this."""
+        from click.testing import CliRunner
+        from penguin.__main__ import cli
+
+        compose_project = os.path.join(self.tmpdir, "compose_project")
+        os.makedirs(compose_project, exist_ok=True)
+        with open(os.path.join(compose_project, "compose.yaml"), "w") as f:
+            f.write("version: 1\n")
+        with patch("penguin.__main__._startup_checks"), \
+                patch("penguin.__main__.run_compose", side_effect=run_compose_effect):
+            result = CliRunner().invoke(cli, ["compose", "run", compose_project])
+        return result.exit_code
+
+    def test_compose_run_exits_0_when_every_device_ended_by_itself(self):
+        status = self._compose_run_status(
+            lambda *a, **kw: {"router": "timeout", "client": "guest_exit"})
+        self.assertEqual(status, 0)
+
+    def test_compose_run_exits_like_penguin_run_when_stopped(self):
+        # Like `penguin run`: 143 for SIGTERM (also with the results written),
+        # 130 for Ctrl+C, and the first stop signal counts.
+        for received, code in [([signal.SIGTERM], 143),
+                               ([signal.SIGUSR1], 143),
+                               ([signal.SIGINT], 130),
+                               ([signal.SIGTERM, signal.SIGINT], 143)]:
+            with self.subTest(received=received):
+                self.stop.stop_signal = None
+
+                def stopped(*a, **kw):
+                    for sig in received:
+                        self.stop.stop_signal = self.stop.stop_signal or sig
+                    return {"router": "sigterm", "client": "sigterm"}
+                self.assertEqual(self._compose_run_status(stopped), code)
+
+    def test_compose_run_exits_143_when_one_device_was_stopped_directly(self):
+        # A stop signal sent to one emulation process (not to penguin) is
+        # known from that device's end_reason.
+        status = self._compose_run_status(
+            lambda *a, **kw: {"router": "timeout", "client": "sigusr1"})
+        self.assertEqual(status, 143)
+
+    def test_compose_run_exits_130_on_ctrl_c_with_nothing_running(self):
+        def interrupted(*a, **kw):
+            raise KeyboardInterrupt
+        self.assertEqual(self._compose_run_status(interrupted), 130)
+
+    def test_compose_shortcut_exits_143_when_stopped(self):
+        from click.testing import CliRunner
+        from penguin.__main__ import cli
+
+        def stopped(*a, **kw):
+            self.stop.stop_signal = signal.SIGTERM
+            return {"router": "sigterm", "client": "sigterm"}
+        compose_path = os.path.join(self.tmpdir, "compose.yaml")
+        with patch("penguin.__main__._startup_checks"), \
+                patch("penguin.__main__.scaffold_compose", return_value=compose_path), \
+                patch("penguin.__main__.run_compose", side_effect=stopped):
+            result = CliRunner().invoke(cli, ["compose", self.router_dir, self.client_dir])
+        self.assertEqual(result.exit_code, 143, result.output)
 
     def test_single_project_dir_is_rejected(self):
         from click.testing import CliRunner
