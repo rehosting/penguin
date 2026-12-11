@@ -224,9 +224,12 @@ class Mem(Plugin):
             fails there, the result reaches the host only when the queue is
             sent while the handler is still running: by a read of guest
             memory, by :meth:`flush_deferred` (which returns the refused byte
-            count), or before the handler's next guest op (a warning). The
-            write that ends the call (``HYPER_OP_WRITE_LAST``) gets no reply;
-            on a direct trampoline the guest caller sees -EFAULT. Pass
+            count), or before the handler's next guest op (a warning); all
+            of these count it in ``deferred_write_failures``. The write that
+            ends the call (``HYPER_OP_WRITE_LAST``) gets no reply; once
+            igloo_driver#123 is in, a direct trampoline returns -EFAULT to
+            the guest caller for it. kprobe handlers never defer (they
+            run in probe context), so there every write's count is real. Pass
             ``verify=True`` to write immediately and get the real count.
         """
         if isinstance(addr, Ptr):
