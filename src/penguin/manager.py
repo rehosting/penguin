@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 from penguin import getColoredLogger
-from .common import yaml, CoreLoader
+from .common import yaml, CoreLoader, END_REASON_FILE, SIGUSR1_DEPRECATED
 from .run_summary import load_crash_records, scan_console
 
 logger = getColoredLogger("penguin.manager.calculate_score")
@@ -200,6 +200,28 @@ def _kill_group(pid: int) -> bool:
 #: installs handlers that keep a stop request until QEMU is up, then unblocks.
 CHILD_DEFERRED_SIGNALS = frozenset({signal.SIGTERM, signal.SIGUSR1})
 
+#: Exit status of ``penguin run`` for a run stopped by a signal, the usual
+#: 128 + signal number. SIGUSR1 is a deprecated alias for SIGTERM.
+STOP_EXIT_CODES = {
+    "sigterm": 128 + signal.SIGTERM,
+    "sigusr1": 128 + signal.SIGTERM,
+    "sigint": 128 + signal.SIGINT,
+}
+
+
+def stop_exit_code(end_reason) -> int | None:
+    """The exit status for a run that ended this way, or None for 0."""
+    return STOP_EXIT_CODES.get(end_reason)
+
+
+def read_end_reason(out_dir: str) -> str | None:
+    """Read the end reason the emulation process recorded, if any."""
+    try:
+        with open(os.path.join(out_dir, END_REASON_FILE)) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
 
 class GracefulStop:
     """
@@ -226,6 +248,13 @@ class GracefulStop:
       process finish; SIGINT interrupts it as usual.
     - A second Ctrl+C SIGKILLs every running child's process group. A repeated
       SIGTERM does not escalate.
+    - SIGUSR1 is a deprecated alias for SIGTERM: it does the same, and logs a
+      warning. (It used to go to the emulation process, where it works only
+      under TCG: under KVM QEMU uses SIGUSR1 itself.)
+
+    The first stop signal is kept in :attr:`stop_signal`; :attr:`exit_code`
+    is the status ``penguin run`` exits with afterwards (143 for SIGTERM and
+    SIGUSR1, 130 for Ctrl+C), also when the results were written.
 
     Children registered after the stop request get SIGTERM straight away, and
     :meth:`check_not_stopped` keeps new ones from starting. Start children
@@ -243,21 +272,39 @@ class GracefulStop:
         self._children: set = set()
         self._spawning = 0
         self.requested = False
+        self.stop_signal = None
         self._sigints = 0
         self._started = False
         self.installed = False
 
     def install(self) -> bool:
-        """Install the SIGTERM and SIGINT handlers. Must be called from the main thread."""
+        """Install the SIGTERM, SIGINT and SIGUSR1 handlers. Must be called from the main thread."""
         try:
-            signal.signal(signal.SIGTERM, self._handler)
-            signal.signal(signal.SIGINT, self._handler)
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1):
+                signal.signal(sig, self._handler)
         except ValueError:
             return self.installed
         self.installed = True
         return True
 
+    @property
+    def exit_code(self) -> int | None:
+        """128 + the signal for a stopped run (SIGUSR1 counts as SIGTERM), else None."""
+        if self.stop_signal is None:
+            return None
+        return stop_exit_code(signal.Signals(self.stop_signal).name.lower())
+
     def _handler(self, signum, frame) -> None:
+        if self.stop_signal is None:
+            self.stop_signal = signum
+        try:
+            self._handle(signum)
+        finally:
+            if signum == signal.SIGUSR1:
+                # After the children were told (or the exit was raised).
+                self.logger.warning(SIGUSR1_DEPRECATED)
+
+    def _handle(self, signum) -> None:
         # Signals first, logging after: a log write that is interrupted or
         # fails must not keep the children from being told.
         with self._lock:
@@ -293,10 +340,11 @@ class GracefulStop:
                     f"{signal.Signals(signum).name} received while an emulation is starting; it will be "
                     "stopped gracefully once started")
             return
+        name = signal.Signals(signum).name
         if not started:
-            self.logger.warning("SIGTERM received before the emulation started; exiting")
+            self.logger.warning(f"{name} received before the emulation started; exiting")
             raise SystemExit(128 + signal.SIGTERM)
-        self.logger.warning("SIGTERM received after the emulation ended; finishing up")
+        self.logger.warning(f"{name} received after the emulation ended; finishing up")
 
     def check_not_stopped(self) -> None:
         """Raise if a stop was requested, so no new emulation starts."""
@@ -374,9 +422,13 @@ class PandaRunner:
         verbose: bool = False,
         resolved_kernel: str | None = None,
         extra_env: dict | None = None,
-    ) -> None:
+    ) -> str:
         """
         Run the penguin emulation experiment in a subprocess.
+
+        Returns how the emulation ended (see ``end_reason`` in
+        :mod:`penguin.run_summary`), also kept in :attr:`end_reason` when the
+        run raises.
 
         :param conf_yaml: Path to configuration YAML file.
         :type conf_yaml: str
@@ -397,6 +449,7 @@ class PandaRunner:
 
         :raises RuntimeError: If the run was not successful.
         """
+        self.end_reason = None
         # If init or timeout are set they override config
         # penguin_run will run panda directly which might exit (or crash/hang)
         # and definitely will close stdout/stderr which will break subsequent
@@ -472,7 +525,12 @@ class PandaRunner:
         # covers other callers that run on the main thread.
         GRACEFUL_STOP.install()
         GRACEFUL_STOP.check_not_stopped()
+        # The emulation process records why it ended here; drop one left by an
+        # earlier run into the same directory.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(out_dir, END_REASON_FILE))
         p = None
+        backstop = False
         try:
             # Without stdout argument, the output will be printed to the console - great
             p = GRACEFUL_STOP.spawn(cmd, env=popen_env)
@@ -481,6 +539,7 @@ class PandaRunner:
             except subprocess.TimeoutExpired:
                 self.logger.warning(
                     f"{conf_yaml} still running {timeout_s} s after start; stopping it gracefully")
+                backstop = True
                 _signal_pid(p.pid, signal.SIGTERM)
                 try:
                     p.wait(timeout=kill_after_s)
@@ -495,6 +554,8 @@ class PandaRunner:
 
         elapsed = time.time() - start
         self.logger.info(f"Emulation finishes after {elapsed:.02f} seconds with return code {p.returncode if p else 'N/A'} for {conf_yaml}")
+        self.end_reason = self._end_reason(out_dir, backstop)
+        self.logger.info(f"Emulation end reason: {self.end_reason}")
 
         ran_file = os.path.join(out_dir, ".ran")
         if not os.path.isfile(ran_file):
@@ -502,3 +563,17 @@ class PandaRunner:
             raise RuntimeError(
                 f"Missing {out_dir}/.ran after run with config={conf_yaml} proj_dir={proj_dir}"
             )
+        return self.end_reason
+
+    @staticmethod
+    def _end_reason(out_dir: str, backstop: bool) -> str:
+        """How the emulation ended. What this process did comes first (it
+        signalled the child, which then cannot tell why QEMU shut down), then
+        what the emulation process recorded (a plugin error, its timeout, a
+        stop signal sent to it directly, a plugin's shutdown request); with
+        none of those, the emulation ended by itself."""
+        if GRACEFUL_STOP.stop_signal is not None:
+            return signal.Signals(GRACEFUL_STOP.stop_signal).name.lower()
+        if backstop:
+            return "timeout_backstop"
+        return read_end_reason(out_dir) or "guest_exit"

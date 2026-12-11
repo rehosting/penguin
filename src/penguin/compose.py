@@ -562,7 +562,7 @@ def _run_device(
 
     run_start = time.time()
     try:
-        PandaRunner().run(
+        end_reason = PandaRunner().run(
             derived_config_path,
             device.proj_dir,
             device_out_dir,
@@ -595,6 +595,7 @@ def _run_device(
             # compose always writes a per-device console.log, so say so.
             write_run_summary(
                 device_out_dir, scores, wallclock_s=wallclock_s, have_console=True,
+                end_reason=end_reason,
             )
         except Exception as e:
             logger.warning(f"Device '{device.name}': failed to write summary.json: {e}")

@@ -6,6 +6,7 @@ is left, so a plugin finishing does not cut off another plugin's work in progres
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -68,6 +69,15 @@ def test_the_first_request_wins(manager):
     manager.request_shutdown("test", "first")
     manager.request_shutdown("test", "second")
     assert ended_after(manager, 5) == 1
+
+
+def test_the_requester_is_recorded(manager):
+    # The core plugin reports the run's end reason as "plugin_request".
+    assert manager.shutdown_requested_by is None
+    manager.request_shutdown(SimpleNamespace(name="verifier"), "all tests passed")
+    manager.request_shutdown("other", "later")
+    assert manager.shutdown_requested_by == "verifier"
+    ended_after(manager, 5)
 
 
 def load_fetch_web(tmp_path, manager, fetch, **args):

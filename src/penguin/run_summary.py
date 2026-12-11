@@ -11,7 +11,7 @@ module reads the artifacts that already exist — it never recomputes them —
 and writes one digest that humans triaging a run and outer loops
 (explore / CI / escalation) can parse without re-opening everything.
 
-Schema (``schema_version`` 2)
+Schema (``schema_version`` 3)
 -----------------------------
 
 - ``score`` (float): total score, the sum of the ``scores`` values (same
@@ -53,6 +53,22 @@ Schema (``schema_version`` 2)
   ``nopanic`` score is 0 for either a panic or an init exit.
 - ``wallclock_s`` (float|null): wallclock duration of the emulation run,
   measured by the caller; ``null`` if unknown.
+- ``end_reason`` (str|null): how the emulation ended (added in schema 3):
+
+  - ``"timeout"``: ``core.timeout`` (or ``--timeout``) ran out.
+  - ``"timeout_backstop"``: the run was still going 120 s after its timeout,
+    so ``penguin run`` stopped it with a SIGTERM.
+  - ``"plugin_request"``: a plugin ended the run (``plugins.request_shutdown``,
+    e.g. the verifier once all tests passed, or ``fetch_web`` when done).
+  - ``"plugin_error"``: a plugin callback raised, which stops the emulation.
+  - ``"guest_exit"``: nothing penguin knows of asked it to stop: the guest
+    powered off or rebooted, or the emulator stopped by itself.
+  - ``"sigterm"``: stopped by SIGTERM (``penguin down``, ``docker stop``,
+    ``kill``).
+  - ``"sigint"``: stopped by Ctrl+C.
+  - ``"sigusr1"``: stopped by SIGUSR1, the deprecated alias for SIGTERM.
+
+  ``null`` if the caller did not say.
 - ``suggest`` (list): remediation suggestions. Always present (stable key
   for consumers); currently always empty, populated as suggestion/escalation
   work lands.
@@ -87,7 +103,7 @@ from .common import yaml
 logger = getColoredLogger("penguin.run_summary")
 
 SUMMARY_FILE = "summary.json"
-SUMMARY_SCHEMA_VERSION = 2
+SUMMARY_SCHEMA_VERSION = 3
 
 
 def _load_yaml(path):
@@ -263,6 +279,7 @@ def build_run_summary(
     scores: dict[str, int],
     wallclock_s: float | None = None,
     have_console: bool | None = None,
+    end_reason: str | None = None,
 ) -> dict:
     """
     Aggregate a completed run's artifacts into the summary dict.
@@ -276,6 +293,8 @@ def build_run_summary(
         ``have_console=False`` that happens to have a stale ``console.log``
         reports ``panic: false`` for a check that never ran. ``None`` means
         "unknown" and falls back to the console log's presence.
+    :param end_reason: How the emulation ended, as returned by
+        :meth:`penguin.manager.PandaRunner.run`; ``None`` if unknown.
     :return: The summary dict (see module docstring for the schema).
     """
     panic, init_exit = _console_state(result_dir, scores, have_console)
@@ -290,6 +309,7 @@ def build_run_summary(
         "panic": panic,
         "init_exit": init_exit,
         "wallclock_s": round(wallclock_s, 3) if wallclock_s is not None else None,
+        "end_reason": end_reason,
         "suggest": [],
     }
 
@@ -299,12 +319,14 @@ def write_run_summary(
     scores: dict[str, int],
     wallclock_s: float | None = None,
     have_console: bool | None = None,
+    end_reason: str | None = None,
 ) -> str:
     """
     Build and write ``summary.json`` into ``result_dir``. Returns its path.
     """
     summary = build_run_summary(
-        result_dir, scores, wallclock_s=wallclock_s, have_console=have_console
+        result_dir, scores, wallclock_s=wallclock_s, have_console=have_console,
+        end_reason=end_reason,
     )
     path = os.path.join(result_dir, SUMMARY_FILE)
     with open(path, "w") as f:
