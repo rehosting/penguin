@@ -115,7 +115,10 @@ def test_sigterm_after_the_emulation_lets_scoring_finish(monkeypatch):
 
 def test_sigusr1_does_what_sigterm_does_and_warns(monkeypatch, caplog):
     stop, sent = _stop(monkeypatch)
-    monkeypatch.setattr(stop.logger, "propagate", True)
+    # Attach caplog to this logger itself: a parent penguin logger that an
+    # earlier test configured may not propagate to the root.
+    monkeypatch.setattr(stop.logger, "handlers", [*stop.logger.handlers, caplog.handler])
+    monkeypatch.setattr(stop.logger, "level", logging.NOTSET)
     stop.register(SimpleNamespace(pid=42))
     with caplog.at_level(logging.WARNING):
         stop._handler(signal.SIGUSR1, None)
@@ -496,7 +499,9 @@ def test_core_records_a_timeout_as_the_end_reason(initialised_core, tmp_path):
 
 def test_core_records_sigusr1_and_warns_it_is_deprecated(initialised_core, tmp_path, caplog, monkeypatch):
     t = initialised_core
-    monkeypatch.setattr(t.core.logger, "propagate", True)
+    # see test_sigusr1_does_what_sigterm_does_and_warns
+    monkeypatch.setattr(t.core.logger, "handlers", [*t.core.logger.handlers, caplog.handler])
+    monkeypatch.setattr(t.core.logger, "level", logging.NOTSET)
     t.stop.machine_up(lambda: t.ended.append(True))
     with caplog.at_level(logging.WARNING):
         t.core.graceful_shutdown(signal.SIGUSR1, None)
