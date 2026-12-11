@@ -201,7 +201,13 @@ class KFFI(Plugin):
         # Register trampoline hit hypercall handler
         from hyper.consts import igloo_hypercall_constants as iconsts
         self.portal = plugins.portal
-        self._on_tramp_hit_hypercall = self.portal.wrap(self._on_tramp_hit_hypercall)
+        # A trampoline can be hit in atomic context (timers, softirqs,
+        # under a spinlock, from a kprobe, and always on arches without
+        # direct trampolines), where a user write that needs a page fault
+        # fails. Don't queue user writes, so write_bytes returns each
+        # write's real result.
+        self._on_tramp_hit_hypercall = self.portal.wrap(
+            self._on_tramp_hit_hypercall, defer_user_writes=False)
         plugins.hypercall.hypercall(iconsts.IGLOO_HYP_TRAMP_HIT)(
             self._on_tramp_hit_hypercall)
 
