@@ -750,3 +750,17 @@ def test_an_error_noting_a_refusal_does_not_strand_the_queue(tmp_path, igloo_ko_
     assert w() is None
     assert sent[-1] == (hop.HYPER_OP_WRITE, USER, b"ab")
 
+
+KFFI = str(REPO_ROOT / "pyplugins" / "apis" / "kffi.py")
+
+
+def test_kffi_trampoline_handler_is_wrapped_without_deferral(tmp_path, igloo_ko_isf):
+    # A trampoline can be hit in atomic context, like a kprobe.
+    lp = load_pyplugin(KFFI, outdir=tmp_path / "kffi", real_isf=igloo_ko_isf, call_init=False)
+    # The lazy trampoline setup imports hyper.consts; loading a plugin that
+    # imports it at module level has the harness build it.
+    load_pyplugin(KPROBES, outdir=tmp_path / "kp", real_isf=igloo_ko_isf, call_init=False)
+    lp.plugin.tramp_init = False
+    lp.plugin._KFFI__init_tramp_functionality()
+    assert [kw for name, _, kw in lp.calls if name == "plugins.portal.wrap"] == [
+        {"defer_user_writes": False}]

@@ -534,7 +534,8 @@ class Portal(Plugin):
         - `f` (Callable): Function to wrap.
         - `defer_user_writes` (bool): queue the handler's user-memory writes
           and send the last one as HYPER_OP_WRITE_LAST (default). Pass False
-          for handlers the guest can run in atomic context (kprobes), where a user write that needs a page fault fails:
+          for handlers the guest can run in atomic context (kprobes, kffi
+          trampolines), where a user write that needs a page fault fails:
           unqueued, each write gets its real result.
 
         **Returns:**
