@@ -1,0 +1,153 @@
+"""
+Portal ops issued from a kprobe handler (a probe-context, "atomic" call).
+
+The guest can't sleep in a kprobe handler, so the driver runs only the portal
+ops that never sleep there and refuses the rest, answering
+HYPER_RESP_WOULDBLOCK to a host that asks for it. This test issues, from one
+entry kprobe on do_filp_open scoped to the actor's comm:
+
+* each op that runs in probe context, and checks it returned real data:
+  OSI_PROC (current and pid 1), READ_PROCARGS/ARGV and READ_PROCENV for
+  current, LOOKUP_NETDEV and GET_NETDEV_STATE for lo,
+  SET_PORTALCALL_FASTPATH and SET_SCOPE_ENABLED (each set to the value it
+  already has), COPY_BUF_GUEST and TRAMP_GENERATE;
+* two ops that must be refused there, and checks that they were refused with
+  WOULDBLOCK (counted by the portal plugin), not run: READ_PROCARGS for
+  another task (pid 1), and OSI_PROC_EXE.
+
+It needs a driver with HYPER_RESP_WOULDBLOCK (igloo_driver#131 and its
+follow-up); with an older one it reports that and fails. Run it by name:
+``test.py -t probe_context_ops.yaml``.
+"""
+
+from os.path import join
+
+from penguin import Plugin, plugins
+from hyper.consts import HYPER_OP as hop
+from hyper.portal import PortalCmd
+
+ACTOR = "po_actor"
+TRIGGER_PATH = "/probe_ops_trigger"
+
+
+class ProbeOpsTest(Plugin):
+    def __init__(self):
+        self.outdir = self.get_arg("outdir")
+        self.results = {}   # name -> (ok, detail)
+        self.done = False
+        self.supported = getattr(hop, "HYPER_RESP_WOULDBLOCK", None) is not None
+        plugins.kprobes.kprobe(
+            symbol="do_filp_open", on_enter=True, process_filter=ACTOR,
+        )(self.on_open)
+
+    def _check(self, name, ok, detail=""):
+        self.results[name] = (bool(ok), detail)
+        self.logger.info(f"probe_ops: {name}: {'ok' if ok else 'FAILED'} {detail}")
+
+    def _refused(self):
+        return getattr(plugins.portal, "wouldblock_refusals", 0)
+
+    def _expect_ran(self, name, before, ok, detail=""):
+        # The op must have run: real data, and no refusal counted.
+        refused = self._refused() - before
+        self._check(name, ok and refused == 0, f"{detail} refused={refused}")
+
+    def on_open(self, pt_regs):
+        if self.done:
+            return
+        name = yield from self._read_filp_path(pt_regs)
+        if not name or TRIGGER_PATH not in name:
+            return
+        self.done = True
+
+        b = self._refused()
+        proc = yield from plugins.osi.get_proc()
+        self._expect_ran("osi_proc_current", b, proc is not None and proc.pid > 0
+                         and ACTOR in (proc.name or ""),
+                         f"name={getattr(proc, 'name', None)!r}")
+
+        b = self._refused()
+        proc1 = yield from plugins.osi.get_proc(1)
+        self._expect_ran("osi_proc_pid1", b, proc1 is not None and proc1.pid == 1)
+
+        b = self._refused()
+        raw = yield PortalCmd(hop.HYPER_OP_READ_PROCARGS)
+        self._expect_ran("read_procargs_current", b, raw and b"busybox" in raw,
+                         f"raw={raw[:60] if raw else raw!r}")
+
+        if getattr(hop, "HYPER_OP_READ_PROCARGV", None) is not None:
+            b = self._refused()
+            raw = yield PortalCmd(hop.HYPER_OP_READ_PROCARGV, addr=0)
+            self._expect_ran("read_procargv_current", b, raw and b"busybox\0" in raw,
+                             f"raw={raw[:60] if raw else raw!r}")
+
+        b = self._refused()
+        raw = yield PortalCmd(hop.HYPER_OP_READ_PROCENV)
+        self._expect_ran("read_procenv_current", b, raw and b"PROBE_OPS_ENV=1" in raw,
+                         f"len={len(raw) if raw else raw}")
+
+        b = self._refused()
+        ptr = yield from plugins.netdevs.lookup_netdev("lo")
+        self._expect_ran("lookup_netdev", b, bool(ptr), f"ptr={ptr}")
+
+        b = self._refused()
+        buf = b"lo\0"
+        state = yield PortalCmd(hop.HYPER_OP_GET_NETDEV_STATE, 0, len(buf), None, buf)
+        self._expect_ran("get_netdev_state", b, state is not None, f"state={state}")
+
+        # Global switches: set each to the value it already has.
+        b = self._refused()
+        fast = yield from plugins.kffi.call("portalcall_fastpath_is_enabled")
+        ok = yield PortalCmd(hop.HYPER_OP_SET_PORTALCALL_FASTPATH, addr=1 if fast else 0)
+        self._expect_ran("set_portalcall_fastpath", b, fast is not None, f"value={fast} reply={ok}")
+
+        b = self._refused()
+        scope_on = bool(getattr(getattr(plugins, "scope", None), "_enable_sent", False))
+        yield PortalCmd(hop.HYPER_OP_SET_SCOPE_ENABLED, addr=1 if scope_on else 0)
+        self._expect_ran("set_scope_enabled", b, True, f"value={scope_on}")
+
+        b = self._refused()
+        addr = yield from plugins.mem.copy_buf_guest(b"probe-ops-copy\0")
+        back = None
+        if addr:
+            back = yield from plugins.mem.read_bytes(addr, 15)
+        self._expect_ran("copy_buf_guest", b, back == b"probe-ops-copy\0", f"addr={addr:#x}" if addr else "addr=0")
+
+        b = self._refused()
+        tramp = yield from plugins.kffi.generate_trampoline()
+        self._expect_ran("tramp_generate", b, tramp and tramp["status"] == 0 and tramp["tramp_addr"],
+                         f"{tramp}")
+
+        # Must be refused here, with WOULDBLOCK.
+        b = self._refused()
+        raw = yield PortalCmd(hop.HYPER_OP_READ_PROCARGS, pid=1)
+        self._check("refused_read_procargs_pid1", raw is None and self._refused() - b == 1,
+                    f"raw={raw!r} refused={self._refused() - b}")
+
+        b = self._refused()
+        exe = yield from plugins.osi.get_proc_exe()
+        # get_proc_exe turns a failure into "[???]".
+        self._check("refused_osi_proc_exe", exe in (None, "[???]") and self._refused() - b == 1,
+                    f"exe={exe!r} refused={self._refused() - b}")
+
+    def _read_filp_path(self, pt_regs):
+        # do_filp_open(int dfd, struct filename *pathname, ...) -> arg index 1.
+        ptr = pt_regs.get_args(5)[1]
+        if not ptr:
+            return None
+        sf = yield from plugins.kffi.read_type(ptr, "struct filename")
+        if sf is None:
+            return None
+        return (yield from plugins.mem.read_str(sf.name.address))
+
+    def uninit(self):
+        with open(join(self.outdir, "probe_ops_test.txt"), "w") as f:
+            if not self.supported:
+                f.write("driver has no HYPER_RESP_WOULDBLOCK: not supported\n")
+            if not self.done:
+                f.write("trigger never seen\n")
+            for name, (ok, detail) in self.results.items():
+                f.write(f"{name}: {'PASSED' if ok else 'FAILED'} {detail}\n")
+            all_ok = (self.supported and self.done and len(self.results) >= 12
+                      and all(ok for ok, _ in self.results.values()))
+            f.write("probe ops test passed\n" if all_ok else "probe ops test FAILED\n")
