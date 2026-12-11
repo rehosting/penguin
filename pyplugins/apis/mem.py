@@ -228,8 +228,9 @@ class Mem(Plugin):
             of these count it in ``deferred_write_failures``. The write that
             ends the call (``HYPER_OP_WRITE_LAST``) gets no reply; once
             igloo_driver#123 is in, a direct trampoline returns -EFAULT to
-            the guest caller for it. kprobe handlers never defer (they
-            run in probe context), so there every write's count is real. Pass
+            the guest caller for it. kprobe and kffi trampoline handlers
+            never defer (they can run in atomic context), so there every
+            write's count is real. Pass
             ``verify=True`` to write immediately and get the real count.
         """
         if isinstance(addr, Ptr):
