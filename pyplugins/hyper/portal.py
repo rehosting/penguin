@@ -216,6 +216,14 @@ class Portal(Plugin):
         regions_size (int): Size of the memory region.
     """
 
+    # Set in __init__ from the driver's ISF; None means the driver predates
+    # HYPER_RESP_WOULDBLOCK (see there).
+    _resp_wouldblock = None
+    _opf_wouldblock = None
+    _wouldblock_seen = None
+    # Requests the guest answered with WOULDBLOCK, all callers.
+    wouldblock_refusals = 0
+
     # Set in __init__; a default for instances built without it (unit tests).
     _op_write_last = None
 
@@ -262,6 +270,20 @@ class Portal(Plugin):
             self._op_write_last = hop.HYPER_OP_WRITE_LAST
         except (AttributeError, KeyError):
             self._op_write_last = None  # older driver
+        # HYPER_RESP_WOULDBLOCK: the guest did not run an op because the call
+        # came from a probe handler (kprobe, kretprobe, ...), where the op
+        # could sleep. A driver that has it in its ISF also accepts
+        # HYPER_OPF_WOULDBLOCK_OK in the op word, which asks it to answer
+        # refusals with WOULDBLOCK instead of READ_FAIL. Older drivers have
+        # neither, and reject an op word with the flag set, so it is sent
+        # only when the driver has both.
+        self._resp_wouldblock = getattr(hop, "HYPER_RESP_WOULDBLOCK", None)
+        self._opf_wouldblock = getattr(hop, "HYPER_OPF_WOULDBLOCK_OK", None)
+        if self._resp_wouldblock is None or self._opf_wouldblock is None:
+            self._resp_wouldblock = self._opf_wouldblock = None
+        # (op, caller) pairs already warned about, so a hot probe that keeps
+        # asking for a refused op logs once.
+        self._wouldblock_seen = set()
         # Generic interrupts mechanism
         self._interrupt_handlers = {}  # plugin_name -> handler_function
         self._pending_interrupts = set()  # Set of plugin names with pending work
@@ -527,6 +549,8 @@ class Portal(Plugin):
 
         pid = pid or CURRENT_PID_NUM
 
+        if op and self._opf_wouldblock is not None:
+            op |= self._opf_wouldblock
         to_write = self.region_header_struct.pack(op, pid, addr, size)
 
         if data:
@@ -576,9 +600,22 @@ class Portal(Plugin):
             in_op = (op, size)
         elif op == hop.HYPER_RESP_NONE:
             pass
+        elif op == self._resp_wouldblock:
+            pass  # reported by the wrapper (_report_wouldblock)
         else:
             self.logger.error(f"Unknown operation: {op:#x}")
         return in_op
+
+    def _report_failure_init(self) -> None:
+        self._expected_failure_ops = _op_values(_EXPECTED_FAILURE_OPS)
+        self._named_data_ops = _op_values(_NAMED_DATA_OPS)
+        self._op_names = {}
+        for k in dir(hop):
+            if k.startswith("HYPER_OP_"):
+                try:
+                    self._op_names[int(getattr(hop, k))] = k[len("HYPER_OP_"):]
+                except (TypeError, ValueError):
+                    pass
 
     def _report_failure(self, resp: int, cmd: Optional[PortalCmd], it: Any) -> None:
         """Log a READ_FAIL / WRITE_FAIL with the request that caused it.
@@ -592,15 +629,7 @@ class Portal(Plugin):
         to get None, which it is free to read as "no data".
         """
         if getattr(self, "_expected_failure_ops", None) is None:
-            self._expected_failure_ops = _op_values(_EXPECTED_FAILURE_OPS)
-            self._named_data_ops = _op_values(_NAMED_DATA_OPS)
-            self._op_names = {}
-            for k in dir(hop):
-                if k.startswith("HYPER_OP_"):
-                    try:
-                        self._op_names[int(getattr(hop, k))] = k[len("HYPER_OP_"):]
-                    except (TypeError, ValueError):
-                        pass
+            self._report_failure_init()
         what = "READ_FAIL" if resp == hop.HYPER_RESP_READ_FAIL else "WRITE_FAIL"
         if cmd is None:
             req, detail, expected = "unknown request", "", False
@@ -617,6 +646,39 @@ class Portal(Plugin):
         log = self.logger.debug if expected else self.logger.warning
         log("portal: %s failed in the guest (%s):%s; caller %s",
             req, what, detail, _caller_chain(it))
+
+    def _report_wouldblock(self, cmd: Optional[PortalCmd], it: Any) -> None:
+        """Log a request the guest refused because it may sleep there.
+
+        The guest answers HYPER_RESP_WOULDBLOCK when a portal call from a
+        probe handler (kprobe, kretprobe) asks for an op that may sleep: VFS
+        and file ops, registrations, another task's argv, and so on. The
+        caller gets None, as for READ_FAIL. Unlike a READ_FAIL this is a bug
+        in the caller, not a property of the guest, so it is a warning, once
+        per (op, caller).
+        """
+        self.wouldblock_refusals += 1
+        if getattr(self, "_expected_failure_ops", None) is None:
+            self._report_failure_init()
+        if cmd is None:
+            req = "unknown request"
+        else:
+            op = int(cmd.op)
+            req = self._op_names.get(op, f"op {op:#x}")
+        caller = _caller_chain(it)
+        key = (req, caller)
+        if self._wouldblock_seen is None:
+            self._wouldblock_seen = set()
+        if key in self._wouldblock_seen:
+            self.logger.debug("portal: %s refused in probe context; caller %s", req, caller)
+            return
+        self._wouldblock_seen.add(key)
+        self.logger.warning(
+            "portal: %s refused by the guest: it may sleep, and this call came "
+            "from a probe handler (kprobe/kretprobe), where the guest can't "
+            "sleep. The caller gets None. Issue it from a syscall or uprobe "
+            "hook instead, or read the data host-side. Caller %s",
+            req, caller)
 
     def _write_portalcmd(self, cpum: tuple, cmd: PortalCmd) -> None:
         """
@@ -667,7 +729,9 @@ class Portal(Plugin):
         HYPER_OP_NONE = hop.HYPER_OP_NONE
         HYPER_OP_WRITE = hop.HYPER_OP_WRITE
         HYPER_RESP_READ_FAIL = hop.HYPER_RESP_READ_FAIL
+        HYPER_RESP_WOULDBLOCK = self._resp_wouldblock  # None: older driver
         report_failure = self._report_failure
+        report_wouldblock = self._report_wouldblock
         # Regions whose last command was a HYPER_OP_WRITE. Their next response
         # is sent into the generator as True (WRITE_OK) or False (WRITE_FAIL),
         # so mem.write_bytes can tell a refused write from a done one. Other
@@ -718,10 +782,14 @@ class Portal(Plugin):
                 if in_op is None and (op == HYPER_RESP_READ_FAIL
                                       or op == HYPER_RESP_WRITE_FAIL):
                     report_failure(op, last_cmd.get(cpu_memregion), current_iter)
+                elif op == HYPER_RESP_WOULDBLOCK and in_op is None:
+                    report_wouldblock(last_cmd.get(cpu_memregion), current_iter)
                 if pending_writes and cpu_memregion in pending_writes:
                     pending_writes.discard(cpu_memregion)
                     if op == HYPER_RESP_WRITE_OK or op == HYPER_RESP_WRITE_FAIL:
                         in_op = (op, op == HYPER_RESP_WRITE_OK)
+                    elif op == HYPER_RESP_WOULDBLOCK:
+                        in_op = (HYPER_RESP_WRITE_FAIL, False)
 
             dq = None
             if HYPER_OP_WRITE_LAST is not None:
