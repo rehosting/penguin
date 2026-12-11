@@ -188,7 +188,8 @@ class Mem(Plugin):
 
     def write_bytes(self, addr: Union[int, Ptr], data: bytes,
                     pid: Optional[int] = None,
-                    verify: bool = False) -> Generator[Any, Any, int]:
+                    verify: bool = False,
+                    owned: bool = False) -> Generator[Any, Any, int]:
         """
         Write bytes to guest memory.
 
@@ -214,6 +215,15 @@ class Mem(Plugin):
             Number of bytes written: ``len(data)`` on success, fewer when the
             guest refused a chunk (the write stops there), and, with
             ``verify``, the length of the prefix that reads back as written.
+        owned : bool, optional
+            The caller vouches that the destination is a private buffer of
+            the calling process that the process has already written (for
+            example hyp_file_op memsets its transfer buffer before each
+            call). Such pages are present, writable and not shared, so a
+            direct host write is as good as the guest's copy_to_user and
+            skips one round trip per region. If the host cannot reach the
+            whole buffer, it goes through the guest as usual. Default False:
+            user addresses go through the guest (see ``kernel_floor``).
         """
         if isinstance(addr, Ptr):
             addr = addr.address
@@ -227,10 +237,23 @@ class Mem(Plugin):
         written = total_len
 
         # Handle single chunk (Fast Path)
-        direct = self.try_panda and self.is_kernel_addr(addr)
+        direct = self.try_panda and (owned or self.is_kernel_addr(addr))
         defer = self._deferred is not None and pid is None
 
-        if total_len <= rsize:
+        if owned and direct and pid is None and total_len > rsize:
+            # One host write for the whole buffer. If the host cannot reach
+            # it (a page not mapped yet; on armel the host never reaches user
+            # pages), write it as any other user buffer, through the guest.
+            cpu = self._get_cpu()
+            try:
+                self.write_bytes_panda(cpu, addr & self.addr_mask, view)
+                total_len = 0
+            except ValueError:
+                direct = self.try_panda and self.is_kernel_addr(addr)
+
+        if total_len == 0:
+            pass
+        elif total_len <= rsize:
             done = False
             if direct:
                 if cpu is None:
