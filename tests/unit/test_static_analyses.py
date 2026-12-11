@@ -286,6 +286,8 @@ class TestInterfaceFinder(unittest.TestCase):
         for name in ["eth0", "wlan0-1", "adm0", "ra0", "eth10", "lo", "lan-1"]:
             self.assertTrue(plugin._keep_iface(name), name)
         # Linux rules: at most 15 chars, no '/', no whitespace, not '.'/'..'.
+        for name in ["l2tp", "vpn", "ppp", "pppoe"]:
+            self.assertFalse(plugin._keep_iface(name), name)
         for name in ["", ".", "..", "eth0/1", "eth 0", "eth0\t",
                      "abcdefghijklmn01", "1234", "atm0_", "eth0-"]:
             self.assertFalse(plugin._keep_iface(name), repr(name))
@@ -446,6 +448,19 @@ class TestInterfaceFinder(unittest.TestCase):
         "ip link set dev bond-mgmt up",
         "ifconfig bridge0 up",
         "wlanconfig ath0 create wlandev wifi0",
+        "ifconfig l2tp0 up",
+        "ip link set l2tp-wan up",
+        "ifconfig vpn0 up",
+        "ip link set dev sit0 up",
+        "ip addr add fd00::1/64 dev ip6tnl0",
+        "ip link set ip6gre1 up",
+        "ifconfig gretap0 up",
+        "ip link set erspan0 down",
+        "ifconfig ipip1 up",
+        "ip route add 10.9.0.0/16 dev vti1",
+        "ip link set ip_vti0 down",
+        "ip link set ip6_vti0 down",
+        "ifconfig tunl0 down",
         "brctl addbr br0",
         "ip link add br0 type bridge",
         "ip link add link eth0 name eth0.10 type vlan id 10",

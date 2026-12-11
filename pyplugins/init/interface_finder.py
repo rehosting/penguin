@@ -34,20 +34,23 @@ class InterfaceFinder(InitPlugin):
 
     # Families userspace creates at runtime (brctl addbr, ip link add type
     # bridge|bond|vlan|veth, vconfig, pppd, openvpn/tun, wireguard, tunnels,
-    # ifb/imq shapers) and container scaffolding. These come out of the
+    # ifb/imq shapers, l2tp/vpn) and container scaffolding. Kernel fallback
+    # tunnels (tunl0, sit0, ip6tnl0, gre0, gretap0, erspan0, ip_vti0, ...) are
+    # registered by the tunnel module itself when it loads. These come out of the
     # `netdevs` config as pre-created stubs, which skips the guard in
     # pyplugins/apis/net.py (RUNTIME_CREATED_IFACE): the firmware's own create
     # then fails with EEXIST, and bridge/bond ioctls on the stub fail. Dotted
     # VLAN sub-interfaces (eth0.2) are rejected too; their parent is kept.
     RUNTIME_CREATED = re.compile(
         r"^(?:(?:br|bridge|vlan)\d|br-|bond|ppp|tun|tap|wg|gre|ifb|imq"
+        r"|l2tp|vpn|sit|ip6tnl|ip6gre|erspan|ip6erspan|ipip|vti|ip_vti|ip6_vti"
         r"|veth|docker|virbr)"
     )
 
     # Genuinely standalone interface names with no digit (not NIC prefixes like
     # eth/wlan/br, whose numbered forms already match the shape rule).
     NETDEV_BARE: set[str] = {
-        "lo", "et", "lan", "wan", "l2tp", "vpn", "dsl",
+        "lo", "et", "lan", "wan", "dsl",
         "lte", "wwan", "sta", "mesh",
     }
 
