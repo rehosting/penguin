@@ -321,6 +321,268 @@ class TestInterfaceFinder(unittest.TestCase):
         found = self._commands("skip addr add eth5\nbypass -i eth6\n")
         self.assertEqual(found, set())
 
+    # ---- Example corpus: invented, generic init-script / config snippets ----
+
+    def _scan(self, files):
+        """Run the finder over {relpath: text}; return (commands, sysfs) sets."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for rel, text in files.items():
+                path = Path(tmpdir, rel)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            result = make_plugin(InterfaceFinder, tmpdir).interfaces or {}
+        return set(result.get("commands", [])), set(result.get("sysfs", []))
+
+    # (line, expected command-context interfaces). Each line is scanned on its
+    # own so an expectation can't be satisfied by a neighbouring line.
+    POSITIVE_LINES = [
+        # ifconfig, across common interface-name families
+        ("ifconfig eth0 192.168.1.1 netmask 255.255.255.0 up", {"eth0"}),
+        ("ifconfig eth1 0.0.0.0 promisc up", {"eth1"}),
+        ("ifconfig wl0 up", {"wl0"}),
+        ("ifconfig wlan0 down", {"wlan0"}),
+        ("ifconfig ra0 up", {"ra0"}),
+        ("ifconfig br0 192.168.0.1 up", {"br0"}),
+        ("ifconfig br-lan up", {"br-lan"}),
+        ("ifconfig vlan1 up", {"vlan1"}),
+        ("ifconfig ppp0 mtu 1492", {"ppp0"}),
+        ("ifconfig usb0 10.42.0.1 up", {"usb0"}),
+        ("ifconfig rmnet0 up", {"rmnet0"}),
+        ("ifconfig rmnet_data0 up", {"rmnet_data0"}),
+        ("ifconfig bond0 up", {"bond0"}),
+        ("ifconfig tun0 10.8.0.1 pointopoint 10.8.0.2", {"tun0"}),
+        ("ifconfig tap0 up", {"tap0"}),
+        ("ifconfig eth10 up", {"eth10"}),
+        ("ifconfig wlan0-1 up", {"wlan0-1"}),
+        ("ifconfig eth0 hw ether 02:00:00:00:00:01", {"eth0"}),
+        ("ifconfig eth0 inet6 add fd00::1/64", {"eth0"}),
+        ("    ifconfig eth2 up  # indented, trailing comment", {"eth2"}),
+        ("[ -n \"$x\" ] && ifconfig eth3 up || true", {"eth3"}),
+        ('system("ifconfig eth4 up");', {"eth4"}),
+        # VLAN sub-interface and alias: the parent is what must pre-exist
+        ("ifconfig eth0.2 up", {"eth0"}),
+        ("ifconfig eth0:1 10.0.0.1 netmask 255.255.255.0", {"eth0"}),
+        # quoted literal names
+        ('ifconfig "eth1" up', {"eth1"}),
+        ("ifconfig 'wlan1' down", {"wlan1"}),
+        ('ip link set "eth2" up', {"eth2"}),
+        ('ip addr add 10.0.0.1/24 dev "br1"', {"br1"}),
+        # ip link / ip addr
+        ("ip link set eth0 up", {"eth0"}),
+        ("ip link set dev wlan0 down", {"wlan0"}),
+        ("ip link set eth1 master br0", {"eth1"}),
+        ("ip link set dev eth1 address 02:00:00:00:00:02", {"eth1"}),
+        ("ip link set eth0.2 up", {"eth0"}),
+        ("ip -4 addr flush dev eth0", {"eth0"}),
+        ("ip addr flush eth2", {"eth2"}),
+        ("ip address show dev usb0", {"usb0"}),
+        ("ip -o link show wlan1", {"wlan1"}),
+        ("ip addr add 192.168.1.1/24 brd + dev br0", {"br0"}),
+        ("ip -6 addr add fd00::1/64 dev eth0", {"eth0"}),
+        ("ip addr del 10.0.0.1/24 dev eth1", {"eth1"}),
+        # ip route / neigh / legacy route
+        ("ip route add 10.0.0.0/8 via 192.168.1.254 dev eth1", {"eth1"}),
+        ("ip route add default dev wwan0 metric 10", {"wwan0"}),
+        ("ip -6 route add default via fe80::1 dev ppp0", {"ppp0"}),
+        ("ip neigh flush dev br0", {"br0"}),
+        ("route add -net 10.0.0.0 netmask 255.0.0.0 dev eth1", {"eth1"}),
+        ("route add default dev ppp0", {"ppp0"}),
+        # brctl / vconfig / wireless tools
+        ("brctl addif br0 eth0", {"eth0"}),
+        ("brctl addif br-lan wl0.1", {"wl0"}),
+        ("vconfig add eth0 2", {"eth0"}),
+        ("iwconfig wlan0 essid testnet", {"wlan0"}),
+        ("iwconfig wlan2 mode master", {"wlan2"}),
+        ("iwpriv ra0 set SSID=testnet", {"ra0"}),
+        ("iwpriv wlan1 set Channel=6", {"wlan1"}),
+        # ifup/ifdown, ethtool
+        ("ifup eth0", {"eth0"}),
+        ("ifdown wlan0", {"wlan0"}),
+        ("ifup lan", {"lan"}),
+        ("ethtool eth0", {"eth0"}),
+        # names that only look odd: collected because the context is a command
+        ("ip link set dev adm0 up", {"adm0"}),
+    ]
+
+    def test_positive_example_lines(self):
+        for line, expected in self.POSITIVE_LINES:
+            with self.subTest(line=line):
+                found, _ = self._scan({"etc/init.d/S40network": line + "\n"})
+                self.assertEqual(found, expected)
+
+    # Lines that must yield nothing: no interface, an interface created by the
+    # script itself, a non-device operand, or a non-interface token.
+    NEGATIVE_LINES = [
+        # variable-substituted names are not resolved (see PR text)
+        "ifconfig $LAN_IF up",
+        "ifconfig ${WAN} up",
+        'ifconfig "$LAN_IF" 192.168.1.1 up',
+        'ifconfig "${WAN_IF}" down',
+        "ip link set $IF up",
+        'ip link set "$WAN_IF" up',
+        "ip addr add $LAN_IP/24 dev $LAN_IF",
+        "brctl addif br0 $port",
+        "vconfig add $ETH 2",
+        'ifconfig "$(nvram get lan_ifname)" up',
+        "ifconfig `cat /tmp/wan_if` up",
+        # interfaces the script creates itself
+        "brctl addbr br0",
+        "ip link add br0 type bridge",
+        "ip link add link eth0 name eth0.10 type vlan id 10",
+        "vconfig rem eth0.2",
+        "brctl delif br0 eth3",
+        # bare commands and non-device operands
+        "ifconfig",
+        "ifconfig -a",
+        "ip link show",
+        "ip addr show",
+        "ip route del default",
+        "ip rule add from 10.0.0.0/8 table 100",
+        "route del default",
+        "brctl stp br0 off",
+        "brctl setfd br0 0",
+        "vconfig set_name_type DEV_PLUS_VID_NO_PAD",
+        "netstat -r",
+        "ss -i",
+        # addresses, MACs, versions, hex, file names after a command word
+        "ip -6 addr add fd00::1/64",
+        "ip -6 addr add 2001:db8::10/64",
+        "ip -6 route add fd00:1::/64 via fe80::1",
+        "route add -net 10.0.0.0 netmask 255.0.0.0 gw 192.168.1.1",
+        "route add fd00 gw 192.168.1.1",
+        "ip addr add 10.0.0.1/24",
+        "ip neigh add 192.168.1.20 lladdr 02:00:00:00:00:03",
+        "ifconfig 2001:db8::1",
+        "ifconfig 00:11:22:33:44:55",
+        "ifconfig 0x1f up",
+        "ifconfig v1.2.3",
+        "ifconfig libnet.so.1",
+        "ifconfig config.txt",
+        "ifconfig: version 1.60",
+        "ifconfig: partition0 not found",
+        # usage / help text
+        "Usage: ifconfig [-a] [-v] [-s] <interface> [[<AF>] <address>]",
+        "Usage: ip link set { dev DEVICE | group DEVGROUP } [ up | down ]",
+        "       ip route { add | del | change } ROUTE dev NAME",
+        "brctl addif <bridge> <device>\tadd interface to bridge",
+        "vconfig add [interface-name] [vlan_id]",
+        "iwpriv usage: iwpriv interface [private-command [private-arguments]]",
+        "udhcpc: -i,--interface IFACE  Interface to use (default eth0)",
+        # command names embedded in longer words
+        "zip addr list",
+        "myifconfig eth7 up",
+        "chip link set eth8 up",
+    ]
+
+    def test_negative_example_lines(self):
+        for line in self.NEGATIVE_LINES:
+            with self.subTest(line=line):
+                found, sysfs = self._scan({"etc/init.d/S40network": line + "\n"})
+                self.assertEqual(found, set())
+                self.assertEqual(sysfs, set())
+
+    # Text that never mentions a network command: storage/partition names and
+    # other prefix+digit words must not leak in from anywhere (#999's open
+    # question on a bare-string scan).
+    NON_NETWORK_TEXT = (
+        "mount -t ext4 /dev/sda1 /mnt/data\n"
+        "mount -t jffs2 /dev/mtdblock3 /overlay\n"
+        "dev:    size   erasesize  name\n"
+        'mtd0: 00040000 00010000 "bootloader"\n'
+        "mtd_write write /tmp/fw.bin partition0\n"
+        "echo partition0 > /tmp/active_slot\n"
+        "fsck /dev/mmcblk0p2\n"
+        "insmod adm0_switch.ko\n"
+        "Version 2.6.36 build 0x1f3c\n"
+        "inet6 addr: fe80::1/64 Scope:Link\n"
+        "HWaddr 00:11:22:33:44:55\n"
+        "ipv6_enable=1\n"
+        "wan_proto=dhcp\n"
+        "lan_ipaddr=192.168.1.1\n"
+    )
+
+    def test_non_network_text_yields_nothing(self):
+        found, sysfs = self._scan({"etc/init.d/rcS": self.NON_NETWORK_TEXT,
+                                   "etc/default.cfg": self.NON_NETWORK_TEXT})
+        self.assertEqual(found, set())
+        self.assertEqual(sysfs, set())
+
+    def test_keep_iface_on_prefix_digit_words(self):
+        """The shape filter alone can't tell these apart from interfaces; only
+        the command context keeps them out. Pin that, so a future bare-string
+        scan is known to need a prefix allowlist."""
+        plugin = make_plugin(InterfaceFinder, "/nonexistent")
+        for word in ["partition0", "sda1", "mtd0", "mmcblk0", "adm0"]:
+            self.assertTrue(plugin._keep_iface(word), word)
+        for word in ["fd00::1", "02:00:00:00:00:01", "2.6.36", "0x1f",
+                     "inet6", "ipv6", "$LAN_IF", "${WAN}"]:
+            self.assertFalse(plugin._keep_iface(word), word)
+
+    def test_sysfs_examples(self):
+        _, sysfs = self._scan({"etc/init.d/S41sysfs": (
+            "cat /sys/class/net/eth0/address\n"
+            "cat /sys/class/net/wlan0/operstate\n"
+            "echo 1 > /sys/class/net/br-lan/bridge/multicast_snooping\n"
+            "[ -d /sys/class/net/eth0.2 ] || vconfig add eth0 2\n"
+            "cat /sys/class/net/lo/carrier\n"
+            "echo +bond0 > /sys/class/net/bonding_masters\n"
+            "ls /sys/class/net/$IF/\n"
+            'snprintf(path, sizeof(path), "/sys/class/net/%s/carrier", ifname);\n'
+            "ls /sys/class/net/\n"
+        )})
+        # eth0.2 is cut at the '.', which yields its parent eth0.
+        self.assertEqual(sysfs, {"eth0", "wlan0", "br-lan", "lo"})
+
+    def test_init_script_example(self):
+        """A whole generic network init script, mixing every context."""
+        script = """#!/bin/sh
+# Generic network bring-up (invented example)
+LAN_IF=br0
+WAN_IF=eth1
+
+ifconfig lo 127.0.0.1 up
+brctl addbr $LAN_IF
+brctl addif $LAN_IF eth0
+brctl addif $LAN_IF wlan0
+vconfig add eth0 3
+ifconfig eth0.3 up
+ifconfig $LAN_IF 192.168.1.1 netmask 255.255.255.0 up
+ip -6 addr add fd00::1/64 dev $LAN_IF
+iwpriv ra0 set AuthMode=WPA2PSK
+udhcpc -i $WAN_IF -s /usr/share/udhcpc/default.script &
+ip route add default via 10.0.0.1 dev eth1
+echo 1 > /proc/sys/net/ipv4/ip_forward
+"""
+        found, sysfs = self._scan({"etc/init.d/S40network": script})
+        # lo is too short for the command capture; it always exists anyway.
+        self.assertEqual(found, {"eth0", "wlan0", "ra0", "eth1"})
+        self.assertEqual(sysfs, set())
+
+    # Contexts that name an interface but are not scanned today. Listed so the
+    # gap is visible; a change that starts collecting one fails the test below
+    # for that line, which should then move to POSITIVE_LINES.
+    NOT_COLLECTED_YET = [
+        ("udhcpc -i eth1 -p /var/run/udhcpc.pid", {"eth1"}),
+        ("udhcpc -b -i wan0 -s /etc/udhcpc.script", {"wan0"}),
+        ("dnsmasq --interface=br0 --dhcp-range=192.168.1.100,192.168.1.200", {"br0"}),
+        ("interface=br-lan", {"br-lan"}),                  # dnsmasq.conf
+        ("interface=wlan0\nbridge=br0\nssid=testnet", {"wlan0"}),  # hostapd.conf
+        ("echo 1 > /proc/sys/net/ipv4/conf/eth0/proxy_arp", {"eth0"}),
+        ("echo 0 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6", {"eth1"}),
+        ("wan_ifname=eth1", {"eth1"}),                     # nvram-style key=value
+        ("lan_ifnames=eth0 eth2 wl0", {"eth0", "eth2", "wl0"}),
+        ("route add default gw 192.168.1.1 eth0", {"eth0"}),
+        ("ethtool -s eth1 speed 100 duplex full", {"eth1"}),
+        ("ip link add link eth0 name eth0.10 type vlan id 10", {"eth0"}),
+        ("pppd plugin rp-pppoe.so nic-eth1 persist", {"eth1"}),
+    ]
+
+    def test_not_collected_yet(self):
+        for line, expected in self.NOT_COLLECTED_YET:
+            with self.subTest(line=line):
+                found, sysfs = self._scan({"etc/config/net": line + "\n"})
+                self.assertFalse(expected & (found | sysfs))
+
 
 class TestEnvFinder(unittest.TestCase):
     def _run(self, tmpdir):
