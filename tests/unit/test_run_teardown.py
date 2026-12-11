@@ -889,3 +889,377 @@ def test_gateway_survives_the_graceful_stop(tmp_path):
         assert _alive_after_sigusr1(proc)
     finally:
         _terminate_gateway(proc)
+
+
+# A container engine with state: containers and the networks attached to
+# them, network labels, and a log of every call. With "podman3" set, a
+# `network inspect --format` template prints an error and nothing, exits 0
+# (podman 3.4 has no .Containers). "busy" maps a network to how many more
+# `network rm` calls fail, as while the daemon detaches an endpoint.
+STATEFUL_ENGINE = r'''import json, sys
+state_path = sys.argv[0] + ".json"
+st = json.load(open(state_path))
+a = sys.argv[1:]
+st["log"].append(" ".join(a))
+out, rc = "", 0
+def save():
+    json.dump(st, open(state_path, "w"))
+def attached(nw):
+    return [c for c, nets in st["containers"].items() if nw in nets]
+def opt(name):
+    return a[a.index(name) + 1] if name in a else None
+if a[:1] == ["ps"]:
+    f = opt("--filter") or ""
+    if f.startswith("network="):
+        out = "".join(c + "\n" for c in attached(f[len("network="):]))
+elif a[:1] == ["inspect"]:
+    rest = [x for i, x in enumerate(a[1:], 1)
+            if not x.startswith("-") and a[i - 1] not in ("--type", "--format")]
+    name, fmt = rest[0], opt("--format") or ""
+    if name not in st["containers"]:
+        rc = 1
+    elif "Config.Cmd" in fmt:
+        out = st.get("cmds", {}).get(name, "penguin") + "\n"
+    else:
+        out = "".join(n + "\n" for n in st["containers"][name])
+elif a[:1] == ["exec"]:
+    # Run the command here, against the test's stand-in /proc only.
+    import os, subprocess
+    assert os.environ.get("PENGUIN_PROC_ROOT"), "exec needs a stand-in proc root"
+    st["log"][-1] = "exec " + a[1] + " " + a[2]
+    save()
+    rc = subprocess.run(a[2:]).returncode
+    st = json.load(open(state_path))
+elif a[:2] == ["network", "ls"]:
+    f = opt("--filter")
+    for nw, labels in st["networks"].items():
+        if f is None:
+            out += nw + "\n"
+        else:
+            k, _, v = f[len("label="):].partition("=")
+            if k in labels and (not v or labels[k] == v):
+                out += nw + "\n"
+elif a[:2] == ["network", "inspect"]:
+    if a[2] not in st["networks"]:
+        rc = 1
+    elif "--format" not in a:
+        out = "[]\n"
+    elif st.get("podman3"):
+        sys.stderr.write("Error: template: inspect:1: can't evaluate field Containers\n")
+    else:
+        out = f"{len(attached(a[2]))}\n"
+elif a[:2] == ["network", "rm"]:
+    busy = st.setdefault("busy", {})
+    for nw in a[2:]:
+        if busy.get(nw, 0) > 0:
+            busy[nw] -= 1
+            rc = 1
+        elif nw in st["networks"] and not attached(nw):
+            del st["networks"][nw]
+        else:
+            rc = 1
+elif a[:1] in (["stop"], ["rm"]):
+    rc = 0 if st["containers"].pop(a[-1], None) is not None else 1
+save()
+sys.stdout.write(out)
+sys.exit(rc)
+'''
+
+
+def _down(tmp_path, state, *args, **env_extra):
+    import json
+    engine = tmp_path / "bin" / "fake-engine"
+    engine.parent.mkdir(exist_ok=True)
+    import sys
+    # this interpreter, not /usr/bin/env (absent in the nix check sandbox)
+    engine.write_text(f"#!{sys.executable}\n" + STATEFUL_ENGINE)
+    engine.chmod(0o755)
+    state.setdefault("log", [])
+    (tmp_path / "bin" / "fake-engine.json").write_text(json.dumps(state))
+    env = dict(os.environ, PENGUIN_CONTAINER_ENGINE=str(engine),
+               PATH=f"{engine.parent}:{os.environ['PATH']}", PENGUIN_STOP_TIMEOUT="1")
+    env.update(env_extra)
+    proc = subprocess.run(["bash", str(WRAPPER), *args], cwd=tmp_path, env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads((tmp_path / "bin" / "fake-engine.json").read_text()), proc.stdout + proc.stderr
+
+
+OWNED = {"penguin.network": "1"}
+
+# Review (podman 3.4): `network inspect --format '{{len .Containers}}'` printed
+# nothing there, so down waited 10 s per network and removed none, and the
+# sweep found nothing. Each network test also runs against that engine.
+ENGINE_FLAVOURS = pytest.mark.parametrize("podman3", [False, True], ids=["docker", "podman3"])
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+@ENGINE_FLAVOURS
+def test_down_removes_only_this_runs_networks(tmp_path, podman3):
+    state = {
+        "containers": {"proj-ctr": ["nw_1"], "other-ctr": ["nw_2"]},
+        "networks": {
+            "nw_1": dict(OWNED, **{"penguin.container": "proj-ctr"}),    # attached
+            "nw_9": dict(OWNED, **{"penguin.container": "proj-ctr"}),    # leaked by an earlier run
+            "nw_2": dict(OWNED, **{"penguin.container": "other-ctr"}),   # another run, attached
+            "nw_3": dict(OWNED, **{"penguin.container": "starting-ctr"}),  # another run, not attached yet
+            "nw_4": dict(OWNED),                                          # unlabelled, dangling
+        },
+    }
+    state["podman3"] = podman3
+    after, out = _down(tmp_path, state, "--name", "proj-ctr", "down")
+    assert sorted(after["networks"]) == ["nw_2", "nw_3", "nw_4"]
+    assert list(after["containers"]) == ["other-ctr"]
+    assert "Removed network: nw_1" in out and "Removed network: nw_9" in out
+    assert "2 dangling penguin network(s) remain; `penguin down --all-dangling` removes them" in out
+    assert "still has attached containers" not in out
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+@ENGINE_FLAVOURS
+def test_down_waits_for_the_endpoint_to_detach(tmp_path, podman3):
+    # After a stop the daemon detaches the endpoint asynchronously, and
+    # `network rm` is refused until it has.
+    state = {"containers": {"proj-ctr": ["nw_1"]}, "busy": {"nw_1": 2}, "podman3": podman3,
+             "networks": {"nw_1": dict(OWNED, **{"penguin.container": "proj-ctr"})}}
+    after, out = _down(tmp_path, state, "--name", "proj-ctr", "down")
+    assert after["networks"] == {}
+    assert "Removed network: nw_1" in out
+    assert [c for c in after["log"] if c.startswith("network rm")] == ["network rm nw_1"] * 3
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_leaves_a_network_another_container_holds(tmp_path):
+    import time
+    state = {"containers": {"proj-ctr": ["nw_1"], "other-ctr": ["nw_1"]},
+             "networks": {"nw_1": dict(OWNED, **{"penguin.container": "proj-ctr"})}}
+    start = time.monotonic()
+    after, out = _down(tmp_path, state, "--name", "proj-ctr", "down")
+    assert time.monotonic() - start < 30
+    assert list(after["networks"]) == ["nw_1"]
+    assert "Network nw_1 still has attached containers; left in place." in out
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+@ENGINE_FLAVOURS
+def test_down_without_a_container_points_to_the_sweep(tmp_path, podman3):
+    # Review: a plain `down` finds the run by its container's penguin.root
+    # label. With the container already gone it removed none of the run's
+    # leaked networks (the old global sweep did), and with a fixed subnet the
+    # next run then failed. It still removes nothing, but says what is left.
+    state = {"containers": {}, "networks": {"nw_5": dict(OWNED, **{"penguin.container": "gone-ctr"})}}
+    state["podman3"] = podman3
+    after, out = _down(tmp_path, state, "down")
+    assert "No penguin container found to remove." in out
+    assert "1 dangling penguin network(s) remain; `penguin down --all-dangling` removes them" in out
+    assert list(after["networks"]) == ["nw_5"]
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+@ENGINE_FLAVOURS
+def test_no_hint_without_dangling_networks(tmp_path, podman3):
+    state = {"containers": {"other-ctr": ["nw_2"]}, "networks": {"nw_2": dict(OWNED)}}
+    state["podman3"] = podman3
+    after, out = _down(tmp_path, state, "down")
+    assert "dangling" not in out
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_subnet_in_use_error_points_to_the_sweep():
+    # The subnet error itself: the wrapper calls the hint right after it.
+    text = WRAPPER.read_text()
+    err = text.index("could not create a network for requested subnet")
+    assert text.index("dangling_networks_hint >&2", err) - err < 200
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+@ENGINE_FLAVOURS
+def test_down_all_dangling_is_the_explicit_sweep(tmp_path, podman3):
+    state = {
+        "containers": {"other-ctr": ["nw_2"]},
+        "networks": {"nw_2": dict(OWNED), "nw_3": dict(OWNED), "nw_4": {}},
+    }
+    state["podman3"] = podman3
+    after, out = _down(tmp_path, state, "--name", "gone-ctr", "down", "--all-dangling")
+    # nw_4 has no label but the legacy nw_ prefix, so it is swept too
+    assert sorted(after["networks"]) == ["nw_2"]
+    assert "Reaped 2 dangling penguin network(s)." in out
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_name_gets_the_ci_name_suffix(tmp_path):
+    # Review: run, compose, guest_cmd and shell append PENGUIN_NAME_SUFFIX to
+    # --name, but down did not, so `--name X down` missed the container.
+    state = {"containers": {"proj-ctr-pod7": [], "proj-ctr": []}, "networks": {}}
+    after, out = _down(tmp_path, state, "--name", "proj-ctr", "down", PENGUIN_NAME_SUFFIX="pod7")
+    assert list(after["containers"]) == ["proj-ctr"]
+    assert "Removed container: proj-ctr-pod7" in out
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_rejects_an_unknown_option(tmp_path):
+    # Review: a typo such as --all-danglin was silently ignored.
+    import json
+    state = {"containers": {"proj-ctr": []}, "networks": {}}
+    with pytest.raises(AssertionError, match="unknown option for down: --all-danglin"):
+        _down(tmp_path, state, "--name", "proj-ctr", "down", "--all-danglin")
+    after = json.loads((tmp_path / "bin" / "fake-engine.json").read_text())
+    assert list(after["containers"]) == ["proj-ctr"]
+    assert after["log"] == []
+
+
+# A stand-in for `penguin run` typed into a shell session: on SIGTERM it takes
+# a moment to write its final results, then exits.
+SESSION_RUN = r"""
+import signal, sys, time
+def h(s, f):
+    time.sleep(0.5)
+    open(sys.argv[1], "w").write("done")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, h)
+open(sys.argv[1] + ".up", "w").close()
+time.sleep(60)
+"""
+
+
+def _proc_entry(root, pid, *argv):
+    d = root / str(pid)
+    d.mkdir(parents=True)
+    (d / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_on_a_shell_session_stops_penguin_in_it_and_removes_at_once(tmp_path):
+    # Review found: a `penguin shell` session's PID 1 is an interactive bash,
+    # which ignores SIGTERM, so `stop -t` always waited the full grace period,
+    # and a penguin run inside the session never got the signal anyway.
+    import sys
+    import time
+    final = tmp_path / "final"
+    run = subprocess.Popen([sys.executable, "-c", SESSION_RUN, str(final)])
+    bystanders = [subprocess.Popen(["sleep", "30"]) for _ in range(4)]
+    # Reap it as soon as it exits, as its parent in the session would: an
+    # unreaped zombie still answers kill -0.
+    import threading
+    threading.Thread(target=run.wait, daemon=True).start()
+    try:
+        assert _wait_for(tmp_path / "final.up")
+        root = tmp_path / "proc"
+        _proc_entry(root, 1, "bash")
+        _proc_entry(root, run.pid, "/usr/bin/python3", "/usr/local/bin/penguin", "run", "proj")
+        _proc_entry(root, bystanders[0].pid, "bash")
+        _proc_entry(root, bystanders[1].pid, "/usr/bin/python3", "-m", "penguin.penguin_run", "proj")
+        # Review: anything with a `penguin` argv[1] was signalled.
+        _proc_entry(root, bystanders[2].pid, "vim", "penguin")
+        _proc_entry(root, bystanders[3].pid, "/usr/bin/tee", "/tmp/penguin")
+        state = {"containers": {"shell-ctr": []}, "cmds": {"shell-ctr": "bash"}, "networks": {}}
+        start = time.monotonic()
+        after, _ = _down(tmp_path, state, "--name", "shell-ctr", "down",
+                         PENGUIN_PROC_ROOT=str(root), PENGUIN_STOP_TIMEOUT="20")
+        elapsed = time.monotonic() - start
+        assert final.read_text() == "done"
+        assert run.wait(timeout=5) == 0
+        assert elapsed < 15
+        assert all(b.poll() is None for b in bystanders)
+        assert not any(c.startswith("stop") for c in after["log"])
+        assert after["log"].index("exec shell-ctr sh") < after["log"].index("rm -f shell-ctr")
+        assert after["containers"] == {}
+    finally:
+        for p in [run, *bystanders]:
+            p.kill()
+            p.wait()
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_on_a_shell_session_finds_each_form_of_penguin(tmp_path):
+    # The image runs the nix wrapper's .penguin-wrapped under python3.13; a
+    # plain install runs `penguin` itself or under an interpreter.
+    import sys
+    forms = [("/nix/store/x-python3/bin/python3.13", "/nix/store/y-penguin/bin/.penguin-wrapped", "run"),
+             ("/usr/local/bin/penguin", "run", "proj"),
+             ("bash", "/usr/local/bin/penguin", "run")]
+    runs = [subprocess.Popen([sys.executable, "-c", SESSION_RUN, str(tmp_path / f"final{i}")])
+            for i in range(len(forms))]
+    import threading
+    for r in runs:
+        threading.Thread(target=r.wait, daemon=True).start()
+    try:
+        assert all(_wait_for(tmp_path / f"final{i}.up") for i in range(len(forms)))
+        root = tmp_path / "proc"
+        _proc_entry(root, 1, "bash")
+        for r, argv in zip(runs, forms):
+            _proc_entry(root, r.pid, *argv)
+        state = {"containers": {"shell-ctr": []}, "cmds": {"shell-ctr": "bash"}, "networks": {}}
+        after, out = _down(tmp_path, state, "--name", "shell-ctr", "down",
+                           PENGUIN_PROC_ROOT=str(root), PENGUIN_STOP_TIMEOUT="20")
+        assert all((tmp_path / f"final{i}").read_text() == "done" for i in range(len(forms)))
+        assert "up to 20 s" in out
+    finally:
+        for r in runs:
+            r.kill()
+            r.wait()
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_on_an_idle_shell_session_does_not_wait(tmp_path):
+    import time
+    root = tmp_path / "proc"
+    _proc_entry(root, 1, "bash")
+    state = {"containers": {"shell-ctr": []}, "cmds": {"shell-ctr": "/bin/bash"}, "networks": {}}
+    start = time.monotonic()
+    after, _ = _down(tmp_path, state, "--name", "shell-ctr", "down",
+                     PENGUIN_PROC_ROOT=str(root), PENGUIN_STOP_TIMEOUT="20")
+    assert time.monotonic() - start < 10
+    assert not any(c.startswith("stop") for c in after["log"])
+    assert after["containers"] == {}
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_on_a_run_container_still_stops_gracefully(tmp_path):
+    state = {"containers": {"run-ctr": []}, "cmds": {"run-ctr": "penguin"}, "networks": {}}
+    after, _ = _down(tmp_path, state, "--name", "run-ctr", "down")
+    assert after["log"].index("stop -t 1 run-ctr") < after["log"].index("rm -f run-ctr")
+    assert not any(c.startswith("exec") for c in after["log"])
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+@pytest.mark.parametrize("name", ["proj-ctr", ""], ids=["named", "unnamed"])
+def test_new_networks_are_labelled_with_their_container(tmp_path, name):
+    # down finds a run's leftover networks by this label. With no container
+    # name there is no label, and the empty option list must still expand
+    # under `set -u` (bash before 4.4, e.g. macOS /bin/bash, treats a bare
+    # "${arr[@]}" of an empty array as unbound).
+    log = tmp_path / "engine.log"
+    engine = tmp_path / "fake-engine"
+    engine.write_text(FAKE_ENGINE.format(log=log))
+    engine.chmod(0o755)
+    script = (
+        "set -eu\n"
+        'eval "$(sed -n -e "/^generate_network_name() {/,/^}/p" '
+        '-e "/^create_subnet_network() {/,/^}/p" "$1")"\n'
+        'ENGINE=$2 container_name=$3\n'
+        "create_subnet_network 10.9.8.0/24\n"
+    )
+    proc = subprocess.run(["bash", "-c", script, "bash", str(WRAPPER), str(engine), name],
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    (create,) = [c for c in log.read_text().splitlines() if c.startswith("network create")]
+    assert "--label penguin.network=1" in create
+    if name:
+        assert f"--label penguin.container={name}" in create
+    else:
+        assert "penguin.container" not in create
