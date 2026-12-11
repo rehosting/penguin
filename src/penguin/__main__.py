@@ -574,9 +574,12 @@ def cli(ctx, verbose, wrapper_help):
 @click.option("--init-plugin-path", multiple=True, help="Extra directory to search for init plugins (repeatable)")
 @click.option("--enable", multiple=True, help="Init plugin name to force-enable (repeatable)")
 @click.option("--disable", multiple=True, help="Init plugin name to skip (repeatable)")
+@click.option("--arch", type=str, default=None,
+              help="Guest architecture to use instead of detecting it (e.g. armel, mipsel, aarch64). "
+                   "Recorded as core.arch in config.yaml.")
 @verbose_option
 @click.pass_context
-def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable, disable):
+def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable, disable, arch):
     """
     Create project from firmware root filesystem archive.
 
@@ -594,6 +597,16 @@ def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable
             "FATAL: It looks like you provided a config file (it ends with .yaml)."
             "Please provide a firmware file"
         )
+
+    if arch is not None:
+        from penguin import arch_registry
+        if not arch_registry.is_known(arch):
+            raise click.BadParameter(
+                f"unknown architecture {arch!r}; expected one of "
+                f"{', '.join(arch_registry.canonical_names())}",
+                param_hint="--arch",
+            )
+        arch = arch_registry.normalize_arch(arch)
 
     if "/host_" in rootfs or (output and output.startswith("/host_")):
         logger.info(
@@ -639,6 +652,7 @@ def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable
         init_plugin_dirs=init_plugin_path,
         enable=enable,
         disable=disable,
+        arch=arch,
     )
     if config:
         logger.info(f"Generated config at {config}")
@@ -669,6 +683,8 @@ def refresh(ctx, project_dir, only, jobs, init_plugin_path, enable, disable, upd
     included. The config's init_plugins: section selects what runs; the
     patches: list is updated in place (backup in config.yaml.bak) and
     user-edited patch files are preserved (new content goes to *.yaml.new).
+    If config.yaml sets core.arch, that architecture is used instead of
+    detecting one, so the regenerated patches match it.
     """
     _startup_checks(ctx.obj['VERBOSE'])
 
