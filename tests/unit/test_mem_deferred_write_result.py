@@ -129,8 +129,8 @@ def _portal(tmp_path, isf, m, monkeypatch):
 def test_write_ending_the_call_is_last_and_unreported(tmp_path, igloo_ko_isf, monkeypatch):
     # The C4 case: the handler's only user write is sent with the end of the
     # call. Nothing comes back, so the handler's count is the queued length;
-    # a fault there is reported to the guest caller (-EFAULT on a direct
-    # trampoline), never to the host.
+    # a fault there never reaches the host (once igloo_driver#123 is in, a
+    # direct trampoline returns -EFAULT to the guest caller for it).
     m, _ = _mem(tmp_path, igloo_ko_isf)
     p, regs, hop, sent = _portal(tmp_path, igloo_ko_isf, m, monkeypatch)
 
@@ -470,7 +470,8 @@ def test_a_handler_error_drops_the_queue(tmp_path, igloo_ko_isf, monkeypatch):
         raise AssertionError("the handler's error was swallowed")
     assert [s[0] for s in sent] == [hop.HYPER_OP_NONE]
     assert any("dropping 1 deferred" in str(e[0] % e[1:]) for e in errors)
-    assert m._deferred is None and m.deferred_write_failures == 0
+    # write_bytes had counted it as written; the drop is a failure.
+    assert m._deferred is None and m.deferred_write_failures == 1
 
 
 # --- the no-defer (probe-context) path ----------------------------------------
@@ -644,3 +645,108 @@ def test_a_kprobe_handlers_refused_write_reaches_it(tmp_path, igloo_ko_isf, monk
     assert got == [0, None]
     assert [s[0] for s in sent] == [hop.HYPER_OP_WRITE, hop.HYPER_OP_NONE]
     assert m.deferred_write_failures == 0
+
+
+# --- a refused region of a large queued write, through portal.wrap -------------
+
+def test_a_refused_region_stops_the_rest_of_that_queued_write(tmp_path, igloo_ko_isf, monkeypatch):
+    # Queued: a 10240-byte write (3 regions), then a 2-byte one, then the
+    # handler's own read. The large write's first region is refused: its
+    # other two regions are not sent, the failure covers all 10240 bytes, and
+    # the next queued write and the read still go out.
+    m, _ = _mem(tmp_path, igloo_ko_isf)
+    p, regs, hop, sent = _portal(tmp_path, igloo_ko_isf, m, monkeypatch)
+    PortalCmd = type(p).wrap.__globals__["PortalCmd"]
+    p._read_memregion_state_and_data = lambda cpum: (None, None, b"RD")
+    failed = []
+    m.note_deferred_write_failed = lambda a, n: failed.append((a, n))
+
+    def handler():
+        yield from m.write_bytes(USER, b"x" * 10240)
+        yield from m.write_bytes(USER + 0x10000, b"ab")
+        return (yield PortalCmd(hop.HYPER_OP_READ, KERNEL, 2, None))
+
+    w = p.wrap(handler)
+    assert w() is None
+    regs["op"] = hop.HYPER_RESP_WRITE_FAIL
+    assert w() is None
+    assert failed == [(USER, 10240)]
+    assert sent[-1][:2] == (hop.HYPER_OP_WRITE, USER + 0x10000)
+    regs["op"] = hop.HYPER_RESP_WRITE_OK
+    assert w() is None
+    assert sent[-1][:2] == (hop.HYPER_OP_READ, KERNEL)
+    regs["op"] = hop.HYPER_RESP_READ_OK
+    assert w() == b"RD"
+    assert [s[1] for s in sent[:3]] == [USER, USER + 0x10000, KERNEL]
+
+
+def test_a_refused_region_of_the_final_write_ends_the_call_without_the_rest(
+        tmp_path, igloo_ko_isf, monkeypatch):
+    # The last queued write is large: its regions go out as WRITE, WRITE and
+    # finally WRITE_LAST. If the first region is refused, the rest is not
+    # sent; the call ends with a plain NONE and the handler's return value.
+    m, _ = _mem(tmp_path, igloo_ko_isf)
+    p, regs, hop, sent = _portal(tmp_path, igloo_ko_isf, m, monkeypatch)
+    failed = []
+    m.note_deferred_write_failed = lambda a, n: failed.append((a, n))
+
+    def handler():
+        yield from m.write_bytes(USER, b"x" * 10240)
+        return "done"
+
+    w = p.wrap(handler)
+    assert w() is None
+    assert sent == [(hop.HYPER_OP_WRITE, USER, b"x" * 4072)]
+    regs["op"] = hop.HYPER_RESP_WRITE_FAIL
+    assert w() == "done"
+    assert [s[0] for s in sent] == [hop.HYPER_OP_WRITE, hop.HYPER_OP_NONE]
+    assert failed == [(USER, 10240)]
+
+
+def test_a_refused_last_but_one_region_skips_only_that_writes_tail(
+        tmp_path, igloo_ko_isf, monkeypatch):
+    m, _ = _mem(tmp_path, igloo_ko_isf)
+    p, regs, hop, sent = _portal(tmp_path, igloo_ko_isf, m, monkeypatch)
+    failed = []
+    m.note_deferred_write_failed = lambda a, n: failed.append((a, n))
+
+    def handler():
+        yield from m.write_bytes(USER, b"x" * 10240)
+        yield from m.write_bytes(USER + 0x10000, b"ab")
+        return "done"
+
+    w = p.wrap(handler)
+    w()
+    regs["op"] = hop.HYPER_RESP_WRITE_OK
+    w()                                 # region 1 ok; region 2 out
+    regs["op"] = hop.HYPER_RESP_WRITE_FAIL
+    w()                                 # region 2 refused: region 3 skipped
+    assert failed == [(USER + 4072, 10240 - 4072)]
+    assert sent[-1] == (hop.HYPER_OP_WRITE_LAST, USER + 0x10000, b"ab")
+
+
+def test_an_error_noting_a_refusal_does_not_strand_the_queue(tmp_path, igloo_ko_isf, monkeypatch):
+    m, _ = _mem(tmp_path, igloo_ko_isf)
+    p, regs, hop, sent = _portal(tmp_path, igloo_ko_isf, m, monkeypatch)
+    errors = []
+    p.logger = SimpleNamespace(error=errors.append, debug=lambda *a: None)
+
+    def boom(a, n):
+        raise RuntimeError("log handler broke")
+    m.note_deferred_write_failed = boom
+
+    def handler():
+        yield from m.write_bytes(USER, b"ab")
+        yield from m.write_bytes(USER + 8, b"cd")
+        return "done"
+
+    w = p.wrap(handler)
+    w()
+    regs["op"] = hop.HYPER_RESP_WRITE_FAIL
+    assert w() == "done"
+    assert sent[-1][0] == hop.HYPER_OP_WRITE_LAST
+    assert errors and "log handler broke" in errors[0]
+    # The next call on this region starts the handler afresh.
+    assert w() is None
+    assert sent[-1] == (hop.HYPER_OP_WRITE, USER, b"ab")
+
