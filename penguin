@@ -140,14 +140,15 @@ create_subnet_network() {
 
 # Remove one network once no container is attached any more. After a stop or
 # rm the daemon detaches the endpoint asynchronously, so an immediate
-# `network rm` can fail and leak the network; wait up to ~10 s for it.
+# `network rm` can fail and leak the network; retry for up to ~10 s. Docker
+# and podman both refuse `network rm` (without -f) while a container is
+# attached, so the rm itself is the check: a `network inspect` template that
+# counts containers does not work on every podman version.
 remove_network_when_detached() {
-    local nw="$1" i cnt
+    local nw="$1" i
     for ((i=0; i<20; i++)); do
-        cnt=$("$ENGINE" network inspect "$nw" --format '{{len .Containers}}' 2>/dev/null) || return 0
-        if [ "$cnt" = "0" ]; then
-            "$ENGINE" network rm "$nw" >/dev/null 2>&1 && return 0
-        fi
+        "$ENGINE" network rm "$nw" >/dev/null 2>&1 && return 0
+        "$ENGINE" network inspect "$nw" >/dev/null 2>&1 || return 0   # already gone
         sleep 0.5
     done
     echo "Network $nw still has attached containers; left in place." >&2
@@ -157,13 +158,14 @@ remove_network_when_detached() {
 # Print the penguin networks with no container attached: those labelled
 # penguin.network, plus the nw_* name prefix for legacy networks created before
 # the label existed. One that a concurrent run has just created and not yet
-# attached is among them.
+# attached is among them. `ps --filter network=` works on docker and podman
+# (see remove_network_when_detached for why not `network inspect`).
 dangling_penguin_networks() {
-    local nw cnt
+    local nw attached
     for nw in $( { "$ENGINE" network ls --filter label=penguin.network --format '{{.Name}}';
                    "$ENGINE" network ls --format '{{.Name}}' | grep '^nw_'; } 2>/dev/null | sort -u ); do
-        cnt=$("$ENGINE" network inspect "$nw" --format '{{len .Containers}}' 2>/dev/null) || continue
-        if [ "$cnt" = "0" ]; then
+        attached=$("$ENGINE" ps -q --filter "network=$nw" 2>/dev/null) || continue
+        if [ -z "$attached" ]; then
             echo "$nw"
         fi
     done

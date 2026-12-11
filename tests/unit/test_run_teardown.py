@@ -892,7 +892,10 @@ def test_gateway_survives_the_graceful_stop(tmp_path):
 
 
 # A container engine with state: containers and the networks attached to
-# them, network labels, and a log of every call.
+# them, network labels, and a log of every call. With "podman3" set, a
+# `network inspect --format` template prints an error and nothing, exits 0
+# (podman 3.4 has no .Containers). "busy" maps a network to how many more
+# `network rm` calls fail, as while the daemon detaches an endpoint.
 STATEFUL_ENGINE = r'''import json, sys
 state_path = sys.argv[0] + ".json"
 st = json.load(open(state_path))
@@ -906,7 +909,9 @@ def attached(nw):
 def opt(name):
     return a[a.index(name) + 1] if name in a else None
 if a[:1] == ["ps"]:
-    out = ""
+    f = opt("--filter") or ""
+    if f.startswith("network="):
+        out = "".join(c + "\n" for c in attached(f[len("network="):]))
 elif a[:1] == ["inspect"]:
     rest = [x for i, x in enumerate(a[1:], 1)
             if not x.startswith("-") and a[i - 1] not in ("--type", "--format")]
@@ -935,13 +940,21 @@ elif a[:2] == ["network", "ls"]:
             if k in labels and (not v or labels[k] == v):
                 out += nw + "\n"
 elif a[:2] == ["network", "inspect"]:
-    if a[2] in st["networks"]:
-        out = f"{len(attached(a[2]))}\n"
-    else:
+    if a[2] not in st["networks"]:
         rc = 1
+    elif "--format" not in a:
+        out = "[]\n"
+    elif st.get("podman3"):
+        sys.stderr.write("Error: template: inspect:1: can't evaluate field Containers\n")
+    else:
+        out = f"{len(attached(a[2]))}\n"
 elif a[:2] == ["network", "rm"]:
+    busy = st.setdefault("busy", {})
     for nw in a[2:]:
-        if nw in st["networks"] and not attached(nw):
+        if busy.get(nw, 0) > 0:
+            busy[nw] -= 1
+            rc = 1
+        elif nw in st["networks"] and not attached(nw):
             del st["networks"][nw]
         else:
             rc = 1
@@ -974,10 +987,16 @@ def _down(tmp_path, state, *args, **env_extra):
 
 OWNED = {"penguin.network": "1"}
 
+# Review (podman 3.4): `network inspect --format '{{len .Containers}}'` printed
+# nothing there, so down waited 10 s per network and removed none, and the
+# sweep found nothing. Each network test also runs against that engine.
+ENGINE_FLAVOURS = pytest.mark.parametrize("podman3", [False, True], ids=["docker", "podman3"])
+
 
 @pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
                     reason="needs the penguin wrapper and bash")
-def test_down_removes_only_this_runs_networks(tmp_path):
+@ENGINE_FLAVOURS
+def test_down_removes_only_this_runs_networks(tmp_path, podman3):
     state = {
         "containers": {"proj-ctr": ["nw_1"], "other-ctr": ["nw_2"]},
         "networks": {
@@ -988,21 +1007,52 @@ def test_down_removes_only_this_runs_networks(tmp_path):
             "nw_4": dict(OWNED),                                          # unlabelled, dangling
         },
     }
+    state["podman3"] = podman3
     after, out = _down(tmp_path, state, "--name", "proj-ctr", "down")
     assert sorted(after["networks"]) == ["nw_2", "nw_3", "nw_4"]
     assert list(after["containers"]) == ["other-ctr"]
     assert "Removed network: nw_1" in out and "Removed network: nw_9" in out
     assert "2 dangling penguin network(s) remain; `penguin down --all-dangling` removes them" in out
+    assert "still has attached containers" not in out
 
 
 @pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
                     reason="needs the penguin wrapper and bash")
-def test_down_without_a_container_points_to_the_sweep(tmp_path):
+@ENGINE_FLAVOURS
+def test_down_waits_for_the_endpoint_to_detach(tmp_path, podman3):
+    # After a stop the daemon detaches the endpoint asynchronously, and
+    # `network rm` is refused until it has.
+    state = {"containers": {"proj-ctr": ["nw_1"]}, "busy": {"nw_1": 2}, "podman3": podman3,
+             "networks": {"nw_1": dict(OWNED, **{"penguin.container": "proj-ctr"})}}
+    after, out = _down(tmp_path, state, "--name", "proj-ctr", "down")
+    assert after["networks"] == {}
+    assert "Removed network: nw_1" in out
+    assert [c for c in after["log"] if c.startswith("network rm")] == ["network rm nw_1"] * 3
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+def test_down_leaves_a_network_another_container_holds(tmp_path):
+    import time
+    state = {"containers": {"proj-ctr": ["nw_1"], "other-ctr": ["nw_1"]},
+             "networks": {"nw_1": dict(OWNED, **{"penguin.container": "proj-ctr"})}}
+    start = time.monotonic()
+    after, out = _down(tmp_path, state, "--name", "proj-ctr", "down")
+    assert time.monotonic() - start < 30
+    assert list(after["networks"]) == ["nw_1"]
+    assert "Network nw_1 still has attached containers; left in place." in out
+
+
+@pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
+                    reason="needs the penguin wrapper and bash")
+@ENGINE_FLAVOURS
+def test_down_without_a_container_points_to_the_sweep(tmp_path, podman3):
     # Review: a plain `down` finds the run by its container's penguin.root
     # label. With the container already gone it removed none of the run's
     # leaked networks (the old global sweep did), and with a fixed subnet the
     # next run then failed. It still removes nothing, but says what is left.
     state = {"containers": {}, "networks": {"nw_5": dict(OWNED, **{"penguin.container": "gone-ctr"})}}
+    state["podman3"] = podman3
     after, out = _down(tmp_path, state, "down")
     assert "No penguin container found to remove." in out
     assert "1 dangling penguin network(s) remain; `penguin down --all-dangling` removes them" in out
@@ -1011,8 +1061,10 @@ def test_down_without_a_container_points_to_the_sweep(tmp_path):
 
 @pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
                     reason="needs the penguin wrapper and bash")
-def test_no_hint_without_dangling_networks(tmp_path):
+@ENGINE_FLAVOURS
+def test_no_hint_without_dangling_networks(tmp_path, podman3):
     state = {"containers": {"other-ctr": ["nw_2"]}, "networks": {"nw_2": dict(OWNED)}}
+    state["podman3"] = podman3
     after, out = _down(tmp_path, state, "down")
     assert "dangling" not in out
 
@@ -1028,11 +1080,13 @@ def test_subnet_in_use_error_points_to_the_sweep():
 
 @pytest.mark.skipif(not WRAPPER.is_file() or shutil.which("bash") is None,
                     reason="needs the penguin wrapper and bash")
-def test_down_all_dangling_is_the_explicit_sweep(tmp_path):
+@ENGINE_FLAVOURS
+def test_down_all_dangling_is_the_explicit_sweep(tmp_path, podman3):
     state = {
         "containers": {"other-ctr": ["nw_2"]},
         "networks": {"nw_2": dict(OWNED), "nw_3": dict(OWNED), "nw_4": {}},
     }
+    state["podman3"] = podman3
     after, out = _down(tmp_path, state, "--name", "gone-ctr", "down", "--all-dangling")
     # nw_4 has no label but the legacy nw_ prefix, so it is swept too
     assert sorted(after["networks"]) == ["nw_2"]
