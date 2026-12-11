@@ -233,18 +233,18 @@ class TestInterfaceFinder(unittest.TestCase):
         self.assertNotIn("set", found)
         self.assertIn("eth0", found)
 
-    def test_keeps_named_bridges_drops_bare_and_veth(self):
+    def test_drops_named_bridges_and_veth(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             Path(tmpdir, "script.sh").write_text(
-                "ifconfig br-lan up\n"     # real bridge - keep
+                "ifconfig br-lan up\n"     # bridge, created by the guest - drop
                 "ifconfig veth0 up\n"      # container veth - drop
+                "ifconfig eth0 up\n"
             )
 
             result = make_plugin(InterfaceFinder, tmpdir).interfaces or {}
 
         found = set(result.get("commands", []))
-        self.assertIn("br-lan", found)
-        self.assertNotIn("veth0", found)
+        self.assertEqual(found, {"eth0"})
 
     def test_captures_device_after_ip_subcommand(self):
         """`ip link set eth0 up` must surface eth0, not the 'set' keyword."""
@@ -283,11 +283,11 @@ class TestInterfaceFinder(unittest.TestCase):
 
     def test_keep_iface_name_rules(self):
         plugin = make_plugin(InterfaceFinder, "/nonexistent")
-        for name in ["eth0", "br-lan", "wlan0-1", "adm0", "ra0", "eth10", "lo"]:
+        for name in ["eth0", "wlan0-1", "adm0", "ra0", "eth10", "lo", "lan-1"]:
             self.assertTrue(plugin._keep_iface(name), name)
         # Linux rules: at most 15 chars, no '/', no whitespace, not '.'/'..'.
         for name in ["", ".", "..", "eth0/1", "eth 0", "eth0\t",
-                     "abcdefghijklmn01", "1234"]:
+                     "abcdefghijklmn01", "1234", "atm0_", "eth0-"]:
             self.assertFalse(plugin._keep_iface(name), repr(name))
 
     def test_help_text_yields_no_interfaces(self):
@@ -304,7 +304,8 @@ class TestInterfaceFinder(unittest.TestCase):
             "ip -6 addr add fd00::1/64 dev br-lan\n"
             "route add default dev ppp0\n"
         )
-        self.assertEqual(found, {"eth1", "wan0", "br-lan", "ppp0"})
+        # br-lan and ppp0 are created at runtime (brctl/pppd): not collected.
+        self.assertEqual(found, {"eth1", "wan0"})
 
     def test_brctl_port_and_vconfig_parent(self):
         """Ports and VLAN parents must pre-exist; bridges/VLANs are made by the guest."""
@@ -342,16 +343,9 @@ class TestInterfaceFinder(unittest.TestCase):
         ("ifconfig wl0 up", {"wl0"}),
         ("ifconfig wlan0 down", {"wlan0"}),
         ("ifconfig ra0 up", {"ra0"}),
-        ("ifconfig br0 192.168.0.1 up", {"br0"}),
-        ("ifconfig br-lan up", {"br-lan"}),
-        ("ifconfig vlan1 up", {"vlan1"}),
-        ("ifconfig ppp0 mtu 1492", {"ppp0"}),
         ("ifconfig usb0 10.42.0.1 up", {"usb0"}),
         ("ifconfig rmnet0 up", {"rmnet0"}),
         ("ifconfig rmnet_data0 up", {"rmnet_data0"}),
-        ("ifconfig bond0 up", {"bond0"}),
-        ("ifconfig tun0 10.8.0.1 pointopoint 10.8.0.2", {"tun0"}),
-        ("ifconfig tap0 up", {"tap0"}),
         ("ifconfig eth10 up", {"eth10"}),
         ("ifconfig wlan0-1 up", {"wlan0-1"}),
         ("ifconfig eth0 hw ether 02:00:00:00:00:01", {"eth0"}),
@@ -366,7 +360,7 @@ class TestInterfaceFinder(unittest.TestCase):
         ('ifconfig "eth1" up', {"eth1"}),
         ("ifconfig 'wlan1' down", {"wlan1"}),
         ('ip link set "eth2" up', {"eth2"}),
-        ('ip addr add 10.0.0.1/24 dev "br1"', {"br1"}),
+        ('ip addr add 10.0.0.1/24 dev "eth5"', {"eth5"}),
         # ip link / ip addr
         ("ip link set eth0 up", {"eth0"}),
         ("ip link set dev wlan0 down", {"wlan0"}),
@@ -377,16 +371,15 @@ class TestInterfaceFinder(unittest.TestCase):
         ("ip addr flush eth2", {"eth2"}),
         ("ip address show dev usb0", {"usb0"}),
         ("ip -o link show wlan1", {"wlan1"}),
-        ("ip addr add 192.168.1.1/24 brd + dev br0", {"br0"}),
+        ("ip addr add 192.168.1.1/24 brd + dev eth3", {"eth3"}),
         ("ip -6 addr add fd00::1/64 dev eth0", {"eth0"}),
+        ("ip -6 route add default via fe80::1 dev wwan0", {"wwan0"}),
+        ("ip neigh flush dev eth4", {"eth4"}),
         ("ip addr del 10.0.0.1/24 dev eth1", {"eth1"}),
         # ip route / neigh / legacy route
         ("ip route add 10.0.0.0/8 via 192.168.1.254 dev eth1", {"eth1"}),
         ("ip route add default dev wwan0 metric 10", {"wwan0"}),
-        ("ip -6 route add default via fe80::1 dev ppp0", {"ppp0"}),
-        ("ip neigh flush dev br0", {"br0"}),
         ("route add -net 10.0.0.0 netmask 255.0.0.0 dev eth1", {"eth1"}),
-        ("route add default dev ppp0", {"ppp0"}),
         # brctl / vconfig / wireless tools
         ("brctl addif br0 eth0", {"eth0"}),
         ("brctl addif br-lan wl0.1", {"wl0"}),
@@ -395,6 +388,12 @@ class TestInterfaceFinder(unittest.TestCase):
         ("iwconfig wlan2 mode master", {"wlan2"}),
         ("iwpriv ra0 set SSID=testnet", {"ra0"}),
         ("iwpriv wlan1 set Channel=6", {"wlan1"}),
+        ("iwpriv wifi0 getCountry", {"wifi0"}),
+        # runtime-created device on the line, hardware parent kept
+        ("ifconfig eth0.5 up", {"eth0"}),
+        ("ip addr add 10.5.0.1/24 dev eth0.5", {"eth0"}),
+        ("ip link set dev eth1 master br0", {"eth1"}),
+        ("brctl addif br-lan eth2", {"eth2"}),
         # ifup/ifdown, ethtool
         ("ifup eth0", {"eth0"}),
         ("ifdown wlan0", {"wlan0"}),
@@ -426,6 +425,27 @@ class TestInterfaceFinder(unittest.TestCase):
         'ifconfig "$(nvram get lan_ifname)" up',
         "ifconfig `cat /tmp/wan_if` up",
         # interfaces the script creates itself
+        "ifconfig br0 192.168.0.1 up",
+        "ifconfig br-lan up",
+        "ifconfig vlan1 up",
+        "ifconfig ppp0 mtu 1492",
+        "ifconfig bond0 up",
+        "ifconfig tun0 10.8.0.1 pointopoint 10.8.0.2",
+        "ifconfig tap0 up",
+        "ip -6 route add default via fe80::1 dev ppp0",
+        "ip neigh flush dev br0",
+        "route add default dev ppp0",
+        "ip addr add 192.168.1.1/24 dev br0",
+        "ip route add 10.1.0.0/16 dev tun0 table 100",
+        "ip link set dev vlan1 up",
+        "ifconfig wg0 up",
+        "ip link set gre1 up",
+        "tc qdisc add dev ifb0 root",
+        "ip link set imq0 up",
+        "ifconfig pppoe-wan up",
+        "ip link set dev bond-mgmt up",
+        "ifconfig bridge0 up",
+        "wlanconfig ath0 create wlandev wifi0",
         "brctl addbr br0",
         "ip link add br0 type bridge",
         "ip link add link eth0 name eth0.10 type vlan id 10",
@@ -522,6 +542,7 @@ class TestInterfaceFinder(unittest.TestCase):
         _, sysfs = self._scan({"etc/init.d/S41sysfs": (
             "cat /sys/class/net/eth0/address\n"
             "cat /sys/class/net/wlan0/operstate\n"
+            "cat /sys/class/net/wlan0-1/operstate\n"
             "echo 1 > /sys/class/net/br-lan/bridge/multicast_snooping\n"
             "[ -d /sys/class/net/eth0.2 ] || vconfig add eth0 2\n"
             "cat /sys/class/net/lo/carrier\n"
@@ -530,8 +551,9 @@ class TestInterfaceFinder(unittest.TestCase):
             'snprintf(path, sizeof(path), "/sys/class/net/%s/carrier", ifname);\n'
             "ls /sys/class/net/\n"
         )})
-        # eth0.2 is cut at the '.', which yields its parent eth0.
-        self.assertEqual(sysfs, {"eth0", "wlan0", "br-lan", "lo"})
+        # eth0.2 is cut at the '.', which yields its parent eth0; br-lan is a
+        # bridge (runtime-created) and bonding_masters is not a device.
+        self.assertEqual(sysfs, {"eth0", "wlan0", "wlan0-1", "lo"})
 
     def test_init_script_example(self):
         """A whole generic network init script, mixing every context."""
@@ -558,14 +580,60 @@ echo 1 > /proc/sys/net/ipv4/ip_forward
         self.assertEqual(found, {"eth0", "wlan0", "ra0", "eth1"})
         self.assertEqual(sysfs, set())
 
+    def _scan_bytes(self, data):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "bin").mkdir()
+            Path(tmpdir, "bin", "netd").write_bytes(data)
+            result = make_plugin(InterfaceFinder, tmpdir).interfaces or {}
+        return set(result.get("commands", [])), set(result.get("sysfs", []))
+
+    def test_dev_does_not_span_binary_strings(self):
+        """An `ip `/`route ` in one NUL-terminated string must not pair with a
+        `dev X` in a later string."""
+        for data in [
+            b"\0ip prio 100\0\0tc class add dev eth7\0",
+            b"\0route \0x\0 dev mtd3\0",
+            b"\0skip ip \0%s\0\0some text\0 dev cpu0\0",
+            b"ip " + b"x" * 200 + b" dev eth9\n",   # too far on one line
+        ]:
+            with self.subTest(data=data[:40]):
+                self.assertEqual(self._scan_bytes(data), (set(), set()))
+        # Within one string it is still found.
+        found, _ = self._scan_bytes(b"\0ip addr add 10.0.0.1/24 dev eth6\0")
+        self.assertEqual(found, {"eth6"})
+
+    def test_no_match_across_newline(self):
+        for text in [
+            "ip route add default dev\neth28\n",
+            "ifconfig\nwlan9x=1\n",
+            "ip addr show\nusb0_mode=1\n",
+            "brctl addif br0\neth3\n",
+            "iwpriv\nra1 set x\n",
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(self._commands(text), set())
+
+    def test_runtime_created_dropped_parent_kept(self):
+        found = self._commands(
+            "ip addr add 192.168.1.1/24 dev br0\n"
+            "route add default dev ppp0\n"
+            "ip route add 10.1.0.0/16 dev tun0\n"
+            "vconfig add eth0 1\n"
+            "ip link set dev vlan1 up\n"
+            "ifconfig eth0.5 up\n"
+            "ip addr add 10.5.0.1/24 dev eth1.5\n"
+            "brctl addif br0 eth2\n"
+        )
+        self.assertEqual(found, {"eth0", "eth1", "eth2"})
+
     # Contexts that name an interface but are not scanned today. Listed so the
     # gap is visible; a change that starts collecting one fails the test below
     # for that line, which should then move to POSITIVE_LINES.
     NOT_COLLECTED_YET = [
         ("udhcpc -i eth1 -p /var/run/udhcpc.pid", {"eth1"}),
         ("udhcpc -b -i wan0 -s /etc/udhcpc.script", {"wan0"}),
-        ("dnsmasq --interface=br0 --dhcp-range=192.168.1.100,192.168.1.200", {"br0"}),
-        ("interface=br-lan", {"br-lan"}),                  # dnsmasq.conf
+        ("dnsmasq --interface=eth1 --dhcp-range=192.168.1.100,192.168.1.200", {"eth1"}),
+        ("interface=eth2", {"eth2"}),                      # dnsmasq.conf
         ("interface=wlan0\nbridge=br0\nssid=testnet", {"wlan0"}),  # hostapd.conf
         ("echo 1 > /proc/sys/net/ipv4/conf/eth0/proxy_arp", {"eth0"}),
         ("echo 0 > /proc/sys/net/ipv6/conf/eth1/disable_ipv6", {"eth1"}),

@@ -24,16 +24,30 @@ class InterfaceFinder(InitPlugin):
     # shape. Real names start with a letter and contain a digit (eth0, vlan1,
     # enp0s25, and underscore-segmented driver names like rmnet_mhi0,
     # pcie_mhi0, sipa_dummy0); English words don't contain digits.
-    NETDEV_SHAPE = re.compile(r"^[a-z][a-z0-9_.\-]*\d[a-z0-9_.\-]*$")
+    # The name must also end in a letter or digit: a trailing '_' or '-' is a
+    # cut-off scrape (`atm0_`), not a name.
+    NETDEV_SHAPE = re.compile(r"^[a-z][a-z0-9_.\-]*\d(?:[a-z0-9_.\-]*[a-z0-9])?$")
 
-    # OpenWrt-style named bridges/vlans (br-lan, br-wan, bond-mgmt) have no
-    # trailing number, so allow a known-prefix + hyphenated name explicitly.
-    NETDEV_NAMED = re.compile(r"^(?:br|bond|lan|wan)-[a-z0-9_]+$")
+    # Hyphenated names without a digit (lan-1 style uplinks). Named bridges and
+    # bonds (br-lan, bond-mgmt) are runtime-created and rejected below.
+    NETDEV_NAMED = re.compile(r"^(?:lan|wan)-[a-z0-9_]*[a-z0-9]$")
+
+    # Families userspace creates at runtime (brctl addbr, ip link add type
+    # bridge|bond|vlan|veth, vconfig, pppd, openvpn/tun, wireguard, tunnels,
+    # ifb/imq shapers) and container scaffolding. These come out of the
+    # `netdevs` config as pre-created stubs, which skips the guard in
+    # pyplugins/apis/net.py (RUNTIME_CREATED_IFACE): the firmware's own create
+    # then fails with EEXIST, and bridge/bond ioctls on the stub fail. Dotted
+    # VLAN sub-interfaces (eth0.2) are rejected too; their parent is kept.
+    RUNTIME_CREATED = re.compile(
+        r"^(?:(?:br|bridge|vlan)\d|br-|bond|ppp|tun|tap|wg|gre|ifb|imq"
+        r"|veth|docker|virbr)"
+    )
 
     # Genuinely standalone interface names with no digit (not NIC prefixes like
     # eth/wlan/br, whose numbered forms already match the shape rule).
     NETDEV_BARE: set[str] = {
-        "lo", "et", "lan", "wan", "ppp", "pppoe", "l2tp", "vpn", "dsl",
+        "lo", "et", "lan", "wan", "l2tp", "vpn", "dsl",
         "lte", "wwan", "sta", "mesh",
     }
 
@@ -48,8 +62,7 @@ class InterfaceFinder(InitPlugin):
             return False
         if iface.isnumeric() or iface in self.NETDEV_DENY:
             return False
-        # Container/virtual scaffolding is dynamic, never a firmware interface.
-        if iface.startswith(("veth", "docker", "virbr")):
+        if "." in iface or self.RUNTIME_CREATED.match(iface):
             return False
         if iface in self.NETDEV_BARE:
             return True
@@ -84,7 +97,9 @@ class InterfaceFinder(InitPlugin):
 
         # Each pattern anchors on a word boundary so a command name embedded in
         # another word ("skip addr", "pass -i") doesn't start a match.
-        ifconfig_matches = re.compile(rf"\bifconfig\s+{interface_regex}")
+        # Separators are [ \t], not \s, so a match never runs onto the next line
+        # (`... dev\neth28` must not yield eth28).
+        ifconfig_matches = re.compile(rf"\bifconfig[ \t]+{interface_regex}")
         # iproute2: `ip [opts] link|addr set|show|list|flush [dev] <name>`. Match
         # the OBJECT and COMMAND so the capture lands on the interface name, not
         # the sub-command keyword ('set' in `ip link set eth0`). add/del/replace
@@ -92,26 +107,30 @@ class InterfaceFinder(InitPlugin):
         # (`ip -6 addr add fd00::1/64 ...` would yield 'fd00'), so they are left
         # to the `dev <name>` pattern below.
         ip_link_matches = re.compile(
-            rf"\bip\s+(?:-\S+\s+)*(?:addr|address|link)\s+"
-            rf"(?:set|show|list|flush)?\s*(?:dev\s+)?{interface_regex}"
+            rf"\bip[ \t]+(?:-[^\s\x00]+[ \t]+)*(?:addr|address|link)[ \t]+"
+            rf"(?:set|show|list|flush)?[ \t]*(?:dev[ \t]+)?{interface_regex}"
         )
         # `ip|route ... dev <name>` anywhere later on the same line, e.g.
         # `ip addr add 10.0.0.1/24 dev eth0`, `route add default dev eth0`.
-        ip_dev_matches = re.compile(rf"\b(?:ip|route)\s+[^\n]*?\bdev\s+{interface_regex}")
-        ifup_down_matches = re.compile(rf"\bif(?:up|down)\s+{interface_regex}")
-        ethtool_matches = re.compile(rf"\bethtool\s+{interface_regex}")
+        # The gap stops at NUL and is bounded, so in a binary it can't pair an
+        # `ip ` in one string with a `dev X` in a later one.
+        ip_dev_matches = re.compile(
+            rf"\b(?:ip|route)[ \t]+[^\n\x00]{{0,120}}?\bdev[ \t]+{interface_regex}"
+        )
+        ifup_down_matches = re.compile(rf"\bif(?:up|down)[ \t]+{interface_regex}")
+        ethtool_matches = re.compile(rf"\bethtool[ \t]+{interface_regex}")
         # No `route add|del <X>` pattern: in net-tools `route` that operand is the
         # target (default, -net, an address), and it also fires inside
         # `ip -6 route add fd00:1::/64 ...` yielding 'fd00'. Devices on route
         # lines come from the `dev <name>` pattern above.
-        iwconfig_matches = re.compile(rf"\biw(?:config|priv)\s+{interface_regex}")
-        netstat_matches = re.compile(rf"\bnetstat\s+-r\s+{interface_regex}")
-        ss_matches = re.compile(rf"\bss\s+-i\s+{interface_regex}")
+        iwconfig_matches = re.compile(rf"\biw(?:config|priv)[ \t]+{interface_regex}")
+        netstat_matches = re.compile(rf"\bnetstat[ \t]+-r[ \t]+{interface_regex}")
+        ss_matches = re.compile(rf"\bss[ \t]+-i[ \t]+{interface_regex}")
         # Interfaces the firmware expects to exist already: the port in
         # `brctl addif <bridge> <port>` and the parent in `vconfig add <parent> <id>`.
         # (The bridge and VLAN devices themselves are created by the firmware.)
-        brctl_port_matches = re.compile(rf"\bbrctl\s+addif\s+\S+\s+{interface_regex}")
-        vconfig_matches = re.compile(rf"\bvconfig\s+add\s+{interface_regex}")
+        brctl_port_matches = re.compile(rf"\bbrctl[ \t]+addif[ \t]+[^\s\x00]+[ \t]+{interface_regex}")
+        vconfig_matches = re.compile(rf"\bvconfig[ \t]+add[ \t]+{interface_regex}")
 
         # Aggregate all patterns
         patterns = [
