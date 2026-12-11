@@ -53,6 +53,20 @@ ERRNO_REGEX = re.compile(
 syscalls = plugins.syscalls
 
 
+class _ReturnRows:
+    """Row logger for the return hook: like all_sys_ret, skips execve*, whose
+    rows come from the enter hook."""
+
+    def __init__(self, lg):
+        self.lg = lg
+        self.log_row_spec = lg.log_row_spec
+        self.log_row_info = lg.log_row_info
+
+    def log_row(self, info, args, retval, row):
+        if "execve" not in info[0]:
+            self.lg.log_row(info, args, retval, row)
+
+
 class PyPandaSysLog(Plugin):
     """
     Plugin for logging system call events to the database.
@@ -63,6 +77,16 @@ class PyPandaSysLog(Plugin):
     class Args(PluginArgs):
         procs: Optional[List[str]] = Field(
             default=None, description="Process names to filter syscall logging to. If unset, all processes are logged."
+        )
+        guest_rows: bool = Field(
+            default=True,
+            description="Have the guest driver build each row's strings (one portal exit per "
+                        "syscall) when it can; the host only inserts them.",
+        )
+        verify_guest_rows: bool = Field(
+            default=False,
+            description="Testing: build every row on the host as well and compare it with the "
+                        "guest's (results in syscall_rows_verify.txt). Slower than either.",
         )
 
     def __init__(self, panda) -> None:
@@ -97,25 +121,27 @@ class PyPandaSysLog(Plugin):
         self.monitor_enter_syscalls = [
             'execve', 'execveat', 'exit', 'exit_group', 'vfork', 'reboot', 'sigreturn', 'setcontext']
         args = {"procs": procs} if procs else {}
+        self.verify_rows = self.get_arg_bool("verify_guest_rows")
+        guest_rows = self.get_arg("guest_rows")
+        self.guest_rows = guest_rows is None or bool(guest_rows) or self.verify_rows
+        self._tuple_rows = None
+        self.verify_counts = {"match": 0, "mismatch": 0, "no_row": 0}
+        self.verify_diffs: List[str] = []
         self.enable(args)
 
     def enable(self, args={}):
         procs = args.get("procs", None)
-        if procs:
-            for proc in procs:
-                cb = syscalls.syscall("on_all_sys_return", comm_filter=proc, read_only=True)(
-                    self.all_sys_ret)
-                self.cbs.append(cb)
-                for sc in self.monitor_enter_syscalls:
-                    cb = syscalls.syscall(f"on_sys_{sc}_enter", comm_filter=proc, read_only=True)(
-                        self.sys_record_enter)
-                    self.cbs.append(cb)
-        else:
-            cb = syscalls.syscall("on_all_sys_return",
-                                  read_only=True)(self.all_sys_ret)
+        rows, ret_rows = {}, {}
+        if self.guest_rows:
+            rows = {"log_row": self, "log_row_fast": not self.verify_rows}
+            ret_rows = {"log_row": _ReturnRows(self), "log_row_fast": not self.verify_rows}
+        for proc in (procs or [None]):
+            filt = {"comm_filter": proc} if proc else {}
+            cb = syscalls.syscall("on_all_sys_return", read_only=True, **filt, **ret_rows)(
+                self.all_sys_ret)
             self.cbs.append(cb)
             for sc in self.monitor_enter_syscalls:
-                cb = syscalls.syscall(f"on_sys_{sc}_enter", read_only=True)(
+                cb = syscalls.syscall(f"on_sys_{sc}_enter", read_only=True, **filt, **rows)(
                     self.sys_record_enter)
                 self.cbs.append(cb)
 
@@ -169,6 +195,13 @@ class PyPandaSysLog(Plugin):
             'old_uid_t *', 'old_gid_t *', 'size_t *', 'off_t *', 'loff_t *',
             'u32 *', 'u64 *', 'timer_t *', 'aio_context_t *', 'unsigned *'
         })
+
+        self.ROW_KINDS = {
+            handle_fd: "SYSCALL_LOG_FD", handle_int: "SYSCALL_LOG_INT",
+            handle_str: "SYSCALL_LOG_STR", handle_str_array: "SYSCALL_LOG_STRV",
+            handle_ptr: "SYSCALL_LOG_PTR",
+        }
+        self.ARG_KEYS = tuple((f"arg{i}", f"arg{i}_repr") for i in range(6))
 
         # Pre-allocate the row template to avoid repeated dict growth/filling
         self.row_template = {
@@ -238,6 +271,9 @@ class PyPandaSysLog(Plugin):
 
         self.errcode_to_errname, self.errcode_to_explanation = parse_errors(
             content)
+        # retval -> retno_repr, for the guest-row path
+        self.retno_repr = {-code: f"{name}({self.errcode_to_explanation.get(code, '')})"
+                           for code, name in self.errcode_to_errname.items()}
 
     def cstr(self, x) -> str:
         if isinstance(x, str):
@@ -260,6 +296,92 @@ class PyPandaSysLog(Plugin):
             processors.append((argname, handler, is_gen, extra))
 
         return protoname, processors
+
+    # ---- guest-built rows (syscalls.syscall(log_row=self)) ----
+
+    def log_row_spec(self, proto):
+        """How the guest renders each argument: the same choices handle_syscall makes."""
+        _, processors = self.get_syscall_processors(proto)
+        spec = []
+        for name, handler, _, extra in processors:
+            suf = f"({extra})" if extra else ""
+            spec.append((self.ROW_KINDS.get(handler, "SYSCALL_LOG_UNSUPPORTED"), f"{name}=", suf))
+        return spec
+
+    def log_row_info(self, proto):
+        protoname, processors = self.get_syscall_processors(proto)
+        return protoname, len(processors)
+
+    def _row_from_guest(self, info, args, retval, row: bytes):
+        protoname, nargs = info
+        pieces = row.decode("latin-1").split("\0")
+        if len(pieces) != nargs + 2:
+            return None
+        d = {"name": protoname, "procname": pieces[0], "retno": retval,
+             "retno_repr": self.retno_repr.get(retval) or pieces[-1]}
+        keys = self.ARG_KEYS
+        for i in range(6):
+            k, kr = keys[i]
+            if i < nargs:
+                d[k] = args[i]
+                d[kr] = pieces[i + 1]
+            else:
+                d[k] = 0
+                d[kr] = ""
+        return d
+
+    ROW_COLUMNS = ["name", "retno", "retno_repr"] + [c for i in range(6) for c in (f"arg{i}", f"arg{i}_repr")]
+
+    def log_row(self, info, args, retval, row: bytes) -> None:
+        if self._tuple_rows is None:
+            cols = getattr(self.DB, "row_columns", lambda t: None)(Syscall)
+            self._tuple_rows = cols == self.ROW_COLUMNS
+        if self._tuple_rows:
+            protoname, nargs = info
+            pieces = row.decode("latin-1").split("\0")
+            if len(pieces) == nargs + 2:
+                vals = [protoname, retval, self.retno_repr.get(retval) or pieces[-1]]
+                for i in range(6):
+                    if i < nargs:
+                        vals += (args[i], pieces[i + 1])
+                    else:
+                        vals += (0, "")
+                self.DB.add_event_row(Syscall, pieces[0], 0, vals)
+                return
+        d = self._row_from_guest(info, args, retval, row)
+        if d is None:
+            self.logger.error(f"guest row for {info[0]} has the wrong shape; dropped")
+            return
+        self.DB.add_event(Syscall, d)
+
+    def _verify_row(self, syscall, proto, row_data) -> None:
+        lay = plugins.syscalls._row_layout
+        if not lay or syscall.log_row_status != lay["ok"]:
+            self.verify_counts["no_row"] += 1
+            return
+        try:
+            ptr = syscall.log_row
+            row = plugins.mem.read_bytes_panda(plugins.mem._get_cpu(), getattr(ptr, "address", ptr),
+                                               syscall.log_row_len)
+        except ValueError:
+            self.verify_counts["no_row"] += 1
+            return
+        args = tuple(int(self.cast("target_ulong", syscall.args[i])) for i in range(6))
+        mine = self._row_from_guest(self.log_row_info(proto), args, row_data["retno"], row)
+        want = {k: v for k, v in row_data.items() if k != "proc_id"}
+        if mine == want:
+            self.verify_counts["match"] += 1
+            return
+        self.verify_counts["mismatch"] += 1
+        if len(self.verify_diffs) < 200:
+            diff = {k: (want.get(k), (mine or {}).get(k)) for k in want if not mine or want.get(k) != mine.get(k)}
+            self.verify_diffs.append(f"{row_data['name']} {row_data['procname']!r}: {diff!r}")
+
+    def uninit(self) -> None:
+        if self.verify_rows:
+            with open(join(self.outdir, "syscall_rows_verify.txt"), "w") as f:
+                f.write(f"{self.verify_counts}\n")
+                f.write("\n".join(self.verify_diffs) + "\n")
 
     def sys_record_enter(self, regs, proto, syscall, *args) -> None:
         yield from self.handle_syscall(regs, proto, syscall)
@@ -342,4 +464,6 @@ class PyPandaSysLog(Plugin):
             row_data["procname"] = proc_args[0]
         else:
             row_data["procname"] = "[none]"
+        if self.verify_rows:
+            self._verify_row(syscall, proto, row_data)
         self.DB.add_event(Syscall, row_data)
