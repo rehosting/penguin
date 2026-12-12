@@ -1,0 +1,101 @@
+# Network devices added, renamed and deleted from four guest tasks at once,
+# while a fifth task reads every device's sysfs attributes (including the
+# sample netdevs whose stats are served by a host callback) and a sixth
+# renames and flaps a device penguin created (igloonet). Afterwards the guest
+# deletes a second penguin-created device, which runs igloonet's dellink.
+#
+# Kernel crashes and warnings are caught by test.py's console scan; this
+# patch only checks that the guest got through the churn and that the
+# network stack still works afterwards.
+plugins:
+  verifier:
+    conditions:
+      stress_netdev_churn:
+        type: file_contains
+        file: console.log
+        string: "/tests/stress_netdev_churn.sh PASS"
+
+netdevs:
+  - ncp0
+  - ncp1
+
+static_files:
+  /tests/stress_netdev_churn.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      bb=/igloo/utils/busybox
+      N=20   # add/rename/delete rounds per churn task
+      T=30   # upper bound on the reader, in seconds
+      fail() { echo "FAIL: $*"; exit 1; }
+      now() { $bb cut -d. -f1 /proc/uptime; }
+      mk() {
+        $bb ip link add "$1" type dummy 2>/dev/null ||
+          $bb ip link add "$1" type veth peer name "${1}p" 2>/dev/null
+      }
+      churn() {
+        d=$1; i=0; ok=0
+        while [ $i -lt $N ]; do
+          mk $d && ok=$((ok+1))
+          $bb ip link set $d up 2>/dev/null
+          $bb cat /sys/class/net/$d/operstate /sys/class/net/$d/statistics/tx_bytes >/dev/null 2>&1
+          $bb ip link set $d down 2>/dev/null
+          $bb ip link set $d name ${d}r 2>/dev/null
+          $bb cat /sys/class/net/${d}r/address >/dev/null 2>&1
+          $bb ip link set ${d}r name $d 2>/dev/null
+          $bb ip link del $d 2>/dev/null
+          i=$((i+1))
+        done
+        echo "churn $d: created $ok/$N"
+        echo $ok > /tmp/ncs_$d
+      }
+      flap() {
+        i=0
+        while [ $i -lt $N ]; do
+          $bb ip link set ncp0 down
+          $bb ip link set ncp0 name ncp0r
+          $bb cat /sys/class/net/ncp0r/statistics/rx_bytes >/dev/null
+          $bb ip link set ncp0r name ncp0
+          $bb ip link set ncp0 up
+          i=$((i+1))
+        done 2>/dev/null
+        echo "flap ncp0: $N rounds"
+      }
+      reader() {
+        end=$(( $(now) + T )); n=0
+        while [ $(now) -lt $end ] && [ ! -e /tmp/ncs_done ]; do
+          for f in /sys/class/net/*/operstate /sys/class/net/*/statistics/rx_bytes; do
+            $bb cat $f >/dev/null 2>&1
+            n=$((n+1))
+          done
+        done
+        echo "reader: $n reads"
+      }
+
+      reader & rpid=$!
+      churn nc0 & p0=$!
+      churn nc1 & p1=$!
+      churn nc2 & p2=$!
+      churn nc3 & p3=$!
+      flap & pf=$!
+      wait $p0 $p1 $p2 $p3 $pf
+      $bb touch /tmp/ncs_done
+      wait $rpid
+
+      for d in nc0 nc1 nc2 nc3; do
+        [ "$($bb cat /tmp/ncs_$d 2>/dev/null)" -ge 1 ] 2>/dev/null || fail "$d was never created"
+      done
+      mk ncz || fail "cannot add a device after the churn"
+      $bb ip link del ncz || fail "cannot delete a device after the churn"
+      link=$($bb ip link show dev ncp0) || fail "penguin device ncp0 is gone"
+      case "$link" in
+        *"<"*UP*">"*) ;;
+        *) fail "penguin device ncp0 is not up: $link" ;;
+      esac
+      # Penguin registers its devices deletable; deleting one from the guest
+      # runs the driver's dellink and frees the device under the host's feet.
+      $bb ip link del ncp1 || fail "cannot delete penguin device ncp1"
+      [ ! -e /sys/class/net/ncp1 ] || fail "ncp1 is still in sysfs after delete"
+      echo "stress_netdev_churn: done"
+      exit 0

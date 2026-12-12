@@ -407,12 +407,14 @@ def test_every_standalone_ci_fixture_exists():
     assert not missing, f"CI runs fixtures that do not exist: {missing}"
 
 
-def test_test_py_rejects_a_fixture_that_does_not_exist():
+def test_test_py_rejects_a_fixture_that_does_not_exist(monkeypatch):
     """load_config only logs a patch it cannot find, so `test.py -t <typo>`
     would boot base_config with no fixture in it. It must refuse up front,
     before it touches docker."""
     import importlib.util
     from click.testing import CliRunner
+    # test.py imports its sibling console_scan.py, as it does when run as a script.
+    monkeypatch.syspath_prepend(str(TARGET))
     spec = importlib.util.spec_from_file_location("_test_target_cli",
                                                   TARGET / "test.py")
     mod = importlib.util.module_from_spec(spec)

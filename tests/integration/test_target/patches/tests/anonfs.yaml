@@ -28,12 +28,9 @@ plugins:
         type: file_contains
         file: console.log
         string: "/tests/anonfs_sock_py.py PASS"
-      # The socket tests above only see return values; an oops in close or
-      # release after the last call would still let them pass.
-      anonfs_no_kernel_oops:
-        type: file_not_contains
-        file: console.log
-        string: "Oops"
+      # The socket tests above only see return values. An oops in close or
+      # release after the last call is caught by test.py's kernel console
+      # scan (console_scan.py), which fails the run on any crash report.
 
 static_files:
   /tests/anonfs_test.sh:

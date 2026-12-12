@@ -14,6 +14,13 @@ core:
   # netbinds always reports (so the gdbserver bind check still passes) and shell
   # coverage self-gates in busybox via IGLOO_NO_SHELL_COV.
   analysis_scope: firmware
+  # Print every kernel message on the console, so console_scan.py sees the
+  # KERN_WARNING reports (WARN(), lockdep, "suspicious RCU usage") that
+  # `quiet` (console_loglevel 4) hides. This must not depend on which test
+  # patches are applied: `test.py -t` drops all of them. ignore_loglevel also
+  # holds if something in the guest lowers /proc/sys/kernel/printk.
+  kernel_quiet: false
+  kernel_cmdline_append: ignore_loglevel
 
 env:
   igloo_init: /run_tests.sh
@@ -94,6 +101,11 @@ patches:
   # put it back here with the driver bump.
   # - ./patches/tests/portal_mem_pressure.yaml
   - ./patches/tests/user_write_faults.yaml
+  # Stress tests for igloo_driver paths that a crash would otherwise hide
+  # in. Kernel crashes and warnings fail the run through test.py's console
+  # scan. The 2-vCPU one (syscall_strfilter_smp.yaml) runs on its own with -t.
+  - ./patches/tests/stress_netdev_churn.yaml
+  - ./patches/tests/stress_sock_fd_exhaust.yaml
   # - ./patches/tests/uboot_env_cmp.yaml
 
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 import logging
 import os
 import sys
@@ -8,6 +9,8 @@ import click
 import shutil
 import subprocess
 import yaml
+
+import console_scan
 
 logging.basicConfig(
     level=logging.INFO,
@@ -43,7 +46,44 @@ def penguin_run(config, image, name=None):
     except subprocess.CalledProcessError:
         logger.error("Penguin run failed, showing last 50 lines from log:")
         subprocess.run(["tail", "-n", "50", proj_dir / Path("test_log.txt")])
-        sys.exit(1)
+        return False
+    return True
+
+
+def latest_results():
+    latest = TEST_DIR / "results" / "latest"
+    return latest.resolve() if latest.exists() else None
+
+
+def scan_kernel_console(arch, kernel, allow_file, previous_results):
+    """Run console_scan.py on this run's console.log and write its reports.
+
+    Writes console_scan.{txt,json,xml} next to console.log, and a Markdown
+    table to the GitHub job summary when there is one. Returns the scan
+    result, or None when this run left no console.log to scan.
+    """
+    latest = latest_results()
+    if latest is None or latest == previous_results:
+        logger.warning("This run made no results directory; kernel console not scanned")
+        return None
+    console = latest / "console.log"
+    if not console.exists():
+        logger.warning(f"No {console}; kernel console not scanned")
+        return None
+    label = f"{arch} {kernel}"
+    allow = console_scan.load_allowlist(allow_file) if allow_file else []
+    result = console_scan.scan_console(console, allow, arch, str(kernel))
+    report = console_scan.format_text(result, label)
+    (latest / "console_scan.txt").write_text(report + "\n")
+    (latest / "console_scan.json").write_text(json.dumps(result, indent=1) + "\n")
+    console_scan.write_junit(result, latest / "console_scan.xml", label)
+    step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if step_summary:
+        with open(step_summary, "a") as f:
+            f.write(console_scan.format_markdown(result, label))
+    for line in report.splitlines():
+        (logger.error if result["summary"]["unallowed"] else logger.info)(line)
+    return result
 
 
 def assert_docs_built():
@@ -125,7 +165,8 @@ def create_tar_gz_with_binaries(dest_tar_gz, files_dict):
                 tar.add(tmpdir_path / fname, arcname=fname)
 
 
-def run_test(kernel, arch, image, test_file=None, docs_only=False, execution_mode="qemu", name="test_target"):
+def run_test(kernel, arch, image, test_file=None, docs_only=False, execution_mode="qemu", name="test_target",
+             scan_console=True, console_allow=None):
     # Create tar.gz with several binary files at the root
     files_dict = {
         "helloworld": b"helloworld\0",
@@ -190,13 +231,34 @@ def run_test(kernel, arch, image, test_file=None, docs_only=False, execution_mod
             shutil.copyfile(state_preset, state_dest)
             logger.info(f"Placed preset nvram_state.yaml from {state_preset.name}")
 
-    penguin_run(new_config, image, name)
+    previous_results = latest_results()
+    ran = penguin_run(new_config, image, name)
     if docs_only:
+        if not ran:
+            sys.exit(1)
         # A docs-only run builds documentation and exits without emulating,
         # so assert the docs artifacts rather than a successful penguin run.
         assert_docs_built()
-    else:
+        logger.info("Test completed")
+        return
+
+    # Scan the kernel console before judging the run, so a crash is reported
+    # even when it also made penguin or the verifier fail.
+    scan = scan_kernel_console(arch, kernel, console_allow, previous_results) if scan_console else None
+    if not ran:
+        sys.exit(1)
+    problems = []
+    try:
         assert_penguin_run_succeeded()
+    except AssertionError as e:
+        problems.append(str(e))
+    if scan and scan["summary"]["unallowed"]:
+        problems.append(
+            f"Kernel console has {scan['summary']['unallowed']} crash/warning report(s) "
+            f"not in the allowlist ({', '.join(scan['summary']['kinds'])}); "
+            f"see results/latest/console_scan.txt")
+    if problems:
+        raise AssertionError("\n".join(problems))
     logger.info("Test completed")
 
 
@@ -219,7 +281,11 @@ NONDEFAULT_KERNEL_ARCHES = {
 @click.option("--test-file", "-t", default=None, help="Run specific test file from patches/tests/ - no prefix needed (e.g., bash.yaml)")
 @click.option("--docs-only", is_flag=True, help="Only build the docs and leave. Useful for CI.")
 @click.option("--mode", "-m", default="qemu", type=click.Choice(["qemu", "kvm"]))
-def test(kernel, arch, image, name, test_file, docs_only, mode):
+@click.option("--no-console-scan", is_flag=True,
+              help="Do not fail the run on kernel crashes and warnings in console.log (see console_scan.py).")
+@click.option("--console-allow", default=str(console_scan.default_allowlist()), show_default=True,
+              help="Allowlist of known kernel splats for the console scan ('' for none).")
+def test(kernel, arch, image, name, test_file, docs_only, mode, no_console_scan, console_allow):
     if docs_only:
         logger.info("Docs only mode enabled, will only build docs and exit")
         kernel = ['4.10']
@@ -233,6 +299,10 @@ def test(kernel, arch, image, name, test_file, docs_only, mode):
         logger.info(f"Running specific test: {test_file} for {kernel} on {arch}")
     else:
         logger.info(f"Running all tests for {kernel} on {arch}")
+
+    if console_allow and not no_console_scan:
+        # A broken allowlist should stop the run here, not after the first guest.
+        console_scan.load_allowlist(console_allow)
 
     # Allow DEFAULT_ARCHES plus any arches referenced in NONDEFAULT_KERNEL_ARCHES
     allowed_arches = set(DEFAULT_ARCHES)
@@ -264,6 +334,8 @@ def test(kernel, arch, image, name, test_file, docs_only, mode):
                 docs_only,
                 execution_mode=mode,
                 name=name or "test_target",
+                scan_console=not no_console_scan,
+                console_allow=console_allow or None,
             )
 
 

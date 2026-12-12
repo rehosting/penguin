@@ -1,0 +1,12 @@
+# Known kernel splats that console_scan.py does not fail the run on.
+#
+# Keep this short. Every entry needs a reason that says where the splat comes
+# from and when the entry can be deleted. Scope each entry as tightly as the
+# evidence allows (kind, arch, kernel, and a `trace` regex that pins the call
+# path), so a new bug with the same headline still fails the run.
+#
+# Fields (see console_scan.py): kind, match (regex on the report's headline
+# lines), trace (regex on the whole report), arch, kernel, reason.
+
+# Empty: penguin pins an igloo_driver with no known splats on the CI cells.
+[]

@@ -366,14 +366,24 @@ jobs:
         if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'armel' && matrix.kernel == '4.10' }}
         run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t entropy_unblock.yaml
 
+      # String-filter hook churn on 2 vCPUs. core.smp is one value per boot,
+      # and the merged suite runs on 1 vCPU, so this runs on its own. The race
+      # it targets (a hook's pattern freed while another CPU matches it) needs
+      # a second CPU. Runs on the two 6.13 cells the driver CI also uses.
+      - name: Isolated fixture -- syscall_strfilter_smp (x86_64/6.13, aarch64/6.13)
+        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.kernel == '6.13' && (matrix.arch == 'x86_64' || matrix.arch == 'aarch64') }}
+        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t syscall_strfilter_smp.yaml
+
       - name: Test Report
         uses: dorny/test-reporter@v2.1.1
         if: ${{ needs.changes.outputs.run_tests == 'true'  && ((success() || failure()) && github.event.pull_request.head.repo.full_name == github.repository)}}
         with:
           # Per (arch, kernel) so parallel jobs don't collide on the report name.
           name: ${{ matrix.arch }}-${{ matrix.kernel }}-test-results
-          # Update the glob pattern here to only match numbered folders
-          path: ${{ github.workspace }}/tests/integration/test_target/results/[0-9]*/verifier.xml
+          # Update the glob pattern here to only match numbered folders.
+          # console_scan.xml is test.py's kernel console scan: one case per
+          # test that printed a kernel crash or warning.
+          path: ${{ github.workspace }}/tests/integration/test_target/results/[0-9]*/verifier.xml,${{ github.workspace }}/tests/integration/test_target/results/[0-9]*/console_scan.xml
           reporter: java-junit
 
       - name: Debug info

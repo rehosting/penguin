@@ -41,11 +41,12 @@ plugins:
           - "/tests/shell_cov.sh:18,exit 0"
       # /run_tests.sh is a host_file with a relative host_path; its text is
       # only found if that path is taken relative to the project directory.
-      # Its last line is written to the trace when the run ends.
+      # Its last line is written to the trace when the run ends. Keep the line
+      # number in step with scripts/run_tests.sh.
       shell_cov+trace_host_file:
         type: file_contains
         file: shell_cov_trace.csv
-        string: "/run_tests.sh:17,exit 0"
+        string: "/run_tests.sh:21,exit 0"
 
 static_files:
   /tests/shell_cov.sh:
