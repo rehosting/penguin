@@ -3,6 +3,8 @@ import json
 import logging
 import os
 import sys
+import threading
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 import click
@@ -25,9 +27,77 @@ TEST_DIR = Path(__file__).resolve().parent
 proj_dir = Path(__file__).resolve().parent
 
 
-def penguin_run(config, image, name=None):
-    wrapper_dir = os.path.dirname(os.path.dirname(SCRIPT_PATH))
-    cmd = [wrapper_dir + "/penguin"]
+WRAPPER = os.path.join(os.path.dirname(os.path.dirname(SCRIPT_PATH)), "penguin")
+WATCH_POLL = 2.0        # seconds between console checks while the guest runs
+STOP_GRACE = 60         # `docker stop -t`: SIGTERM, then SIGKILL after this many seconds
+STOP_WAIT = 120         # seconds to wait for the run to exit after that
+
+
+def latest_results():
+    latest = TEST_DIR / "results" / "latest"
+    return latest.resolve() if latest.exists() else None
+
+
+def _container_name(name):
+    """The container name the wrapper gives `--name NAME` (it appends
+    PENGUIN_NAME_SUFFIX on shared CI daemons)."""
+    suffix = os.environ.get("PENGUIN_NAME_SUFFIX")
+    return f"{name}-{suffix}" if suffix else name
+
+
+def _stop_run(proc, name):
+    """Stop the run with SIGTERM to its container (`docker stop`), then
+    SIGKILL after STOP_GRACE seconds. A penguin that handles SIGTERM stops
+    gracefully and keeps its final results; one that does not is killed after
+    the grace period. The wrapper then removes the container (--rm) and its
+    network (EXIT trap). This is the stop that `penguin down` starts with, but
+    not `penguin down` itself: that also reaps every idle penguin network on
+    the Docker daemon, which on a shared CI daemon can belong to another job.
+    Kill the wrapper only if the run is still there long after that."""
+    if name:
+        cmd = ["docker", "stop", "-t", str(STOP_GRACE), _container_name(name)]
+        logger.error(f"Stopping the run: {' '.join(cmd)}")
+        subprocess.run(cmd, check=False, timeout=STOP_GRACE + 60)
+    else:
+        proc.terminate()
+    try:
+        proc.wait(timeout=STOP_WAIT)
+    except subprocess.TimeoutExpired:
+        logger.error("Run still alive after docker stop; killing the wrapper")
+        proc.kill()
+
+
+def _watch_console(proc, previous_results, watch, name, wedge):
+    """While the run is alive, feed its console.log to ``watch`` (a
+    console_scan.ConsoleWatch). If the guest is wedged after a crash, stop the
+    run and record the description in ``wedge`` (a one-item list)."""
+    console = None
+    while proc.poll() is None:
+        time.sleep(WATCH_POLL)
+        if console is None:
+            latest = latest_results()
+            if latest is None or latest == previous_results or not (latest / "console.log").exists():
+                continue        # this run has not started its guest yet
+            console = latest / "console.log"
+        try:
+            text = console.read_text(errors="replace")
+        except OSError:
+            continue
+        now = time.monotonic()
+        watch.update(text, now)
+        crash = watch.wedged(now)
+        if crash is not None and proc.poll() is None:
+            wedge.append(console_scan.describe_wedge(crash, watch.quiet))
+            logger.error(wedge[0])
+            _stop_run(proc, name)
+            return
+
+
+def penguin_run(config, image, name=None, watch=None, previous_results=None):
+    """Run penguin. Returns (ran, wedge): ran is True if it exited 0; wedge is
+    None, or the description of the crash the guest was wedged after when
+    ``watch`` (a console_scan.ConsoleWatch) made test.py stop the run."""
+    cmd = [WRAPPER]
     if name:
         cmd.extend(["--name", name])
     cmd.extend([
@@ -36,26 +106,26 @@ def penguin_run(config, image, name=None):
         "run",
         config,
     ])
+    proc = subprocess.Popen(cmd)
+    wedge = []
+    watcher = None
+    if watch is not None:
+        watcher = threading.Thread(target=_watch_console, daemon=True,
+                                   args=(proc, previous_results, watch, name, wedge))
+        watcher.start()
     try:
-        subprocess.run(
-            cmd,
-            check=True,
-            # stdout=open(proj_dir / Path("test_log.txt"), "w"),
-            # stderr=subprocess.STDOUT,
-        )
-    except subprocess.CalledProcessError:
-        logger.error("Penguin run failed, showing last 50 lines from log:")
-        subprocess.run(["tail", "-n", "50", proj_dir / Path("test_log.txt")])
-        return False
-    return True
+        rc = proc.wait()
+    except BaseException:
+        proc.terminate()
+        raise
+    if watcher is not None:
+        watcher.join()
+    if rc != 0:
+        logger.error(f"Penguin run failed (exit status {rc})")
+    return rc == 0, (wedge[0] if wedge else None)
 
 
-def latest_results():
-    latest = TEST_DIR / "results" / "latest"
-    return latest.resolve() if latest.exists() else None
-
-
-def scan_kernel_console(arch, kernel, allow_file, previous_results):
+def scan_kernel_console(arch, kernel, allow_file, previous_results, warn_report_only=False, wedge=None):
     """Run console_scan.py on this run's console.log and write its reports.
 
     Writes console_scan.{txt,json,xml} next to console.log, and a Markdown
@@ -72,7 +142,9 @@ def scan_kernel_console(arch, kernel, allow_file, previous_results):
         return None
     label = f"{arch} {kernel}"
     allow = console_scan.load_allowlist(allow_file) if allow_file else []
-    result = console_scan.scan_console(console, allow, arch, str(kernel))
+    result = console_scan.scan_console(console, allow, arch, str(kernel), warn_report_only=warn_report_only)
+    if wedge:
+        result["summary"]["wedged"] = wedge
     report = console_scan.format_text(result, label)
     (latest / "console_scan.txt").write_text(report + "\n")
     (latest / "console_scan.json").write_text(json.dumps(result, indent=1) + "\n")
@@ -81,8 +153,9 @@ def scan_kernel_console(arch, kernel, allow_file, previous_results):
     if step_summary:
         with open(step_summary, "a") as f:
             f.write(console_scan.format_markdown(result, label))
+    failed = result["summary"]["unallowed"] or wedge
     for line in report.splitlines():
-        (logger.error if result["summary"]["unallowed"] else logger.info)(line)
+        (logger.error if failed else logger.warning if result["summary"]["report_only"] else logger.info)(line)
     return result
 
 
@@ -166,7 +239,8 @@ def create_tar_gz_with_binaries(dest_tar_gz, files_dict):
 
 
 def run_test(kernel, arch, image, test_file=None, docs_only=False, execution_mode="qemu", name="test_target",
-             scan_console=True, console_allow=None):
+             scan_console=True, console_allow=None, warn_report_only=False,
+             wedge_quiet=console_scan.DEFAULT_WEDGE_QUIET):
     # Create tar.gz with several binary files at the root
     files_dict = {
         "helloworld": b"helloworld\0",
@@ -232,7 +306,11 @@ def run_test(kernel, arch, image, test_file=None, docs_only=False, execution_mod
             logger.info(f"Placed preset nvram_state.yaml from {state_preset.name}")
 
     previous_results = latest_results()
-    ran = penguin_run(new_config, image, name)
+    watch = None
+    if wedge_quiet and not docs_only:
+        allow = console_scan.load_allowlist(console_allow) if console_allow else []
+        watch = console_scan.ConsoleWatch(wedge_quiet, allow, arch, str(kernel))
+    ran, wedge = penguin_run(new_config, image, name, watch, previous_results)
     if docs_only:
         if not ran:
             sys.exit(1)
@@ -244,10 +322,15 @@ def run_test(kernel, arch, image, test_file=None, docs_only=False, execution_mod
 
     # Scan the kernel console before judging the run, so a crash is reported
     # even when it also made penguin or the verifier fail.
-    scan = scan_kernel_console(arch, kernel, console_allow, previous_results) if scan_console else None
-    if not ran:
-        sys.exit(1)
+    scan = (scan_kernel_console(arch, kernel, console_allow, previous_results, warn_report_only, wedge)
+            if scan_console else None)
     problems = []
+    if wedge:
+        problems.append(f"Run stopped: {wedge}")
+    if not ran:
+        if problems:
+            raise AssertionError("\n".join(problems))
+        sys.exit(1)
     try:
         assert_penguin_run_succeeded()
     except AssertionError as e:
@@ -285,7 +368,14 @@ NONDEFAULT_KERNEL_ARCHES = {
               help="Do not fail the run on kernel crashes and warnings in console.log (see console_scan.py).")
 @click.option("--console-allow", default=str(console_scan.default_allowlist()), show_default=True,
               help="Allowlist of known kernel splats for the console scan ('' for none).")
-def test(kernel, arch, image, name, test_file, docs_only, mode, no_console_scan, console_allow):
+@click.option("--warn-report-only", is_flag=True,
+              help="Report kernel warnings (WARN splats, taint W) in the console scan without failing the run. "
+                   "Crashes, BUG, KASAN, lockups etc. still fail it.")
+@click.option("--wedge-timeout", type=float, default=console_scan.DEFAULT_WEDGE_QUIET, show_default=True,
+              help="Stop the run (docker stop) when the console stays quiet this many seconds after a "
+                   "crash-class kernel splat. 0 disables.")
+def test(kernel, arch, image, name, test_file, docs_only, mode, no_console_scan, console_allow,
+         warn_report_only, wedge_timeout):
     if docs_only:
         logger.info("Docs only mode enabled, will only build docs and exit")
         kernel = ['4.10']
@@ -300,7 +390,7 @@ def test(kernel, arch, image, name, test_file, docs_only, mode, no_console_scan,
     else:
         logger.info(f"Running all tests for {kernel} on {arch}")
 
-    if console_allow and not no_console_scan:
+    if console_allow and (not no_console_scan or wedge_timeout):
         # A broken allowlist should stop the run here, not after the first guest.
         console_scan.load_allowlist(console_allow)
 
@@ -336,6 +426,8 @@ def test(kernel, arch, image, name, test_file, docs_only, mode, no_console_scan,
                 name=name or "test_target",
                 scan_console=not no_console_scan,
                 console_allow=console_allow or None,
+                warn_report_only=warn_report_only,
+                wedge_quiet=wedge_timeout,
             )
 
 
