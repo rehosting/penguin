@@ -1060,7 +1060,7 @@ class LiveImage(Plugin):
             data = script_bytes[offset:end]
             self.logger.debug(
                 f"portalcall_get: {path}, writing {len(data)} bytes")
-            yield from plugins.mem.write_bytes(buffer_ptr, data)
+            yield from plugins.mem.write_bytes(buffer_ptr, data, owned=True)
             return len(data)
         staged_dir = getattr(self, "staged_dir", None)
         if staged_dir is None:
@@ -1082,7 +1082,9 @@ class LiveImage(Plugin):
             data = f.read(chunk_size)
         self.logger.debug(
             f"portalcall_get: writing {len(data)} bytes from file {file_path}")
-        yield from plugins.mem.write_bytes(buffer_ptr, data)
+        # hyp_file_op's own buffer: see Mem.write_bytes(owned=...). A 32 MiB
+        # chunk through the guest costs ~8000 round trips.
+        yield from plugins.mem.write_bytes(buffer_ptr, data, owned=True)
         return len(data)
 
     @plugins.portalcall.portalcall(MAGIC_PUT)
