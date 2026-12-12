@@ -92,11 +92,22 @@ def test_large_user_write_is_queued_whole_while_the_portal_defers(tmp_path, iglo
     assert m._deferred == [(USER, data)] and m.direct == []
 
 
-def test_write_with_an_explicit_pid_is_not_queued(tmp_path, igloo_ko_isf):
-    m, hop = _load(tmp_path, igloo_ko_isf)
+def test_no_memory_op_takes_a_pid(tmp_path, igloo_ko_isf):
+    # The driver's memory ops act on a kernel address or the current process
+    # and never read the header's pid, so mem no longer offers one.
+    import inspect
+    m, _ = _load(tmp_path, igloo_ko_isf)
+    ops = [n for n, f in inspect.getmembers(type(m), inspect.isfunction)
+           if n.split("_")[0] in ("read", "write", "memset", "memcmp")]
+    assert "write_bytes" in ops and "read_str" in ops
+    assert [n for n in ops if "pid" in inspect.signature(getattr(m, n)).parameters] == []
+
+
+def test_a_user_write_is_always_queued_while_the_portal_defers(tmp_path, igloo_ko_isf):
+    m, _ = _load(tmp_path, igloo_ko_isf)
     m._deferred = []
-    cmds, _ = _drive(m.write_bytes(USER, b"ab", pid=7))
-    assert [c.op for c in cmds] == [hop.HYPER_OP_WRITE] and m._deferred == []
+    cmds, n = _drive(m.write_bytes(USER, b"ab"))
+    assert (cmds, n) == ([], 2) and m._deferred == [(USER, b"ab")]
 
 
 def test_a_read_sends_the_queue_first(tmp_path, igloo_ko_isf):
