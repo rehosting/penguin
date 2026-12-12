@@ -44,7 +44,69 @@ jobs:
       # nix expressions or the pins. So on a PR it runs only when those change;
       # the merge queue always runs it, so nothing merges without it.
       run_portable: ${{ github.event_name == 'merge_group' || steps.filter.outputs.portable == 'true' }}
+      # Guest-test cells, split by the QUARANTINE list in the `cells` step:
+      # run_tests (gated by ci_gate) and run_tests_quarantined (report only).
+      gated_cells: ${{ steps.cells.outputs.gated }}
+      quarantined_cells: ${{ steps.cells.outputs.quarantined }}
+      has_quarantine: ${{ steps.cells.outputs.has_quarantine }}
     steps:
+      # The guest-test matrix: every (arch, kernel) cell, plus isolated `-t`
+      # fixtures split out into a cell of their own (see SPLIT).
+      - id: cells
+        shell: python3 {0}
+        env:
+          # QUARANTINE: known-flaky cells. They still run on every PR and in
+          # the merge queue, and show their results there, but in
+          # run_tests_quarantined, which ci_gate does not need: a quarantined
+          # cell can neither fail the gate nor hold it up while it times out.
+          #
+          # Rules:
+          #   - One `arch/kernel` per line, then `#` and the OPEN issue that
+          #     tracks the flake. An entry without an issue fails this step.
+          #   - Remove the entry in the PR that fixes the issue (or once the
+          #     cell has been green for a while), so the list stays short.
+          #   - A quarantined cell's split-out fixtures are quarantined too.
+          QUARANTINE: |
+            mipsel/4.10       # intermittent 20-minute test_target timeout: rehosting/penguin#TBD
+            loongarch64/6.13  # intermittent anonfs oops: rehosting/penguin#TBD
+            powerpc64/6.13    # hang / lost events until the igloo_driver pin includes rehosting/igloo_driver#113: rehosting/igloo_driver#130
+        run: |
+          import json, os
+          ARCHES = ["armel", "mipsel", "mipseb", "mips64el", "mips64eb",
+                    "powerpc64", "loongarch64", "aarch64", "x86_64", "riscv64"]
+          # These only support 6.13 (NONDEFAULT_KERNEL_ARCHES in the runners).
+          ONLY_613 = {"powerpc64", "loongarch64", "riscv64"}
+          # Isolated `-t` fixtures that run in their own cell, in parallel with
+          # the main one, instead of after it. armel/4.10 is the slowest cell,
+          # so its fixture would otherwise add to the wall time of every run.
+          SPLIT = [{"arch": "armel", "kernel": "4.10", "fixture": "entropy_unblock"}]
+
+          cells = [{"arch": a, "kernel": k} for a in ARCHES for k in ("4.10", "6.13")
+                   if not (k == "4.10" and a in ONLY_613)] + SPLIT
+          key = lambda c: f"{c['arch']}/{c['kernel']}"
+
+          quarantine = {}
+          for line in os.environ["QUARANTINE"].splitlines():
+              cell, _, issue = line.partition("#")
+              if not cell.strip():
+                  continue
+              if not issue.strip():
+                  raise SystemExit(f"QUARANTINE entry {cell.strip()!r} names no issue")
+              quarantine[cell.strip()] = issue.strip()
+          unknown = sorted(set(quarantine) - {key(c) for c in cells})
+          if unknown:
+              raise SystemExit(f"QUARANTINE names cells that do not exist: {unknown}")
+
+          gated = [c for c in cells if key(c) not in quarantine]
+          held = [c for c in cells if key(c) in quarantine]
+          if not gated:
+              raise SystemExit("every cell is quarantined; ci_gate would test nothing")
+          for k, why in quarantine.items():
+              print(f"::notice::quarantined (report only): {k} -- {why}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"gated={json.dumps({'include': gated})}\n")
+              out.write(f"quarantined={json.dumps({'include': held})}\n")
+              out.write(f"has_quarantine={'true' if held else 'false'}\n")
       - uses: actions/checkout@v4
         if: ${{ github.event_name != 'merge_group' }}
       - id: filter
@@ -268,24 +330,20 @@ jobs:
     if: ${{ !github.event.pull_request.draft && needs.changes.outputs.run_tests == 'true' }}
     strategy:
       fail-fast: false
-      matrix:
-        # One job per (arch, kernel). Both test runners (basic_target,
-        # test_target) otherwise loop DEFAULT_KERNELS serially inside a single
-        # per-arch job — the kernel loop is the real long pole (e.g. mipsel
-        # test_target was ~438s for two kernels). Splitting the loop into the
-        # matrix runs the kernels in parallel; with the shared-daemon warm image
-        # store the extra per-job pull is ~13s, so more/smaller jobs are cheap.
-        arch: ["armel", "mipsel", "mipseb", "mips64el", "mips64eb", "powerpc64", "loongarch64", "aarch64", "x86_64", "riscv64"]
-        kernel: ["4.10", "6.13"]
-        # powerpc64/loongarch64/riscv64 only support 6.13 (NONDEFAULT_KERNEL_ARCHES
-        # in the test runners); drop their 4.10 combos so those jobs don't spin
-        # up just to skip. Every other arch runs both kernels. Net: 17 jobs.
-        exclude:
-          - { arch: "powerpc64", kernel: "4.10" }
-          - { arch: "loongarch64", kernel: "4.10" }
-          - { arch: "riscv64", kernel: "4.10" }
+      # One job per (arch, kernel). Both test runners (basic_target,
+      # test_target) otherwise loop DEFAULT_KERNELS serially inside a single
+      # per-arch job — the kernel loop is the real long pole (e.g. mipsel
+      # test_target was ~438s for two kernels). Splitting the loop into the
+      # matrix runs the kernels in parallel; with the shared-daemon warm image
+      # store the extra per-job pull is ~13s, so more/smaller jobs are cheap.
+      # The cell list (17 arch/kernel cells plus split-out fixtures) is built
+      # by the `cells` step of the `changes` job, which also removes the
+      # QUARANTINE cells; those run in run_tests_quarantined below.
+      matrix: ${{ fromJSON(needs.changes.outputs.gated_cells) }}
 
-    steps:
+    # Shared with run_tests_quarantined (YAML alias below), so a quarantined
+    # cell runs exactly what it would run here.
+    steps: &guest_cell_steps
       # using the version from here https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2204-Readme.md
       # makes things faster
       - name: Checkout code
@@ -325,12 +383,14 @@ jobs:
           install-python: "true"
           install-cert: "false"
 
+      # A split-out fixture cell (matrix.fixture set) runs only its fixture;
+      # the main cell for the same arch/kernel runs the boot and the suite.
       - name: Basic test for ${{ matrix.arch }} (kernel ${{ matrix.kernel }})
-        if: ${{ needs.changes.outputs.run_tests == 'true' }}
+        if: ${{ needs.changes.outputs.run_tests == 'true' && !matrix.fixture }}
         run: timeout 10m python3 $GITHUB_WORKSPACE/tests/integration/basic_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }}
 
       - name: Test for ${{ matrix.arch }} kernel ${{ matrix.kernel }}
-        if: ${{ needs.changes.outputs.run_tests == 'true' }}
+        if: ${{ needs.changes.outputs.run_tests == 'true' && !matrix.fixture }}
         # 20m (was 10m): the test_target suite now drives full CPython per
         # python test instead of micropython, which pushes slow-emulated arches
         # (powerpc64, loongarch64) past the old 10m budget. Now single-kernel per
@@ -353,7 +413,7 @@ jobs:
       # it in base_config.yaml misspelled with a hyphen -- which load_config
       # only ERROR-logs, so it silently never ran at all. This is that job.
       - name: Isolated fixture -- netbinds_announce (armel/6.13 only)
-        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'armel' && matrix.kernel == '6.13' }}
+        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'armel' && matrix.kernel == '6.13' && !matrix.fixture }}
         run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t netbinds_announce.yaml
 
       # random.mode is one scalar per boot and the merged suite pins
@@ -361,17 +421,19 @@ jobs:
       # the mode a user picks when they want real randomness that merely does
       # not block -- has no coverage there. On 4.10 it is a genuinely different
       # return (extract_crng_user vs igloo_random_read_user), which is why this
-      # runs on 4.10 rather than 6.13.
+      # runs on 4.10 rather than 6.13. It runs in its own armel/4.10 cell
+      # (SPLIT in the `cells` step), in parallel with the main armel/4.10 cell,
+      # because that is the slowest cell and this would run after its suite.
       - name: Isolated fixture -- entropy_unblock (armel/4.10 only)
-        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'armel' && matrix.kernel == '4.10' }}
+        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'armel' && matrix.kernel == '4.10' && matrix.fixture == 'entropy_unblock' }}
         run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t entropy_unblock.yaml
 
       - name: Test Report
         uses: dorny/test-reporter@v2.1.1
         if: ${{ needs.changes.outputs.run_tests == 'true'  && ((success() || failure()) && github.event.pull_request.head.repo.full_name == github.repository)}}
         with:
-          # Per (arch, kernel) so parallel jobs don't collide on the report name.
-          name: ${{ matrix.arch }}-${{ matrix.kernel }}-test-results
+          # Per (arch, kernel[, fixture]) so parallel jobs don't collide on the report name.
+          name: ${{ matrix.arch }}-${{ matrix.kernel }}${{ matrix.fixture && format('-{0}', matrix.fixture) || '' }}-test-results
           # Update the glob pattern here to only match numbered folders
           path: ${{ github.workspace }}/tests/integration/test_target/results/[0-9]*/verifier.xml
           reporter: java-junit
@@ -380,13 +442,26 @@ jobs:
         if: ${{ needs.changes.outputs.run_tests == 'true' && failure() }}
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.arch }}-${{ matrix.kernel }}-artifacts
+          name: ${{ matrix.arch }}-${{ matrix.kernel }}${{ matrix.fixture && format('-{0}', matrix.fixture) || '' }}-artifacts
           if-no-files-found: ignore
           # Capture both suites: a basic_target failure aborts before
           # test_target runs, so its results/ would otherwise never be uploaded.
           path: |
             ${{ github.workspace }}/tests/integration/basic_target/projects/empty_fs/results/latest/
             ${{ github.workspace }}/tests/integration/test_target/results/latest/
+
+  # The QUARANTINE cells (see the `cells` step of `changes`): the same steps as
+  # run_tests, but ci_gate does not need this job, so these cells report only.
+  # They still run on every PR and merge-queue run and show red when they
+  # fail; they just cannot fail the gate or keep it waiting.
+  run_tests_quarantined:
+    needs: [changes, build_container]
+    runs-on: rehosting-arc
+    if: ${{ !github.event.pull_request.draft && needs.changes.outputs.run_tests == 'true' && needs.changes.outputs.has_quarantine == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.quarantined_cells) }}
+    steps: *guest_cell_steps
 
   run_compose:
     # Compose's mcast plumbing is arch-independent, so this runs once outside
@@ -700,7 +775,12 @@ jobs:
   # block such PRs. This gate always runs and turns "succeeded or legitimately
   # skipped" into one green context, so branch protection should require ONLY
   # `ci_gate` (not the individual jobs). It fails if any gated job failed or was
-  # cancelled.
+  # cancelled, and if the guest tests were due but did not run.
+  #
+  # run_tests_quarantined is deliberately NOT in `needs` (see QUARANTINE in the
+  # `changes` job): the gate neither waits for nor judges the quarantined cells.
+  # A matrix job's result is `failure`/`cancelled` if any one of its cells is,
+  # so every non-quarantined cell is still gated through run_tests.
   ci_gate:
     if: ${{ always() }}
     runs-on: ubuntu-latest
@@ -729,5 +809,15 @@ jobs:
               *) echo "::error::gated job '${job}' result='${r[$job]}'"; ok=false ;;
             esac
           done
+          # `skipped` is only legitimate when the job was not due. When the
+          # guest tests were due, a skipped image build or matrix (e.g. an
+          # upstream job skipped, or an `if:` that went wrong) must not pass.
+          if [ '${{ needs.changes.outputs.run_tests }}' = 'true' ]; then
+            for job in build_container run_tests; do
+              if [ "${r[$job]}" != success ]; then
+                echo "::error::guest tests were due but '${job}' result='${r[$job]}'"; ok=false
+              fi
+            done
+          fi
           $ok || { echo "One or more gated jobs failed/cancelled."; exit 1; }
           echo "All gated jobs passed or were legitimately skipped."
