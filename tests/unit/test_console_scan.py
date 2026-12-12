@@ -629,3 +629,88 @@ def test_stop_run_sends_sigterm_to_the_named_container(ttpy, monkeypatch):
     ttpy._stop_run(P(), "test_target")
     assert calls == [["docker", "stop", "-t", "60", "test_target"],
                      ["docker", "stop", "-t", "60", "test_target-pod7"]]
+
+
+# ---- ConsoleWatch stall: a console silent for `stall` s before the suite
+# finished, crash or no crash
+
+def _feed_stall(watch, steps, after=600):
+    """Like _feed, for watch.stalled()."""
+    steps = list(steps)
+    t, text = 0.0, ""
+    end = steps[-1][0] + after
+    while t <= end:
+        while steps and steps[0][0] <= t:
+            text = steps.pop(0)[1]
+        watch.update(text, t)
+        if watch.stalled(t):
+            return t
+        t += 2
+    return None
+
+
+TAINT_END = "test_target kernel taint mask: 12288\n"
+
+
+def test_stall_silent_console_stops_and_names_the_test():
+    text = BOOT + "Running test slow.sh\n"
+    w = cs.ConsoleWatch(quiet=120, stall=150)
+    fired = _feed_stall(w, [(0, BOOT), (40, text)])
+    assert fired is not None and 40 + 150 <= fired <= 40 + 152
+    assert w.crash is None and w.test == "slow.sh" and w.last_line == "Running test slow.sh"
+    line = cs.describe_stall(w, fired)
+    assert line.startswith("guest console silent for 150 s during test slow.sh")
+    assert "'Running test slow.sh'" in line and "stall_diagnostics.txt" in line
+
+
+def test_stall_steady_output_never_stops():
+    steps, text = [], BOOT
+    for t in range(0, 3000, 140):           # a line every 140 s, for 50 minutes
+        text += f"Running test t{t}.sh\n"
+        steps.append((t, text))
+    assert _feed_stall(cs.ConsoleWatch(stall=150), steps, after=0) is None
+
+
+def test_stall_output_resets_the_silence():
+    w = cs.ConsoleWatch(stall=150)
+    for t, text in [(0, BOOT), (140, BOOT + "x\n"), (280, BOOT + "x\ny\n")]:
+        w.update(text, t)
+        assert not w.stalled(t)
+    assert not w.stalled(429) and w.stalled(430)
+
+
+def test_stall_not_after_the_suite_finished():
+    # penguin's own shutdown after the last test can be quiet for a long time
+    for tail in [TAINT_END, TAINT_END + END, END]:
+        w = cs.ConsoleWatch(stall=150)
+        assert _feed_stall(w, [(0, BOOT), (60, BOOT + tail)], after=1200) is None, tail
+        assert w.finished
+
+
+def test_stall_disabled_by_zero():
+    assert _feed_stall(cs.ConsoleWatch(stall=0), [(0, BOOT)], after=3000) is None
+
+
+def test_stall_before_wedge_mentions_the_crash():
+    w = cs.ConsoleWatch(quiet=120, stall=60)
+    fired = _feed_stall(w, [(0, BOOT + CRASH)])
+    assert fired == 60 and w.wedged(fired) is None
+    assert "earlier crash splat at console.log:" in cs.describe_stall(w, fired)
+
+
+def test_stall_test_marker_split_across_reads():
+    w = cs.ConsoleWatch(stall=150)
+    w.update(BOOT + "Running te", 0)
+    w.update(BOOT + "Running test split.sh\n", 2)
+    assert w.test == "split.sh"
+
+
+def test_stall_longest_silence():
+    w = cs.ConsoleWatch(stall=150)
+    text = BOOT
+    for t, add in [(0, ""), (10, "Running test b.sh\n"), (100, "/tests/b.sh PASS\n"),
+                   (110, "Running test c.sh\n"), (130, TAINT_END)]:
+        text += add
+        w.update(text, t)
+    w.update(text + END, 900)               # shutdown silence does not count
+    assert w.longest == (90, "b.sh")
