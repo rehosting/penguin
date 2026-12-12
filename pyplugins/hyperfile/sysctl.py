@@ -1,5 +1,5 @@
 from penguin import Plugin, plugins
-from hyper.portal import PortalCmd
+from hyper.portal import PortalCmd, log_portal_op_failure, portal_result_kind
 from hyper.consts import HYPER_OP as hop
 from typing import List, Dict, Generator, Optional, Tuple
 # Assuming SysctlFile is added to base models to mirror ProcFile
@@ -187,8 +187,8 @@ class Sysctl(Plugin):
             )
 
             # Since we now return HYPER_RESP_READ_NUM, result will be > 0 on success
-            if result is None or result <= 0:
-                self.logger.error(f"Failed to register sysctl '{fname}'")
+            if portal_result_kind(result) != "ok":
+                log_portal_op_failure(self.logger, f"sysctl '{fname}'", result)
                 continue
             self.logger.debug(
                 f"Registered sysctl '{fname}' with kernel (id={result})")

@@ -1,0 +1,55 @@
+# tests/integration/test_target/patches/tests/sysfs_file_as_dir.yaml
+# S5 and the dir-as-file guard: an existing kernel FILE used as a dir must be
+# refused (-ENOTDIR; main did kobject_get() on a struct attribute), and an
+# existing kernel DIR named as a file must be refused, not removed. A kernfs
+# mount point (/sys/kernel/debug, no kobject) is refused too, without the
+# duplicate-name WARN. All kernels/arches.
+plugins:
+  verifier:
+    conditions:
+      sysfs_file_as_dir:
+        type: file_contains
+        file: console.log
+        string: "/tests/sysfs_file_as_dir.sh PASS"
+
+pseudofiles:
+  /sys/class/net/ksys2/address/portal_f:
+    read:
+      model: const_buf
+      val: "f2"
+    write:
+      model: discard
+  /sys/class/net/ksys2/statistics:
+    read:
+      model: const_buf
+      val: "notadir"
+    write:
+      model: discard
+  /sys/kernel/debug/portal_dbg:
+    read:
+      model: const_buf
+      val: "d"
+    write:
+      model: discard
+
+static_files:
+  /tests/sysfs_file_as_dir.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      set -ux
+      bb=/igloo/utils/busybox
+      fail() { echo "FAIL: $*"; exit 1; }
+      expect() {  # expect <path> <value>
+        [ -e "$1" ] || fail "$1 missing"
+        v=$($bb cat "$1") || fail "cat $1"
+        [ "$v" = "$2" ] || fail "$1 = '$v', want '$2'"
+      }
+
+      $bb ip link show dev ksys2 || fail "ksys2 not registered"
+      a=$($bb cat /sys/class/net/ksys2/address) || fail "address unreadable"
+      case "$a" in *:*:*:*:*:*) ;; *) fail "address looks wrong: $a" ;; esac
+      [ -d /sys/class/net/ksys2/statistics ] || fail "statistics/ was removed or replaced"
+      $bb cat /sys/class/net/ksys2/statistics/rx_bytes || fail "statistics/rx_bytes broken"
+      echo "/tests/sysfs_file_as_dir.sh PASS"
+    mode: 73

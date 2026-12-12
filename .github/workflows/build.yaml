@@ -374,6 +374,13 @@ jobs:
         if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.kernel == '6.13' && (matrix.arch == 'x86_64' || matrix.arch == 'aarch64') }}
         run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t syscall_strfilter_smp.yaml
 
+      # Portal sysfs ops racing the kernel removing the netdev they target, on
+      # 2 vCPUs. Like syscall_strfilter_smp it needs core.smp: 2, so it can't
+      # join the merged suite; same two 6.13 cells.
+      - name: Isolated fixture -- sysfs_race_smp (x86_64/6.13, aarch64/6.13)
+        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.kernel == '6.13' && (matrix.arch == 'x86_64' || matrix.arch == 'aarch64') }}
+        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t sysfs_race_smp.yaml
+
       - name: Test Report
         uses: dorny/test-reporter@v2.1.1
         if: ${{ needs.changes.outputs.run_tests == 'true'  && ((success() || failure()) && github.event.pull_request.head.repo.full_name == github.repository)}}

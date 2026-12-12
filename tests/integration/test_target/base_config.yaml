@@ -83,6 +83,16 @@ patches:
   - ./patches/tests/nvram.yaml
   - ./patches/tests/static_fs.yaml
   - ./patches/tests/sysfs_test.yaml
+  - ./patches/tests/sysfs_netns.yaml
+  - ./patches/tests/sysfs_runtime_iface.yaml
+  - ./patches/tests/sysfs_netdev_order.yaml
+  - ./patches/tests/sysfs_link_borrow.yaml
+  - ./patches/tests/sysfs_group_dir.yaml
+  - ./patches/tests/sysfs_file_as_dir.yaml
+  - ./patches/tests/sysfs_ops_abi.yaml
+  - ./patches/tests/sysfs_ns_other.yaml
+  - ./patches/tests/sysfs_netdev_delete.yaml
+  - ./patches/tests/sysfs_host_failure.yaml
   - ./patches/tests/sysctl_test.yaml
   - ./patches/tests/mtd_test.yaml
   - ./patches/tests/anonfs.yaml

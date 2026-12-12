@@ -1,0 +1,668 @@
+# tests/integration/test_target/patches/tests/sysfs_race_smp.yaml
+# Races between portal sysfs ops and the kernel removing the netdev they
+# target. Needs 2 vCPUs, so it sets core.smp: 2 and is NOT in base_config.yaml
+# (that would make the whole merged suite SMP). Run it on its own:
+#   test.py -t sysfs_race_smp.yaml
+# Meaningful on SMP kernels (armel, arm64, x86_64 4.10; every 6.13 cell). On
+# UP kernels (4.10 mips*) the second vCPU is unused and the test still has to
+# pass.
+#
+# What it aims at (igloo_driver portal-kernel-parents-v2):
+#  - file create TOCTOU: the parent kobject is checked, the op sleeps, then the
+#    file is added; `ip link del` in between used to hit BUG_ON(!kobj->sd)
+#    (4.10) or a NULL deref in sysfs_add_file_to_group() (statistics/ and
+#    bridge/ below are attribute groups);
+#  - resolve_child reading a netdev's kobject that is being freed;
+#  - lost interrupt-word updates (a netdev event missed: the control check).
+# Every bridge here is deferred (EAGAIN) at boot and created by the host in
+# the window after the guest registers it, while another task deletes it.
+#
+# Behaviour checked in the guest: the script finishes (a BUG_ON or oops in the
+# portal kills the task holding the portal mutex, and every later op hangs),
+# and a control bridge added after the churn gets all its files (the portal
+# still works and still hears netdev events).
+# Kernel splats are caught by test.py's console scan (console_scan.py).
+core:
+  smp: 2
+plugins:
+  verifier:
+    conditions:
+      sysfs_race_smp:
+        type: file_contains
+        file: console.log
+        string: "/tests/sysfs_race_smp.sh PASS"
+
+pseudofiles:
+  /sys/class/net/br71/kp_a:
+    read:
+      model: const_buf
+      val: "a"
+    write:
+      model: discard
+  /sys/class/net/br71/kp_b:
+    read:
+      model: const_buf
+      val: "b"
+    write:
+      model: discard
+  /sys/class/net/br71/kp_c:
+    read:
+      model: const_buf
+      val: "c"
+    write:
+      model: discard
+  /sys/class/net/br71/statistics/kp_s1:
+    read:
+      model: const_buf
+      val: "s1"
+    write:
+      model: discard
+  /sys/class/net/br71/statistics/kp_s2:
+    read:
+      model: const_buf
+      val: "s2"
+    write:
+      model: discard
+  /sys/class/net/br71/bridge/kp_br:
+    read:
+      model: const_buf
+      val: "br"
+    write:
+      model: discard
+  /sys/devices/virtual/net/br71/kp_v:
+    read:
+      model: const_buf
+      val: "v"
+    write:
+      model: discard
+  /sys/class/net/br72/kp_a:
+    read:
+      model: const_buf
+      val: "a"
+    write:
+      model: discard
+  /sys/class/net/br72/kp_b:
+    read:
+      model: const_buf
+      val: "b"
+    write:
+      model: discard
+  /sys/class/net/br72/kp_c:
+    read:
+      model: const_buf
+      val: "c"
+    write:
+      model: discard
+  /sys/class/net/br72/statistics/kp_s1:
+    read:
+      model: const_buf
+      val: "s1"
+    write:
+      model: discard
+  /sys/class/net/br72/statistics/kp_s2:
+    read:
+      model: const_buf
+      val: "s2"
+    write:
+      model: discard
+  /sys/class/net/br72/bridge/kp_br:
+    read:
+      model: const_buf
+      val: "br"
+    write:
+      model: discard
+  /sys/devices/virtual/net/br72/kp_v:
+    read:
+      model: const_buf
+      val: "v"
+    write:
+      model: discard
+  /sys/class/net/br73/kp_a:
+    read:
+      model: const_buf
+      val: "a"
+    write:
+      model: discard
+  /sys/class/net/br73/kp_b:
+    read:
+      model: const_buf
+      val: "b"
+    write:
+      model: discard
+  /sys/class/net/br73/kp_c:
+    read:
+      model: const_buf
+      val: "c"
+    write:
+      model: discard
+  /sys/class/net/br73/statistics/kp_s1:
+    read:
+      model: const_buf
+      val: "s1"
+    write:
+      model: discard
+  /sys/class/net/br73/statistics/kp_s2:
+    read:
+      model: const_buf
+      val: "s2"
+    write:
+      model: discard
+  /sys/class/net/br73/bridge/kp_br:
+    read:
+      model: const_buf
+      val: "br"
+    write:
+      model: discard
+  /sys/devices/virtual/net/br73/kp_v:
+    read:
+      model: const_buf
+      val: "v"
+    write:
+      model: discard
+  /sys/class/net/br74/kp_a:
+    read:
+      model: const_buf
+      val: "a"
+    write:
+      model: discard
+  /sys/class/net/br74/kp_b:
+    read:
+      model: const_buf
+      val: "b"
+    write:
+      model: discard
+  /sys/class/net/br74/kp_c:
+    read:
+      model: const_buf
+      val: "c"
+    write:
+      model: discard
+  /sys/class/net/br74/statistics/kp_s1:
+    read:
+      model: const_buf
+      val: "s1"
+    write:
+      model: discard
+  /sys/class/net/br74/statistics/kp_s2:
+    read:
+      model: const_buf
+      val: "s2"
+    write:
+      model: discard
+  /sys/class/net/br74/bridge/kp_br:
+    read:
+      model: const_buf
+      val: "br"
+    write:
+      model: discard
+  /sys/devices/virtual/net/br74/kp_v:
+    read:
+      model: const_buf
+      val: "v"
+    write:
+      model: discard
+  /sys/class/net/br75/kp_a:
+    read:
+      model: const_buf
+      val: "a"
+    write:
+      model: discard
+  /sys/class/net/br75/kp_b:
+    read:
+      model: const_buf
+      val: "b"
+    write:
+      model: discard
+  /sys/class/net/br75/kp_c:
+    read:
+      model: const_buf
+      val: "c"
+    write:
+      model: discard
+  /sys/class/net/br75/statistics/kp_s1:
+    read:
+      model: const_buf
+      val: "s1"
+    write:
+      model: discard
+  /sys/class/net/br75/statistics/kp_s2:
+    read:
+      model: const_buf
+      val: "s2"
+    write:
+      model: discard
+  /sys/class/net/br75/bridge/kp_br:
+    read:
+      model: const_buf
+      val: "br"
+    write:
+      model: discard
+  /sys/devices/virtual/net/br75/kp_v:
+    read:
+      model: const_buf
+      val: "v"
+    write:
+      model: discard
+  /sys/class/net/br76/kp_a:
+    read:
+      model: const_buf
+      val: "a"
+    write:
+      model: discard
+  /sys/class/net/br76/kp_b:
+    read:
+      model: const_buf
+      val: "b"
+    write:
+      model: discard
+  /sys/class/net/br76/kp_c:
+    read:
+      model: const_buf
+      val: "c"
+    write:
+      model: discard
+  /sys/class/net/br76/statistics/kp_s1:
+    read:
+      model: const_buf
+      val: "s1"
+    write:
+      model: discard
+  /sys/class/net/br76/statistics/kp_s2:
+    read:
+      model: const_buf
+      val: "s2"
+    write:
+      model: discard
+  /sys/class/net/br76/bridge/kp_br:
+    read:
+      model: const_buf
+      val: "br"
+    write:
+      model: discard
+  /sys/devices/virtual/net/br76/kp_v:
+    read:
+      model: const_buf
+      val: "v"
+    write:
+      model: discard
+  /sys/class/net/br77/kp_a:
+    read:
+      model: const_buf
+      val: "a"
+    write:
+      model: discard
+  /sys/class/net/br77/kp_b:
+    read:
+      model: const_buf
+      val: "b"
+    write:
+      model: discard
+  /sys/class/net/br77/kp_c:
+    read:
+      model: const_buf
+      val: "c"
+    write:
+      model: discard
+  /sys/class/net/br77/statistics/kp_s1:
+    read:
+      model: const_buf
+      val: "s1"
+    write:
+      model: discard
+  /sys/class/net/br77/statistics/kp_s2:
+    read:
+      model: const_buf
+      val: "s2"
+    write:
+      model: discard
+  /sys/class/net/br77/bridge/kp_br:
+    read:
+      model: const_buf
+      val: "br"
+    write:
+      model: discard
+  /sys/devices/virtual/net/br77/kp_v:
+    read:
+      model: const_buf
+      val: "v"
+    write:
+      model: discard
+  /sys/class/net/br78/kp_a:
+    read:
+      model: const_buf
+      val: "a"
+    write:
+      model: discard
+  /sys/class/net/br78/kp_b:
+    read:
+      model: const_buf
+      val: "b"
+    write:
+      model: discard
+  /sys/class/net/br78/kp_c:
+    read:
+      model: const_buf
+      val: "c"
+    write:
+      model: discard
+  /sys/class/net/br78/statistics/kp_s1:
+    read:
+      model: const_buf
+      val: "s1"
+    write:
+      model: discard
+  /sys/class/net/br78/statistics/kp_s2:
+    read:
+      model: const_buf
+      val: "s2"
+    write:
+      model: discard
+  /sys/class/net/br78/bridge/kp_br:
+    read:
+      model: const_buf
+      val: "br"
+    write:
+      model: discard
+  /sys/devices/virtual/net/br78/kp_v:
+    read:
+      model: const_buf
+      val: "v"
+    write:
+      model: discard
+  /sys/class/net/br79/kp_a:
+    read:
+      model: const_buf
+      val: "a"
+    write:
+      model: discard
+  /sys/class/net/br79/kp_b:
+    read:
+      model: const_buf
+      val: "b"
+    write:
+      model: discard
+  /sys/class/net/br79/kp_c:
+    read:
+      model: const_buf
+      val: "c"
+    write:
+      model: discard
+  /sys/class/net/br79/statistics/kp_s1:
+    read:
+      model: const_buf
+      val: "s1"
+    write:
+      model: discard
+  /sys/class/net/br79/statistics/kp_s2:
+    read:
+      model: const_buf
+      val: "s2"
+    write:
+      model: discard
+  /sys/class/net/br79/bridge/kp_br:
+    read:
+      model: const_buf
+      val: "br"
+    write:
+      model: discard
+  /sys/devices/virtual/net/br79/kp_v:
+    read:
+      model: const_buf
+      val: "v"
+    write:
+      model: discard
+  /sys/class/net/br80/kp_a:
+    read:
+      model: const_buf
+      val: "a"
+    write:
+      model: discard
+  /sys/class/net/br80/kp_b:
+    read:
+      model: const_buf
+      val: "b"
+    write:
+      model: discard
+  /sys/class/net/br80/kp_c:
+    read:
+      model: const_buf
+      val: "c"
+    write:
+      model: discard
+  /sys/class/net/br80/statistics/kp_s1:
+    read:
+      model: const_buf
+      val: "s1"
+    write:
+      model: discard
+  /sys/class/net/br80/statistics/kp_s2:
+    read:
+      model: const_buf
+      val: "s2"
+    write:
+      model: discard
+  /sys/class/net/br80/bridge/kp_br:
+    read:
+      model: const_buf
+      val: "br"
+    write:
+      model: discard
+  /sys/devices/virtual/net/br80/kp_v:
+    read:
+      model: const_buf
+      val: "v"
+    write:
+      model: discard
+  /sys/class/net/br81/kp_a:
+    read:
+      model: const_buf
+      val: "a"
+    write:
+      model: discard
+  /sys/class/net/br81/kp_b:
+    read:
+      model: const_buf
+      val: "b"
+    write:
+      model: discard
+  /sys/class/net/br81/kp_c:
+    read:
+      model: const_buf
+      val: "c"
+    write:
+      model: discard
+  /sys/class/net/br81/statistics/kp_s1:
+    read:
+      model: const_buf
+      val: "s1"
+    write:
+      model: discard
+  /sys/class/net/br81/statistics/kp_s2:
+    read:
+      model: const_buf
+      val: "s2"
+    write:
+      model: discard
+  /sys/class/net/br81/bridge/kp_br:
+    read:
+      model: const_buf
+      val: "br"
+    write:
+      model: discard
+  /sys/devices/virtual/net/br81/kp_v:
+    read:
+      model: const_buf
+      val: "v"
+    write:
+      model: discard
+  /sys/class/net/br82/kp_a:
+    read:
+      model: const_buf
+      val: "a"
+    write:
+      model: discard
+  /sys/class/net/br82/kp_b:
+    read:
+      model: const_buf
+      val: "b"
+    write:
+      model: discard
+  /sys/class/net/br82/kp_c:
+    read:
+      model: const_buf
+      val: "c"
+    write:
+      model: discard
+  /sys/class/net/br82/statistics/kp_s1:
+    read:
+      model: const_buf
+      val: "s1"
+    write:
+      model: discard
+  /sys/class/net/br82/statistics/kp_s2:
+    read:
+      model: const_buf
+      val: "s2"
+    write:
+      model: discard
+  /sys/class/net/br82/bridge/kp_br:
+    read:
+      model: const_buf
+      val: "br"
+    write:
+      model: discard
+  /sys/devices/virtual/net/br82/kp_v:
+    read:
+      model: const_buf
+      val: "v"
+    write:
+      model: discard
+  /sys/class/net/br89/kp_a:
+    read:
+      model: const_buf
+      val: "a"
+    write:
+      model: discard
+  /sys/class/net/br89/kp_b:
+    read:
+      model: const_buf
+      val: "b"
+    write:
+      model: discard
+  /sys/class/net/br89/kp_c:
+    read:
+      model: const_buf
+      val: "c"
+    write:
+      model: discard
+  /sys/class/net/br89/statistics/kp_s1:
+    read:
+      model: const_buf
+      val: "s1"
+    write:
+      model: discard
+  /sys/class/net/br89/statistics/kp_s2:
+    read:
+      model: const_buf
+      val: "s2"
+    write:
+      model: discard
+  /sys/class/net/br89/bridge/kp_br:
+    read:
+      model: const_buf
+      val: "br"
+    write:
+      model: discard
+  /sys/devices/virtual/net/br89/kp_v:
+    read:
+      model: const_buf
+      val: "v"
+    write:
+      model: discard
+
+static_files:
+  /tests/sysfs_race_smp.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      set -u
+      bb=/igloo/utils/busybox
+      fail() { echo "FAIL: $*"; exit 1; }
+      NAMES="br71 br72 br73 br74 br75 br76 br77 br78 br79 br80 br81 br82"
+      CTRL=br89
+      ROUNDS=3
+      echo "sysfs_race_smp: cpus=$($bb nproc) kernel=$($bb uname -r)"
+
+      # Task A adds each bridge; task B deletes each one as soon as it exists. The
+      # host creates the deferred files in portal windows opened by either task's
+      # syscalls, i.e. while the other vCPU is removing the same netdev.
+      adder() {
+        r=0
+        while [ $r -lt $ROUNDS ]; do
+          for n in $NAMES; do
+            i=0
+            until $bb brctl addbr $n 2>/dev/null; do
+              i=$((i+1)); [ $i -gt 2000 ] && { echo "adder: $n never free"; break; }
+            done
+            # give the host's window a few syscalls before the next add
+            $bb cat /sys/class/net/$n/kp_a >/dev/null 2>&1
+            $bb ls /sys/class/net/$n/statistics >/dev/null 2>&1
+          done
+          r=$((r+1))
+        done
+        echo "adder done"
+      }
+      deleter() {
+        r=0
+        while [ $r -lt $ROUNDS ]; do
+          for n in $NAMES; do
+            i=0
+            until $bb brctl delbr $n 2>/dev/null; do
+              i=$((i+1)); [ $i -gt 3000 ] && { echo "deleter: $n never appeared"; break; }
+            done
+          done
+          r=$((r+1))
+        done
+        echo "deleter done"
+      }
+      # A third task only makes syscalls (more windows, on whichever CPU is free).
+      poker() {
+        j=0
+        while [ $j -lt 4000 ]; do $bb cat /sys/class/net/lo/mtu >/dev/null 2>&1; j=$((j+1)); done
+      }
+
+      t0=$($bb date +%s)
+      adder & pa=$!
+      deleter & pd=$!
+      poker & pp=$!
+      wait $pa; wait $pd; wait $pp
+      echo "churn done in $(( $($bb date +%s) - t0 ))s"
+
+      # Nothing left behind, and the names are free again.
+      for n in $NAMES; do
+        [ -e /sys/class/net/$n ] && { $bb brctl delbr $n 2>/dev/null || fail "$n stuck"; }
+      done
+      $bb brctl addbr br71 || fail "br71 can't be re-created after the churn"
+      $bb brctl delbr br71 || fail "br71 can't be deleted"
+
+      # Control: a bridge that was never churned. Its files are created in the
+      # window after its registration; all of them must appear and read back.
+      $bb brctl addbr $CTRL || fail "addbr $CTRL"
+      i=0
+      while :; do
+        missing=""
+        for p in /sys/class/net/$CTRL/kp_a:a /sys/class/net/$CTRL/kp_b:b \
+                 /sys/class/net/$CTRL/kp_c:c /sys/class/net/$CTRL/statistics/kp_s1:s1 \
+                 /sys/class/net/$CTRL/statistics/kp_s2:s2 /sys/class/net/$CTRL/bridge/kp_br:br \
+                 /sys/devices/virtual/net/$CTRL/kp_v:v; do
+          f=${p%:*}; v=${p##*:}
+          got=$($bb cat $f 2>/dev/null)
+          [ "$got" = "$v" ] || missing="$missing $f"
+        done
+        [ -z "$missing" ] && break
+        i=$((i+1)); [ $i -gt 60 ] && fail "control $CTRL missing/wrong after 60s:$missing"
+        $bb sleep 1
+      done
+      echo "control $CTRL: all files present"
+      echo "/tests/sysfs_race_smp.sh PASS"
+    mode: 73

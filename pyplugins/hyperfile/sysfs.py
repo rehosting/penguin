@@ -1,8 +1,17 @@
 from penguin import Plugin, plugins
-from hyper.portal import PortalCmd
+from hyper.portal import (PortalCmd, PortalOpError, portal_errno,
+                          portal_errno_name, portal_result_kind,
+                          pseudofile_abi_fields)
 from hyper.consts import HYPER_OP as hop
 from typing import List, Dict, Generator, Optional, Tuple
 from hyperfile.models.base import SysFile
+
+
+class SysfsDirError(PortalOpError):
+    """A sysfs dir component could not be looked up or created."""
+
+    def __init__(self, path: str, result):
+        super().__init__("sysfs dir", path, result)
 
 
 class Sysfs(Plugin):
@@ -12,6 +21,11 @@ class Sysfs(Plugin):
         self._pending_sysfs: List[Tuple[str, SysFile, int]] = []
         self._sysfs: Dict[str, SysFile] = {}
         self._sysfs_dirs: Dict[str, int] = {}  # path -> dir id
+        # fname -> (file, mode): waiting for a netdev event to retry (-EAGAIN)
+        self._deferred_sysfs: Dict[str, Tuple[SysFile, int]] = {}
+        self._defer_attempts: Dict[str, int] = {}
+        self._deferred_seq: Optional[int] = None
+        self._refused_dirs = set()  # dir paths already warned about
         plugins.portal.register_interrupt_handler(
             "sysfs", self._hypersysfs_interrupt_handler)
 
@@ -74,6 +88,11 @@ class Sysfs(Plugin):
             self._pending_sysfs.append((fname, sysfs_file, mode))
         self._sysfs[fname] = sysfs_file
 
+    def _abi_fields(self) -> dict:
+        """host_abi for this driver's request struct (see pseudofile_abi_fields)."""
+        return pseudofile_abi_fields(
+            plugins.kffi, "struct portal_sysfs_create_req", self.logger)
+
     def _get_or_create_sysfs_dir(self, dir_path: str) -> Generator[int, None, int]:
         parts = [p for p in dir_path.strip("/").split("/") if p]
         if not parts:
@@ -92,7 +111,8 @@ class Sysfs(Plugin):
                     "parent_id": parent_id,
                     "replace": 0,
                     "mode": 0o755,
-                    "path": part.encode("latin-1", errors="ignore")
+                    "path": part.encode("latin-1", errors="ignore"),
+                    **self._abi_fields(),
                 }
 
                 req = kffi.new("struct portal_sysfs_create_req", init_data)
@@ -105,9 +125,8 @@ class Sysfs(Plugin):
                     None,
                     req_bytes
                 )
-                if not result or result < 0:
-                    raise RuntimeError(
-                        f"Failed to create/lookup sysfs dir '{cur_path}'")
+                if portal_result_kind(result) != "ok":
+                    raise SysfsDirError(cur_path, result)
                 self._sysfs_dirs[cur_path] = result
                 parent_id = result
         return parent_id
@@ -120,52 +139,155 @@ class Sysfs(Plugin):
         else:
             return "", path
 
+    def _forget_dirs(self, dir_path: str) -> None:
+        """Drop cached dir ids at and below ``dir_path`` (the kernel removed it)."""
+        dir_path = dir_path.strip("/")
+        for p in list(self._sysfs_dirs):
+            if p == dir_path or p.startswith(dir_path + "/"):
+                del self._sysfs_dirs[p]
+
+    def _defer(self, fname: str, sysfs_file: SysFile, mode: int, why: str) -> None:
+        # Retried once per guest netdev event, for the whole run, with no cap:
+        # a cap counts other interfaces' events (a firmware that brings up
+        # many interfaces before br0 would exhaust it), and a retry costs one
+        # portal op per deferred entry per event.
+        attempts = self._defer_attempts.get(fname, 0) + 1
+        self._defer_attempts[fname] = attempts
+        if attempts == 1:
+            self.logger.info(
+                f"Deferring sysfs '{fname}': {why}; will retry when the guest "
+                f"registers a network interface")
+        else:
+            self.logger.debug(f"Still deferring sysfs '{fname}' (attempt {attempts}): {why}")
+        self._deferred_sysfs[fname] = (sysfs_file, mode)
+        if self._deferred_seq is None:
+            self._deferred_seq = getattr(plugins.portal, "netdev_event_seq", 0)
+        subscribe = getattr(plugins.portal, "subscribe_netdev_events", None)
+        if callable(subscribe):
+            subscribe("sysfs")
+
+    def _retry_deferred(self) -> None:
+        """Move deferred entries back to pending if a netdev appeared since."""
+        if not self._deferred_sysfs:
+            return
+        seq = getattr(plugins.portal, "netdev_event_seq", 0)
+        if seq == self._deferred_seq:
+            return
+        self._deferred_seq = seq
+        for fname, (sysfs_file, mode) in self._deferred_sysfs.items():
+            self._pending_sysfs.append((fname, sysfs_file, mode))
+        self._deferred_sysfs.clear()
+
+    def _dir_failed(self, fname: str, sysfs_file: SysFile, mode: int,
+                    e: SysfsDirError) -> None:
+        if e.kind == "refused":
+            if e.path not in self._refused_dirs:
+                self._refused_dirs.add(e.path)
+                self.logger.warning(
+                    f"Cannot model sysfs '{fname}': the kernel owns "
+                    f"/sys/{e.path} and the driver refused it "
+                    f"({portal_errno_name(e.errno)}); skipping")
+            else:
+                self.logger.debug(f"Skipping sysfs '{fname}': /sys/{e.path} refused")
+        elif e.kind == "defer":
+            self._defer(fname, sysfs_file, mode,
+                        f"/sys/{e.path} does not exist yet")
+        elif e.kind == "gone":
+            # The parent id went stale (e.g. ip link del); re-resolve later.
+            parent = e.path.rsplit("/", 1)[0] if "/" in e.path else ""
+            self._forget_dirs(parent or e.path)
+            self._defer(fname, sysfs_file, mode,
+                        f"the kernel removed the parent of /sys/{e.path}")
+        else:
+            self.logger.error(f"Skipping sysfs '{fname}': {e}")
+
+    def _register_one(self, fname: str, sysfs_file: SysFile, mode: int) -> Generator:
+        """Register one sysfs file; failures are logged, never raised."""
+        # Require at least one directory level (e.g., "foo/bar")
+        norm_path = fname.strip("/")
+        if "/" not in norm_path:
+            self.logger.error(
+                f"Cannot register sysfs file '{fname}': must be in a directory (e.g., 'foo/bar')."
+            )
+            return
+
+        parent_dir, file_name = self._split_sysfs_path(fname)
+        try:
+            parent_id = yield from self._get_or_create_sysfs_dir(parent_dir)
+        except SysfsDirError as e:
+            self._dir_failed(fname, sysfs_file, mode, e)
+            return
+
+        if not file_name or "/" in file_name:
+            self.logger.error(
+                f"Invalid sysfs file name: '{file_name}' from path '{fname}'")
+            return
+
+        ops = yield from self._make_ops_struct(sysfs_file)
+        kffi = plugins.kffi
+
+        init_data = {
+            "path": file_name.encode("latin-1", errors="ignore"),
+            "ops": ops,
+            "parent_id": parent_id,
+            "replace": 1,
+            "mode": mode,
+            **self._abi_fields(),
+        }
+
+        req = kffi.new("struct portal_sysfs_create_req", init_data)
+        req_bytes = bytes(req)
+
+        result = yield PortalCmd(
+            hop.HYPER_OP_SYSFS_CREATE_FILE,
+            0,
+            len(req_bytes),
+            None,
+            req_bytes
+        )
+        kind = portal_result_kind(result)
+        if kind == "ok":
+            self._defer_attempts.pop(fname, None)
+            self.logger.debug(f"Registered sysfs '{fname}' with kernel")
+        elif kind == "refused":
+            self.logger.warning(
+                f"Cannot model sysfs '{fname}' in kernel-owned /sys/{parent_dir}: "
+                f"the driver refused it ({portal_errno_name(portal_errno(result))}); skipping")
+        elif kind == "defer":
+            self._defer(fname, sysfs_file, mode, f"/sys/{parent_dir} is not ready")
+        elif kind == "gone":
+            self._forget_dirs(parent_dir)
+            self._defer(fname, sysfs_file, mode,
+                        f"the kernel removed /sys/{parent_dir}")
+        else:
+            self.logger.error(
+                f"Failed to register sysfs '{fname}' "
+                f"({portal_errno_name(portal_errno(result))})")
+
     def _register_sysfs(self, sysfs_list: List[Tuple[str, SysFile, int]]) -> Generator[int, None, None]:
         for fname, sysfs_file, mode in sysfs_list:
-            # Require at least one directory level (e.g., "foo/bar")
-            norm_path = fname.strip("/")
-            if "/" not in norm_path:
+            # One bad entry must not drop the rest of the batch.
+            try:
+                yield from self._register_one(fname, sysfs_file, mode)
+            except Exception as e:
                 self.logger.error(
-                    f"Cannot register sysfs file '{fname}': must be in a directory (e.g., 'foo/bar')."
-                )
-                continue
+                    f"Skipping sysfs '{fname}': {type(e).__name__}: {e}")
 
-            parent_dir, file_name = self._split_sysfs_path(fname)
-            parent_id = yield from self._get_or_create_sysfs_dir(parent_dir)
-
-            if not file_name or "/" in file_name:
-                self.logger.error(
-                    f"Invalid sysfs file name: '{file_name}' from path '{fname}'")
-                continue
-
-            ops = yield from self._make_ops_struct(sysfs_file)
-            kffi = plugins.kffi
-
-            init_data = {
-                "path": file_name.encode("latin-1", errors="ignore"),
-                "ops": ops,
-                "parent_id": parent_id,
-                "replace": 1,
-                "mode": mode
-            }
-
-            req = kffi.new("struct portal_sysfs_create_req", init_data)
-            req_bytes = bytes(req)
-
-            result = yield PortalCmd(
-                hop.HYPER_OP_SYSFS_CREATE_FILE,
-                0,
-                len(req_bytes),
-                None,
-                req_bytes
-            )
-            if result == 0 or result is None:
-                self.logger.error(
-                    f"Failed to register sysfs '{fname}' (kernel returned 0)")
-                continue
-            self.logger.debug(f"Registered sysfs '{fname}' with kernel")
+    def _drain_pending_netdevs(self) -> Generator:
+        """Register pending netdevs first, so /sys/class/net/<if> exists
+        before we resolve paths under it (same as the sysctl handler)."""
+        netdevs = getattr(plugins, "netdevs", None)
+        pending = getattr(netdevs, "_pending_netdevs", None) if netdevs else None
+        if isinstance(pending, list) and pending:
+            yield from netdevs._netdevs_interrupt_handler()
 
     def _hypersysfs_interrupt_handler(self) -> Generator[bool, None, bool]:
+        yield from self._drain_pending_netdevs()
+        self._retry_deferred()
+        if not self._deferred_sysfs:
+            unsubscribe = getattr(plugins.portal, "unsubscribe_netdev_events", None)
+            if callable(unsubscribe) and not self._pending_sysfs:
+                unsubscribe("sysfs")
         if not self._pending_sysfs:
             return False
 
@@ -176,3 +298,9 @@ class Sysfs(Plugin):
         if self._pending_sysfs:
             plugins.portal.queue_interrupt("sysfs")
         return False
+
+    def uninit(self) -> None:
+        if self._deferred_sysfs:
+            self.logger.warning(
+                "sysfs entries still waiting for their parent at exit: "
+                + ", ".join(sorted(self._deferred_sysfs)))

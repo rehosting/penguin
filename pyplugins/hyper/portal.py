@@ -39,6 +39,8 @@ from penguin import plugins, Plugin
 from collections.abc import Iterator
 from hyper.consts import igloo_hypercall_constants as iconsts
 from hyper.consts import HYPER_OP as hop
+from hyper.consts import portal_errno as portal_errno_consts
+from hyper.consts import portal_pseudofile_abi, portal_event_bit
 from typing import Union, Callable, Optional, Any
 import struct
 import functools
@@ -124,6 +126,186 @@ def _caller_chain(it, limit: int = 4) -> str:
 # where the install burst corrupts guest kernel memory (empirically ~50+ at
 # once breaks MIPS targets like fwr8102; this leaves wide margin).
 PORTAL_INSTALL_BUDGET_PER_WINDOW = 32
+
+# ---------------------------------------------------------------------------
+# Pseudofile op results (the host<->driver contract).
+#
+# The pseudofile ops (sysfs today; procfs/devfs/sysctl as their driver sides
+# adopt it) answer success with HYPER_RESP_READ_NUM and a positive id. A
+# refusal or error is HYPER_RESP_READ_NUM with header.size = (u64)-errno, the
+# encoding handle_op_exec already uses. ids are small positive ints, so a value
+# in the top PORTAL_MAX_ERRNO of the range (Linux's IS_ERR_VALUE window, where
+# no id or kernel pointer can be) is an errno. Older drivers answer
+# HYPER_RESP_WRITE_FAIL, which reaches the generator as None: "failed, no
+# reason given".
+#
+# Every value below comes from the driver's ISF (igloo_driver
+# portal/portal_abi.h, through hyper.consts), resolved once here at load. The
+# errnos are the guest architecture's own numbers (EOPNOTSUPP is 95 on x86 and
+# arm, 122 on MIPS). A driver that predates the contract has none of these
+# enums; it never sends an errno or an event bit, so the empty defaults
+# (nothing decodes as an errno, no event bits) are exactly right for it.
+# ---------------------------------------------------------------------------
+_perr = dict(portal_errno_consts.__dict__)
+_PORTAL_MAX_ERRNO = _perr.get("PORTAL_MAX_ERRNO", 0)
+PORTAL_ENOENT = _perr.get("PORTAL_ENOENT")
+PORTAL_EAGAIN = _perr.get("PORTAL_EAGAIN")
+# Refused by design: warn once and skip, it will never work for this path.
+PORTAL_REFUSAL_ERRNOS = frozenset(
+    _perr[n] for n in ("PORTAL_EOPNOTSUPP", "PORTAL_ENOTDIR", "PORTAL_EEXIST")
+    if n in _perr)
+# errno -> name, for logs ('EOPNOTSUPP', ...), in the guest's numbering.
+_PORTAL_ERRNO_NAMES = {v: k[len("PORTAL_"):] for k, v in _perr.items()
+                       if k != "PORTAL_MAX_ERRNO"}
+# Ids are positive C ints (atomic_inc_return in the driver). Anything else that
+# is not an errno is garbage, never an id to cache.
+_PORTAL_MAX_ID = (1 << 31) - 1
+
+# Version handshake: requests of a driver that speaks the errno contract carry
+# an `int host_abi` field; the host sets it to PORTAL_PSEUDOFILE_ABI to say "I
+# decode errnos" (see pseudofile_abi_fields()). A driver that has the field but
+# gets 0 (an older Penguin) answers failures with WRITE_FAIL instead of an
+# errno and logs the mismatch in the guest. None: the driver predates it.
+PORTAL_PSEUDOFILE_ABI = getattr(portal_pseudofile_abi, "PORTAL_PSEUDOFILE_ABI", None)
+
+# The portal interrupt word is written only by the host (non-zero asks for a
+# window, 0 when it opens). Guest events travel the other way, without a
+# shared read-modify-write: the driver sets bits in a word of its own with
+# atomic ops, takes them with xchg() when it opens the window, and passes them
+# as the IGLOO_HYPER_PORTAL_INTERRUPT hypercall's second argument. The ISF
+# gives bit numbers; this is the mask (0 when the driver has no such event).
+_netdev_bit = getattr(portal_event_bit, "PORTAL_EVENT_NETDEV_BIT", None)
+PORTAL_EVENT_NETDEV = 0 if _netdev_bit is None else 1 << _netdev_bit
+
+# A handler that raises is re-queued this many times in a row before the
+# portal stops re-queueing it (so a persistent bug can't cost a window per
+# syscall forever).
+PORTAL_HANDLER_MAX_RETRIES = 3
+
+
+def portal_errno(result: Any) -> Optional[int]:
+    """
+    Decode a pseudofile op result into a positive errno, or None.
+
+    ``result`` is what a portal generator receives back: an int for
+    HYPER_RESP_READ_NUM, or None for HYPER_RESP_WRITE_FAIL / no response.
+    Returns the errno when the driver sent ``-errno`` (64-bit form, or the
+    32-bit form defensively, or an already-negative int), else None (success
+    ids, None and 0 all return None; callers keep their own checks for those).
+    """
+    if not isinstance(result, int) or isinstance(result, bool):
+        return None
+    if result < 0:
+        return -result if -result <= _PORTAL_MAX_ERRNO else None
+    for width in (1 << 64, 1 << 32):
+        if width - _PORTAL_MAX_ERRNO <= result < width:
+            return width - result
+    return None
+
+
+def portal_errno_name(err: Optional[int]) -> str:
+    """Human-readable name for a wire errno ('EOPNOTSUPP', ...)."""
+    if err is None:
+        return "no errno (old driver)"
+    name = _PORTAL_ERRNO_NAMES.get(err)
+    return name if name is not None else f"errno {err}"
+
+
+def portal_result_kind(result: Any) -> str:
+    """
+    Classify a pseudofile op result.
+
+    - ``"ok"``: a positive id
+    - ``"refused"``: refused by design (EOPNOTSUPP, ENOTDIR, EEXIST); skip
+    - ``"defer"``: EAGAIN, the parent doesn't exist yet; retry later
+    - ``"gone"``: ENOENT, the parent id is unknown or the kernel removed it
+    - ``"error"``: anything else, including None/0 from an old driver
+    """
+    err = portal_errno(result)
+    if err is None:
+        if (isinstance(result, int) and not isinstance(result, bool)
+                and 0 < result <= _PORTAL_MAX_ID):
+            return "ok"
+        return "error"
+    if err in PORTAL_REFUSAL_ERRNOS:
+        return "refused"
+    if err == PORTAL_EAGAIN:
+        return "defer"
+    if err == PORTAL_ENOENT:
+        return "gone"
+    return "error"
+
+
+_abi_checked: dict = {}
+
+
+def pseudofile_abi_fields(kffi: Any, struct_name: str, logger: Any) -> dict:
+    """
+    Fields to add to a pseudofile request so the driver knows this host
+    decodes errnos: ``{"host_abi": PORTAL_PSEUDOFILE_ABI}`` when the driver's
+    ``struct_name`` has the field, else ``{}``.
+
+    A driver without the field predates the errno contract. That pairing still
+    works (failures arrive as None and are logged as errors), but it is not
+    the driver this Penguin was built for, so say so once, loudly.
+    """
+    key = (id(kffi), struct_name)
+    cached = _abi_checked.get(key)
+    if cached is not None:
+        return dict(cached)
+    members = {}
+    try:
+        t = kffi.ffi.get_type(struct_name)
+        members = getattr(t, "members", None) or {}
+    except Exception as e:  # unknown type, no ISF: treat as an old driver
+        logger.debug(f"Could not read {struct_name} from the driver ISF: {e}")
+    if "host_abi" in members and PORTAL_PSEUDOFILE_ABI is not None:
+        fields = {"host_abi": PORTAL_PSEUDOFILE_ABI}
+    else:
+        fields = {}
+        logger.error(
+            f"The igloo driver's {struct_name} has no host_abi field (or its ISF "
+            f"has no enum portal_pseudofile_abi): the driver is older than this "
+            f"Penguin. "
+            f"Refusals arrive as plain failures, nothing is deferred, and paths "
+            f"under namespaced kernel dirs (e.g. /sys/class/net/<missing>) can "
+            f"crash the guest kernel. Use the driver this Penguin pins.")
+    _abi_checked[key] = fields
+    return dict(fields)
+
+
+class PortalOpError(RuntimeError):
+    """
+    A pseudofile op failed. ``kind`` is portal_result_kind(result), ``errno``
+    the driver's reason (None from drivers that predate the errno contract),
+    ``path`` the component or file that failed.
+    """
+
+    def __init__(self, what: str, path: str, result: Any) -> None:
+        self.path = path
+        self.result = result
+        self.errno = portal_errno(result)
+        self.kind = portal_result_kind(result)
+        super().__init__(
+            f"Failed to create/lookup {what} '{path}' ({portal_errno_name(self.errno)})")
+
+
+def log_portal_op_failure(logger: Any, what: str, result: Any) -> None:
+    """
+    Log a failed pseudofile op at the level its reason deserves: a refusal by
+    design is a warning (the config asks for something the kernel owns), any
+    other failure an error. ``result`` is the op result or a PortalOpError.
+    """
+    if isinstance(result, PortalOpError):
+        result = result.result
+    kind = portal_result_kind(result)
+    name = portal_errno_name(portal_errno(result))
+    if kind == "refused":
+        logger.warning(f"Cannot model {what}: the driver refused it ({name}); skipping")
+    elif kind == "defer":
+        logger.warning(f"Skipping {what}: its parent does not exist yet ({name})")
+    else:
+        logger.error(f"Failed to register {what} ({name})")
 
 
 class PortalCmd:
@@ -265,6 +447,11 @@ class Portal(Plugin):
         # Generic interrupts mechanism
         self._interrupt_handlers = {}  # plugin_name -> handler_function
         self._pending_interrupts = set()  # Set of plugin names with pending work
+        # Guest events: plugins that want a window after the guest registers a
+        # netdev (the driver passes PORTAL_EVENT_NETDEV with the window).
+        self._netdev_event_subscribers = set()
+        self.netdev_event_seq = 0
+        self._handler_failures = {}  # plugin_name -> consecutive failures
 
         # Global per-interrupt-window budget for pseudofile installs. Draining
         # every plugin's full pending list in one window floods the portal's
@@ -310,10 +497,21 @@ class Portal(Plugin):
 
         **Yields:** None
         """
+        # Guest event bits ride in the hypercall's second argument (0 from
+        # drivers without events, and in the driver's init-time window).
+        events = self._portal_event_bits(cpu)
+        # Clear the word BEFORE taking the pending set: work queued after the
+        # snapshot writes PENDING again and gets the next window; clearing
+        # after the snapshot could erase that write and strand the work.
+        self._portal_clear_interrupt()
         # Process one item from each plugin that has pending interrupts
         interrupts = self._pending_interrupts.copy()
         self._pending_interrupts.clear()
-        self._portal_clear_interrupt()
+        if events & PORTAL_EVENT_NETDEV:
+            self.netdev_event_seq += 1
+            self.logger.debug("Guest netdev event; waking %s",
+                              sorted(self._netdev_event_subscribers))
+            interrupts |= self._netdev_event_subscribers
         # Refill the per-window install budget. Install handlers decrement it
         # via take_install_budget() and re-queue their remainder if it runs out.
         self._install_budget = self._install_budget_max
@@ -322,8 +520,46 @@ class Portal(Plugin):
                 handler_fn = self._interrupt_handlers[plugin_name]
                 self.logger.debug(f"Processing interrupt for {plugin_name}")
                 # Call handler function without any arguments
-                # Plugin is responsible for tracking its own pending work
-                yield from handler_fn()
+                # Plugin is responsible for tracking its own pending work.
+                # One plugin's exception must not drop the others in this
+                # batch (they were already removed from _pending_interrupts).
+                try:
+                    yield from handler_fn()
+                except Exception as e:
+                    self._handler_failed(plugin_name, e)
+                else:
+                    self._handler_failures.pop(plugin_name, None)
+
+    def _handler_failed(self, plugin_name: str, exc: Exception) -> None:
+        """
+        Log a handler exception and re-queue the plugin, a bounded number of
+        times in a row, so the rest of its pending work gets another window.
+        """
+        failures = self._handler_failures.get(plugin_name, 0) + 1
+        self._handler_failures[plugin_name] = failures
+        self.logger.error(
+            f"Interrupt handler for {plugin_name} raised {type(exc).__name__}: {exc}",
+            exc_info=exc)
+        if failures <= PORTAL_HANDLER_MAX_RETRIES:
+            self.queue_interrupt(plugin_name)
+        else:
+            self.logger.error(
+                f"Not re-queueing {plugin_name}: its handler failed {failures} times in a row")
+
+    def subscribe_netdev_events(self, plugin_name: str) -> None:
+        """
+        Run ``plugin_name``'s interrupt handler in the window after the guest
+        registers or renames a network interface (in init_net).
+
+        Needs a driver that raises PORTAL_EVENT_NETDEV; with older drivers
+        the subscription is simply never triggered. Handlers can compare
+        ``netdev_event_seq`` to tell an event window from other windows.
+        """
+        self._netdev_event_subscribers.add(plugin_name)
+
+    def unsubscribe_netdev_events(self, plugin_name: str) -> None:
+        """Undo subscribe_netdev_events()."""
+        self._netdev_event_subscribers.discard(plugin_name)
 
     def register_interrupt_handler(
             self, plugin_name: str, handler_fn: Callable[[], Iterator]) -> None:
@@ -390,6 +626,20 @@ class Portal(Plugin):
         """
         self._interrupt_handlers = {}
         self._pending_interrupts = set()
+        self._netdev_event_subscribers = set()
+
+    def _portal_event_bits(self, cpu: Any) -> int:
+        """
+        The guest event bits passed with this interrupt window (hypercall
+        argument 2), or 0 if they can't be read.
+        """
+        if cpu is None:
+            return 0
+        try:
+            return int(self.panda.arch.get_arg(cpu, 2, convention="syscall")) & self.mask
+        except Exception as e:
+            self.logger.debug(f"Failed to read portal event bits: {e}")
+            return 0
 
     def _portal_set_interrupt_value(self, value: int) -> None:
         """
@@ -413,6 +663,9 @@ class Portal(Plugin):
     def _portal_set_interrupt(self) -> None:
         """
         Set the portal interrupt to signal an event.
+
+        The host is the only writer of this word (guest events travel in the
+        hypercall argument), so a plain write loses nothing.
 
         **Returns:** None
         """

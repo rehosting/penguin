@@ -1,0 +1,59 @@
+# tests/integration/test_target/patches/tests/sysfs_netns.yaml
+# S1/S2/S4: pseudofiles under a net-namespaced dir. /sys/class/net/<if> is a
+# symlink in a namespaced kset: the driver must look it up with init_net's tag
+# (no "kernfs: ns required" WARN), follow the link to the device dir, and never
+# create the interface-level dir itself (main: Oops at PC 0).
+# ksys0 is auto-registered by Penguin from the path; lo always exists.
+# All kernels/arches.
+plugins:
+  verifier:
+    conditions:
+      sysfs_netns:
+        type: file_contains
+        file: console.log
+        string: "/tests/sysfs_netns.sh PASS"
+
+pseudofiles:
+  /sys/class/net/ksys0/portal_x:
+    read:
+      model: const_buf
+      val: "x0"
+    write:
+      model: discard
+  /sys/devices/virtual/net/ksys0/portal_y:
+    read:
+      model: const_buf
+      val: "y0"
+    write:
+      model: discard
+  /sys/class/net/lo/portal_lo:
+    read:
+      model: const_buf
+      val: "lo0"
+    write:
+      model: discard
+
+static_files:
+  /tests/sysfs_netns.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      set -ux
+      bb=/igloo/utils/busybox
+      fail() { echo "FAIL: $*"; exit 1; }
+      expect() {  # expect <path> <value>
+        [ -e "$1" ] || fail "$1 missing"
+        v=$($bb cat "$1") || fail "cat $1"
+        [ "$v" = "$2" ] || fail "$1 = '$v', want '$2'"
+      }
+
+      $bb ip link show dev ksys0 || fail "ksys0 not registered"
+      [ -L /sys/class/net/ksys0 ] || fail "/sys/class/net/ksys0 is not the kernel's symlink"
+      expect /sys/class/net/ksys0/portal_x x0
+      expect /sys/class/net/ksys0/portal_y y0
+      # both paths name the same device dir
+      expect /sys/devices/virtual/net/ksys0/portal_x x0
+      expect /sys/class/net/lo/portal_lo lo0
+      [ -L /sys/class/net/lo ] || fail "/sys/class/net/lo is not a symlink"
+      echo "/tests/sysfs_netns.sh PASS"
+    mode: 73

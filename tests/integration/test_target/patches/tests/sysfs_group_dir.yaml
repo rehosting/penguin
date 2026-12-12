@@ -1,0 +1,49 @@
+# tests/integration/test_target/patches/tests/sysfs_group_dir.yaml
+# S6: attribute-group dirs (statistics/) carry the OWNING kobject. Files must go
+# into the group (sysfs_add_file_to_group), not one level up; overriding an
+# existing group file (tx_dropped, replace=1) must replace it in place.
+# All kernels/arches.
+plugins:
+  verifier:
+    conditions:
+      sysfs_group_dir:
+        type: file_contains
+        file: console.log
+        string: "/tests/sysfs_group_dir.sh PASS"
+
+pseudofiles:
+  /sys/class/net/ksys1/statistics/portal_g:
+    read:
+      model: const_buf
+      val: "g1"
+    write:
+      model: discard
+  /sys/class/net/ksys1/statistics/tx_dropped:
+    read:
+      model: const_buf
+      val: "4242"
+    write:
+      model: discard
+
+static_files:
+  /tests/sysfs_group_dir.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      set -ux
+      bb=/igloo/utils/busybox
+      fail() { echo "FAIL: $*"; exit 1; }
+      expect() {  # expect <path> <value>
+        [ -e "$1" ] || fail "$1 missing"
+        v=$($bb cat "$1") || fail "cat $1"
+        [ "$v" = "$2" ] || fail "$1 = '$v', want '$2'"
+      }
+
+      $bb ip link show dev ksys1 || fail "ksys1 not registered"
+      expect /sys/class/net/ksys1/statistics/portal_g g1
+      [ -e /sys/class/net/ksys1/portal_g ] && fail "portal_g landed in the device dir, not statistics/"
+      [ -e /sys/class/net/ksys1/tx_dropped ] && fail "tx_dropped landed in the device dir"
+      expect /sys/class/net/ksys1/statistics/tx_dropped 4242
+      $bb cat /sys/class/net/ksys1/statistics/rx_bytes || fail "kernel statistics broken"
+      echo "/tests/sysfs_group_dir.sh PASS"
+    mode: 73

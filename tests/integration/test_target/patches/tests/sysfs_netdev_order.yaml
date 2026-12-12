@@ -1,0 +1,50 @@
+# tests/integration/test_target/patches/tests/sysfs_netdev_order.yaml
+# S3 (ordering race): ksysord1 is auto-registered by Penguin because of this
+# path. If the sysfs interrupt ran before the netdevs one, #94 squatted the name
+# and the stub failed to register. The sysfs handler now drains pending netdevs
+# first. (Handler order follows Python set order; for extra confidence run this
+# test with several PYTHONHASHSEED values.) All kernels/arches.
+plugins:
+  verifier:
+    conditions:
+      sysfs_netdev_order:
+        type: file_contains
+        file: console.log
+        string: "/tests/sysfs_netdev_order.sh PASS"
+
+pseudofiles:
+  /sys/class/net/ksysord1/portal_q:
+    read:
+      model: const_buf
+      val: "q1"
+    write:
+      model: discard
+  /sys/devices/virtual/net/ksysord2/portal_q:
+    read:
+      model: const_buf
+      val: "q2"
+    write:
+      model: discard
+
+static_files:
+  /tests/sysfs_netdev_order.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      set -ux
+      bb=/igloo/utils/busybox
+      fail() { echo "FAIL: $*"; exit 1; }
+      expect() {  # expect <path> <value>
+        [ -e "$1" ] || fail "$1 missing"
+        v=$($bb cat "$1") || fail "cat $1"
+        [ "$v" = "$2" ] || fail "$1 = '$v', want '$2'"
+      }
+
+      for d in ksysord1 ksysord2; do
+        $bb ip link show dev $d || fail "$d not registered"
+        [ -L /sys/class/net/$d ] || fail "/sys/class/net/$d is not a symlink"
+      done
+      expect /sys/class/net/ksysord1/portal_q q1
+      expect /sys/class/net/ksysord2/portal_q q2
+      echo "/tests/sysfs_netdev_order.sh PASS"
+    mode: 73
