@@ -1,0 +1,881 @@
+<!doctype html>
+<html class="no-js" lang="en" data-content_root="../../">
+  <head><meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width,initial-scale=1"/>
+    <meta name="color-scheme" content="light dark"><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" />
+
+    <!-- Generated with Sphinx 9.1.0 and Furo 2025.07.19 -->
+        <title>penguin.run_summary - Penguin Docs</title>
+      <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=d111a655" />
+    <link rel="stylesheet" type="text/css" href="../../_static/styles/furo.css?v=25af2a20" />
+    <link rel="stylesheet" type="text/css" href="../../_static/copybutton.css?v=76b2166b" />
+    <link rel="stylesheet" type="text/css" href="../../_static/styles/furo-extensions.css?v=8dab3a3b" />
+    
+    
+
+
+<style>
+  body {
+    --color-code-background: #f2f2f2;
+  --color-code-foreground: #1e1e1e;
+  
+  }
+  @media not print {
+    body[data-theme="dark"] {
+      --color-code-background: #2b2b2b;
+  --color-code-foreground: #f8f8f2;
+  
+    }
+    @media (prefers-color-scheme: dark) {
+      body:not([data-theme="light"]) {
+        --color-code-background: #2b2b2b;
+  --color-code-foreground: #f8f8f2;
+  
+      }
+    }
+  }
+</style></head>
+  <body>
+    
+    <script>
+      document.body.dataset.theme = localStorage.getItem("theme") || "auto";
+    </script>
+    
+
+<svg xmlns="http://www.w3.org/2000/svg" style="display: none;">
+  <symbol id="svg-toc" viewBox="0 0 24 24">
+    <title>Contents</title>
+    <svg stroke="currentColor" fill="currentColor" stroke-width="0" viewBox="0 0 1024 1024">
+      <path d="M408 442h480c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8H408c-4.4 0-8 3.6-8 8v56c0 4.4 3.6 8 8 8zm-8 204c0 4.4 3.6 8 8 8h480c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8H408c-4.4 0-8 3.6-8 8v56zm504-486H120c-4.4 0-8 3.6-8 8v56c0 4.4 3.6 8 8 8h784c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8zm0 632H120c-4.4 0-8 3.6-8 8v56c0 4.4 3.6 8 8 8h784c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8zM115.4 518.9L271.7 642c5.8 4.6 14.4.5 14.4-6.9V388.9c0-7.4-8.5-11.5-14.4-6.9L115.4 505.1a8.74 8.74 0 0 0 0 13.8z"/>
+    </svg>
+  </symbol>
+  <symbol id="svg-menu" viewBox="0 0 24 24">
+    <title>Menu</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather-menu">
+      <line x1="3" y1="12" x2="21" y2="12"></line>
+      <line x1="3" y1="6" x2="21" y2="6"></line>
+      <line x1="3" y1="18" x2="21" y2="18"></line>
+    </svg>
+  </symbol>
+  <symbol id="svg-arrow-right" viewBox="0 0 24 24">
+    <title>Expand</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather-chevron-right">
+      <polyline points="9 18 15 12 9 6"></polyline>
+    </svg>
+  </symbol>
+  <symbol id="svg-sun" viewBox="0 0 24 24">
+    <title>Light mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="feather-sun">
+      <circle cx="12" cy="12" r="5"></circle>
+      <line x1="12" y1="1" x2="12" y2="3"></line>
+      <line x1="12" y1="21" x2="12" y2="23"></line>
+      <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+      <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+      <line x1="1" y1="12" x2="3" y2="12"></line>
+      <line x1="21" y1="12" x2="23" y2="12"></line>
+      <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+      <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+    </svg>
+  </symbol>
+  <symbol id="svg-moon" viewBox="0 0 24 24">
+    <title>Dark mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="icon-tabler-moon">
+      <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+      <path d="M12 3c.132 0 .263 0 .393 0a7.5 7.5 0 0 0 7.92 12.446a9 9 0 1 1 -8.313 -12.454z" />
+    </svg>
+  </symbol>
+  <symbol id="svg-sun-with-moon" viewBox="0 0 24 24">
+    <title>Auto light/dark, in light mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round"
+      class="icon-custom-derived-from-feather-sun-and-tabler-moon">
+      <path style="opacity: 50%" d="M 5.411 14.504 C 5.471 14.504 5.532 14.504 5.591 14.504 C 3.639 16.319 4.383 19.569 6.931 20.352 C 7.693 20.586 8.512 20.551 9.25 20.252 C 8.023 23.207 4.056 23.725 2.11 21.184 C 0.166 18.642 1.702 14.949 4.874 14.536 C 5.051 14.512 5.231 14.5 5.411 14.5 L 5.411 14.504 Z"/>
+      <line x1="14.5" y1="3.25" x2="14.5" y2="1.25"/>
+      <line x1="14.5" y1="15.85" x2="14.5" y2="17.85"/>
+      <line x1="10.044" y1="5.094" x2="8.63" y2="3.68"/>
+      <line x1="19" y1="14.05" x2="20.414" y2="15.464"/>
+      <line x1="8.2" y1="9.55" x2="6.2" y2="9.55"/>
+      <line x1="20.8" y1="9.55" x2="22.8" y2="9.55"/>
+      <line x1="10.044" y1="14.006" x2="8.63" y2="15.42"/>
+      <line x1="19" y1="5.05" x2="20.414" y2="3.636"/>
+      <circle cx="14.5" cy="9.55" r="3.6"/>
+    </svg>
+  </symbol>
+  <symbol id="svg-moon-with-sun" viewBox="0 0 24 24">
+    <title>Auto light/dark, in dark mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round"
+      class="icon-custom-derived-from-feather-sun-and-tabler-moon">
+      <path d="M 8.282 7.007 C 8.385 7.007 8.494 7.007 8.595 7.007 C 5.18 10.184 6.481 15.869 10.942 17.24 C 12.275 17.648 13.706 17.589 15 17.066 C 12.851 22.236 5.91 23.143 2.505 18.696 C -0.897 14.249 1.791 7.786 7.342 7.063 C 7.652 7.021 7.965 7 8.282 7 L 8.282 7.007 Z"/>
+      <line style="opacity: 50%" x1="18" y1="3.705" x2="18" y2="2.5"/>
+      <line style="opacity: 50%" x1="18" y1="11.295" x2="18" y2="12.5"/>
+      <line style="opacity: 50%" x1="15.316" y1="4.816" x2="14.464" y2="3.964"/>
+      <line style="opacity: 50%" x1="20.711" y1="10.212" x2="21.563" y2="11.063"/>
+      <line style="opacity: 50%" x1="14.205" y1="7.5" x2="13.001" y2="7.5"/>
+      <line style="opacity: 50%" x1="21.795" y1="7.5" x2="23" y2="7.5"/>
+      <line style="opacity: 50%" x1="15.316" y1="10.184" x2="14.464" y2="11.036"/>
+      <line style="opacity: 50%" x1="20.711" y1="4.789" x2="21.563" y2="3.937"/>
+      <circle style="opacity: 50%" cx="18" cy="7.5" r="2.169"/>
+    </svg>
+  </symbol>
+  <symbol id="svg-pencil" viewBox="0 0 24 24">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="icon-tabler-pencil-code">
+      <path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4" />
+      <path d="M13.5 6.5l4 4" />
+      <path d="M20 21l2 -2l-2 -2" />
+      <path d="M17 17l-2 2l2 2" />
+    </svg>
+  </symbol>
+  <symbol id="svg-eye" viewBox="0 0 24 24">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="icon-tabler-eye-code">
+      <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+      <path d="M10 12a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" />
+      <path
+        d="M11.11 17.958c-3.209 -.307 -5.91 -2.293 -8.11 -5.958c2.4 -4 5.4 -6 9 -6c3.6 0 6.6 2 9 6c-.21 .352 -.427 .688 -.647 1.008" />
+      <path d="M20 21l2 -2l-2 -2" />
+      <path d="M17 17l-2 2l2 2" />
+    </svg>
+  </symbol>
+</svg>
+
+<input type="checkbox" class="sidebar-toggle" name="__navigation" id="__navigation">
+<input type="checkbox" class="sidebar-toggle" name="__toc" id="__toc">
+<label class="overlay sidebar-overlay" for="__navigation">
+  <div class="visually-hidden">Hide navigation sidebar</div>
+</label>
+<label class="overlay toc-overlay" for="__toc">
+  <div class="visually-hidden">Hide table of contents sidebar</div>
+</label>
+
+<a class="skip-to-content muted-link" href="#furo-main-content">Skip to content</a>
+
+
+
+<div class="page">
+  <header class="mobile-header">
+    <div class="header-left">
+      <label class="nav-overlay-icon" for="__navigation">
+        <div class="visually-hidden">Toggle site navigation sidebar</div>
+        <i class="icon"><svg><use href="#svg-menu"></use></svg></i>
+      </label>
+    </div>
+    <div class="header-center">
+      <a href="../../index.html"><div class="brand">Penguin Docs</div></a>
+    </div>
+    <div class="header-right">
+      <div class="theme-toggle-container theme-toggle-header">
+        <button class="theme-toggle">
+          <div class="visually-hidden">Toggle Light / Dark / Auto color theme</div>
+          <svg class="theme-icon-when-auto-light"><use href="#svg-sun-with-moon"></use></svg>
+          <svg class="theme-icon-when-auto-dark"><use href="#svg-moon-with-sun"></use></svg>
+          <svg class="theme-icon-when-dark"><use href="#svg-moon"></use></svg>
+          <svg class="theme-icon-when-light"><use href="#svg-sun"></use></svg>
+        </button>
+      </div>
+      <label class="toc-overlay-icon toc-header-icon no-toc" for="__toc">
+        <div class="visually-hidden">Toggle table of contents sidebar</div>
+        <i class="icon"><svg><use href="#svg-toc"></use></svg></i>
+      </label>
+    </div>
+  </header>
+  <aside class="sidebar-drawer">
+    <div class="sidebar-container">
+      
+      <div class="sidebar-sticky"><a class="sidebar-brand" href="../../index.html">
+  
+  <span class="sidebar-brand-text">Penguin Docs</span>
+  
+</a><form class="sidebar-search-container" method="get" action="../../search.html" role="search">
+  <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
+  <input type="hidden" name="check_keywords" value="yes">
+  <input type="hidden" name="area" value="default">
+</form>
+<div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
+  <p class="caption" role="heading"><span class="caption-text">Documentation</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/compose.html"><code class="docutils literal notranslate"><span class="pre">penguin</span> <span class="pre">compose</span></code> — Multi-Device Firmware Rehosting</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/dev.html">Penguin Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/dev.html#example-local-kernel-development">Example: local kernel development</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/hooklogger.html">HookLogger: format-string instrumentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/init_dropins.html">Init drop-ins: <code class="docutils literal notranslate"><span class="pre">init.d/</span></code> and <code class="docutils literal notranslate"><span class="pre">source.d/</span></code></a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/kprobes.html">Kprobes Plugin System</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/lib_inject.html">Library injection (<code class="docutils literal notranslate"><span class="pre">lib_inject</span></code>)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/local_plugins.html">Local Plugins</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/nix.html">Building Penguin with Nix</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/penguest.html"><code class="docutils literal notranslate"><span class="pre">penguest</span></code> — the in-guest Python binding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/playbook.html">Penguin Playbook</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/plugins.html">Penguin Plugins</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/portal.html">Portal</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/pseudofile_models.html">Pseudofile model catalog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/pyplugin_architecture.html">Plugins</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/schema_doc.html">Penguin Configuration</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/scripts.html">Scripting Plugins in Penguin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/singularity.html">Singularity</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/syscalls.html">Syscalls Plugin System</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/testing.html">Testing pyplugins host-side</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/uprobes.html">Uprobes Plugin System</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../docs/workflow.html">Example Rehosting Workflow</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Packages</span></p>
+<ul>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../penguin.html">penguin package</a><input class="toctree-checkbox" id="toctree-checkbox-1" name="toctree-checkbox-1" role="switch" type="checkbox"/><label for="toctree-checkbox-1"><div class="visually-hidden">Toggle navigation of penguin package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l2 has-children"><a class="reference internal" href="../../penguin.penguin_config.html">penguin.penguin_config package</a><input class="toctree-checkbox" id="toctree-checkbox-2" name="toctree-checkbox-2" role="switch" type="checkbox"/><label for="toctree-checkbox-2"><div class="visually-hidden">Toggle navigation of penguin.penguin_config package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l3 has-children"><a class="reference internal" href="../../penguin.penguin_config.versions.html">penguin.penguin_config.versions package</a><input class="toctree-checkbox" id="toctree-checkbox-3" name="toctree-checkbox-3" role="switch" type="checkbox"/><label for="toctree-checkbox-3"><div class="visually-hidden">Toggle navigation of penguin.penguin_config.versions package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l4"><a class="reference internal" href="../../penguin.penguin_config.versions.v2.html">penguin.penguin_config.versions.v2 module</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="../../penguin.penguin_config.errors.html">penguin.penguin_config.errors module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../penguin.penguin_config.gen_docs.html">penguin.penguin_config.gen_docs module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../penguin.penguin_config.structure.html">penguin.penguin_config.structure module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../penguin.penguin_config.templating.html">penguin.penguin_config.templating module</a></li>
+</ul>
+</li>
+<li class="toctree-l2 has-children"><a class="reference internal" href="../../penguin.testing.html">penguin.testing package</a><input class="toctree-checkbox" id="toctree-checkbox-4" name="toctree-checkbox-4" role="switch" type="checkbox"/><label for="toctree-checkbox-4"><div class="visually-hidden">Toggle navigation of penguin.testing package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../penguin.testing.harness.html">penguin.testing.harness module</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.abi_info.html">penguin.abi_info module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.arch.html">penguin.arch module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.arch_registry.html">penguin.arch_registry module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.boot_env.html">penguin.boot_env module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.common.html">penguin.common module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.compose.html">penguin.compose module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.config_patchers.html">penguin.config_patchers module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.defaults.html">penguin.defaults module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.dropin_compile.html">penguin.dropin_compile module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.gen_config.html">penguin.gen_config module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.gen_image.html">penguin.gen_image module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.init_plugin.html">penguin.init_plugin module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.init_runner.html">penguin.init_runner module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.manager.html">penguin.manager module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.penguin_prep.html">penguin.penguin_prep module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.penguin_run.html">penguin.penguin_run module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.plugin_manager.html">penguin.plugin_manager module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.q_config.html">penguin.q_config module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.run_summary.html">penguin.run_summary module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.static_analyses.html">penguin.static_analyses module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.stubs.html">penguin.stubs module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.utils.html">penguin.utils module</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../penguin.utils_cli.html">penguin.utils_cli module</a></li>
+</ul>
+</li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../pengutils.html">pengutils package</a><input class="toctree-checkbox" id="toctree-checkbox-5" name="toctree-checkbox-5" role="switch" type="checkbox"/><label for="toctree-checkbox-5"><div class="visually-hidden">Toggle navigation of pengutils package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l2 has-children"><a class="reference internal" href="../../pengutils.events.html">pengutils.events package</a><input class="toctree-checkbox" id="toctree-checkbox-6" name="toctree-checkbox-6" role="switch" type="checkbox"/><label for="toctree-checkbox-6"><div class="visually-hidden">Toggle navigation of pengutils.events package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../pengutils.events.base.html">pengutils.events.base module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pengutils.events.types.html">pengutils.events.types module</a></li>
+</ul>
+</li>
+<li class="toctree-l2 has-children"><a class="reference internal" href="../../pengutils.utils.html">pengutils.utils package</a><input class="toctree-checkbox" id="toctree-checkbox-7" name="toctree-checkbox-7" role="switch" type="checkbox"/><label for="toctree-checkbox-7"><div class="visually-hidden">Toggle navigation of pengutils.utils package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../pengutils.utils.cli_breakpoint.html">pengutils.utils.cli_breakpoint module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pengutils.utils.cli_db.html">pengutils.utils.cli_db module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pengutils.utils.cli_guest_cmd.html">pengutils.utils.cli_guest_cmd module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pengutils.utils.cli_pengutils.html">pengutils.utils.cli_pengutils module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pengutils.utils.cli_plugins.html">pengutils.utils.cli_plugins module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pengutils.utils.cli_snapshot.html">pengutils.utils.cli_snapshot module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pengutils.utils.util_base.html">pengutils.utils.util_base module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pengutils.utils.util_events.html">pengutils.utils.util_events module</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../pyplugins.html">pyplugins package</a><input class="toctree-checkbox" id="toctree-checkbox-8" name="toctree-checkbox-8" role="switch" type="checkbox"/><label for="toctree-checkbox-8"><div class="visually-hidden">Toggle navigation of pyplugins package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l2 has-children"><a class="reference internal" href="../../pyplugins.actuation.html">pyplugins.actuation package</a><input class="toctree-checkbox" id="toctree-checkbox-9" name="toctree-checkbox-9" role="switch" type="checkbox"/><label for="toctree-checkbox-9"><div class="visually-hidden">Toggle navigation of pyplugins.actuation package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.actuation.fetch_web.html">pyplugins.actuation.fetch_web module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.actuation.nmap.html">pyplugins.actuation.nmap module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.actuation.run_on_bind.html">pyplugins.actuation.run_on_bind module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.actuation.vpn.html">pyplugins.actuation.vpn module</a></li>
+</ul>
+</li>
+<li class="toctree-l2 has-children"><a class="reference internal" href="../../pyplugins.analysis.html">pyplugins.analysis package</a><input class="toctree-checkbox" id="toctree-checkbox-10" name="toctree-checkbox-10" role="switch" type="checkbox"/><label for="toctree-checkbox-10"><div class="visually-hidden">Toggle navigation of pyplugins.analysis package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.analysis.crashes.html">pyplugins.analysis.crashes module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.analysis.env.html">pyplugins.analysis.env module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.analysis.ficd.html">pyplugins.analysis.ficd module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.analysis.health.html">pyplugins.analysis.health module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.analysis.hooklogger.html">pyplugins.analysis.hooklogger module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.analysis.indiv_debug.html">pyplugins.analysis.indiv_debug module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.analysis.interfaces.html">pyplugins.analysis.interfaces module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.analysis.netbinds.html">pyplugins.analysis.netbinds module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.analysis.processes.html">pyplugins.analysis.processes module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.analysis.repl.html">pyplugins.analysis.repl module</a></li>
+</ul>
+</li>
+<li class="toctree-l2 has-children"><a class="reference internal" href="../../pyplugins.apis.html">pyplugins.apis package</a><input class="toctree-checkbox" id="toctree-checkbox-11" name="toctree-checkbox-11" role="switch" type="checkbox"/><label for="toctree-checkbox-11"><div class="visually-hidden">Toggle navigation of pyplugins.apis package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.events.html">pyplugins.apis.events module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.execs.html">pyplugins.apis.execs module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.exit_monitor.html">pyplugins.apis.exit_monitor module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.fs.html">pyplugins.apis.fs module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.hypercall.html">pyplugins.apis.hypercall module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.kffi.html">pyplugins.apis.kffi module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.kprobes.html">pyplugins.apis.kprobes module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.mem.html">pyplugins.apis.mem module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.net.html">pyplugins.apis.net module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.osi.html">pyplugins.apis.osi module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.penguest.html">pyplugins.apis.penguest module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.penguest_vsock.html">pyplugins.apis.penguest_vsock module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.portalcall.html">pyplugins.apis.portalcall module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.qmp.html">pyplugins.apis.qmp module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.send_hypercall.html">pyplugins.apis.send_hypercall module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.signal_monitor.html">pyplugins.apis.signal_monitor module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.signals.html">pyplugins.apis.signals module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.static_fs.html">pyplugins.apis.static_fs module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.symbols.html">pyplugins.apis.symbols module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.syscalls.html">pyplugins.apis.syscalls module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.unwind.html">pyplugins.apis.unwind module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.apis.uprobes.html">pyplugins.apis.uprobes module</a></li>
+</ul>
+</li>
+<li class="toctree-l2 has-children"><a class="reference internal" href="../../pyplugins.compat.html">pyplugins.compat package</a><input class="toctree-checkbox" id="toctree-checkbox-12" name="toctree-checkbox-12" role="switch" type="checkbox"/><label for="toctree-checkbox-12"><div class="visually-hidden">Toggle navigation of pyplugins.compat package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.compat.coverage.html">pyplugins.compat.coverage module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.compat.qemu_compat.html">pyplugins.compat.qemu_compat module</a></li>
+</ul>
+</li>
+<li class="toctree-l2 has-children"><a class="reference internal" href="../../pyplugins.core.html">pyplugins.core package</a><input class="toctree-checkbox" id="toctree-checkbox-13" name="toctree-checkbox-13" role="switch" type="checkbox"/><label for="toctree-checkbox-13"><div class="visually-hidden">Toggle navigation of pyplugins.core package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.core.core.html">pyplugins.core.core module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.core.igloodriver.html">pyplugins.core.igloodriver module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.core.live_image.html">pyplugins.core.live_image module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.core.readiness.html">pyplugins.core.readiness module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.core.scope.html">pyplugins.core.scope module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.core.snapshot.html">pyplugins.core.snapshot module</a></li>
+</ul>
+</li>
+<li class="toctree-l2 has-children"><a class="reference internal" href="../../pyplugins.hyper.html">pyplugins.hyper package</a><input class="toctree-checkbox" id="toctree-checkbox-14" name="toctree-checkbox-14" role="switch" type="checkbox"/><label for="toctree-checkbox-14"><div class="visually-hidden">Toggle navigation of pyplugins.hyper package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyper.bash_command.html">pyplugins.hyper.bash_command module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyper.canary.html">pyplugins.hyper.canary module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyper.consts.html">pyplugins.hyper.consts module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyper.igloo_settings.html">pyplugins.hyper.igloo_settings module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyper.portal.html">pyplugins.hyper.portal module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyper.shell.html">pyplugins.hyper.shell module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyper.uboot.html">pyplugins.hyper.uboot module</a></li>
+</ul>
+</li>
+<li class="toctree-l2 has-children"><a class="reference internal" href="../../pyplugins.hyperfile.html">pyplugins.hyperfile package</a><input class="toctree-checkbox" id="toctree-checkbox-15" name="toctree-checkbox-15" role="switch" type="checkbox"/><label for="toctree-checkbox-15"><div class="visually-hidden">Toggle navigation of pyplugins.hyperfile package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyperfile.anonfs.html">pyplugins.hyperfile.anonfs module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyperfile.devfs.html">pyplugins.hyperfile.devfs module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyperfile.mtd.html">pyplugins.hyperfile.mtd module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyperfile.procfs.html">pyplugins.hyperfile.procfs module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyperfile.pseudofile_tracker.html">pyplugins.hyperfile.pseudofile_tracker module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyperfile.pseudofiles.html">pyplugins.hyperfile.pseudofiles module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyperfile.qemu_mem.html">pyplugins.hyperfile.qemu_mem module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyperfile.sysctl.html">pyplugins.hyperfile.sysctl module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.hyperfile.sysfs.html">pyplugins.hyperfile.sysfs module</a></li>
+</ul>
+</li>
+<li class="toctree-l2 has-children"><a class="reference internal" href="../../pyplugins.interventions.html">pyplugins.interventions package</a><input class="toctree-checkbox" id="toctree-checkbox-16" name="toctree-checkbox-16" role="switch" type="checkbox"/><label for="toctree-checkbox-16"><div class="visually-hidden">Toggle navigation of pyplugins.interventions package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.interventions.core_pattern_guard.html">pyplugins.interventions.core_pattern_guard module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.interventions.kernelversion.html">pyplugins.interventions.kernelversion module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.interventions.kmods.html">pyplugins.interventions.kmods module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.interventions.lifeguard.html">pyplugins.interventions.lifeguard module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.interventions.mount.html">pyplugins.interventions.mount module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.interventions.nvram2.html">pyplugins.interventions.nvram2 module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.interventions.remotectrl.html">pyplugins.interventions.remotectrl module</a></li>
+</ul>
+</li>
+<li class="toctree-l2 has-children"><a class="reference internal" href="../../pyplugins.loggers.html">pyplugins.loggers package</a><input class="toctree-checkbox" id="toctree-checkbox-17" name="toctree-checkbox-17" role="switch" type="checkbox"/><label for="toctree-checkbox-17"><div class="visually-hidden">Toggle navigation of pyplugins.loggers package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.loggers.db.html">pyplugins.loggers.db module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.loggers.exec_logger.html">pyplugins.loggers.exec_logger module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.loggers.rw_logger.html">pyplugins.loggers.rw_logger module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.loggers.syscalls_logger.html">pyplugins.loggers.syscalls_logger module</a></li>
+</ul>
+</li>
+<li class="toctree-l2 has-children"><a class="reference internal" href="../../pyplugins.wrappers.html">pyplugins.wrappers package</a><input class="toctree-checkbox" id="toctree-checkbox-18" name="toctree-checkbox-18" role="switch" type="checkbox"/><label for="toctree-checkbox-18"><div class="visually-hidden">Toggle navigation of pyplugins.wrappers package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.wrappers.generic.html">pyplugins.wrappers.generic module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.wrappers.osi_wrap.html">pyplugins.wrappers.osi_wrap module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.wrappers.probe_signature.html">pyplugins.wrappers.probe_signature module</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../pyplugins.wrappers.ptregs_wrap.html">pyplugins.wrappers.ptregs_wrap module</a></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+
+</div>
+</div>
+
+      </div>
+      
+    </div>
+  </aside>
+  <div class="main">
+    <div class="content">
+      <div class="article-container">
+        <a href="#" class="back-to-top muted-link">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+            <path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8v12z"></path>
+          </svg>
+          <span>Back to top</span>
+        </a>
+        <div class="content-icon-container">
+          <div class="theme-toggle-container theme-toggle-content">
+            <button class="theme-toggle">
+              <div class="visually-hidden">Toggle Light / Dark / Auto color theme</div>
+              <svg class="theme-icon-when-auto-light"><use href="#svg-sun-with-moon"></use></svg>
+              <svg class="theme-icon-when-auto-dark"><use href="#svg-moon-with-sun"></use></svg>
+              <svg class="theme-icon-when-dark"><use href="#svg-moon"></use></svg>
+              <svg class="theme-icon-when-light"><use href="#svg-sun"></use></svg>
+            </button>
+          </div>
+          <label class="toc-overlay-icon toc-content-icon no-toc" for="__toc">
+            <div class="visually-hidden">Toggle table of contents sidebar</div>
+            <i class="icon"><svg><use href="#svg-toc"></use></svg></i>
+          </label>
+        </div>
+        <article role="main" id="furo-main-content">
+          <h1>Source code for penguin.run_summary</h1><div class="highlight"><pre>
+<span></span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">penguin.run_summary</span>
+<span class="sd">===================</span>
+
+<span class="sd">Aggregate a completed run&#39;s scattered output artifacts into a single</span>
+<span class="sd">machine-readable ``summary.json`` in the result directory.</span>
+
+<span class="sd">A run&#39;s signal is spread across many output files (``health_final.yaml``,</span>
+<span class="sd">``netbinds.csv``, ``pseudofiles_failures.yaml``, ``scores.txt``, ...). This</span>
+<span class="sd">module reads the artifacts that already exist — it never recomputes them —</span>
+<span class="sd">and writes one digest that humans triaging a run and outer loops</span>
+<span class="sd">(explore / CI / escalation) can parse without re-opening everything.</span>
+
+<span class="sd">Schema (``schema_version`` 3)</span>
+<span class="sd">-----------------------------</span>
+
+<span class="sd">- ``score`` (float): total score, the sum of the ``scores`` values (same</span>
+<span class="sd">  number written to ``score.txt``).</span>
+<span class="sd">- ``scores`` (dict): the per-metric dict from ``calculate_score``, verbatim.</span>
+<span class="sd">  ``processes_run``, ``modules_loaded`` and ``blocks_covered`` appear only when</span>
+<span class="sd">  ``coverage.csv`` was written; nothing in this version writes it, so they are</span>
+<span class="sd">  normally absent rather than ``0``.</span>
+<span class="sd">- ``binds`` (list): one entry per working service bind from ``netbinds.csv``:</span>
+<span class="sd">  ``{proc, proto, ipvn, ip, port, time}`` plus ``pid`` when the CSV carries a</span>
+<span class="sd">  pid column and ``{state, closed_time}`` when it carries lifecycle columns.</span>
+<span class="sd">  Only ``listening``/``closed`` sockets are included — ``pending``/</span>
+<span class="sd">  ``transient`` binds are not working services and are excluded.</span>
+<span class="sd">- ``crashes`` (list|null): entries from ``crashes.yaml``; ``[]`` if the crash</span>
+<span class="sd">  reporter ran and found none, ``null`` if it did not run (no ``crashes.yaml``)</span>
+<span class="sd">  or its report is empty, truncated or unparseable (e.g. the run was killed</span>
+<span class="sd">  while the reporter rewrote it at the end).</span>
+<span class="sd">  The reporter is off in most runs, so ``[]`` must not be read as &quot;nothing</span>
+<span class="sd">  crashed&quot; without first establishing that something was watching.</span>
+<span class="sd">- ``unmodeled_pseudofiles`` (int|null): number of distinct paths in</span>
+<span class="sd">  ``pseudofiles_failures.yaml``; ``null`` if the tracker didn&#39;t run.</span>
+<span class="sd">- ``devfs_failures`` (int|null): number of /dev nodes penguin meant to</span>
+<span class="sd">  create but did not, from ``devfs_failures.yaml`` (the guest driver refused</span>
+<span class="sd">  the device, or two modeled paths conflict, e.g. ``/dev/X`` and</span>
+<span class="sd">  ``/dev/X/Y``); ``null`` if the devfs plugin didn&#39;t run.</span>
+<span class="sd">- ``stalled_threads`` (int|null): number of blocked threads reported in</span>
+<span class="sd">  ``waitgraph.yaml``; ``null`` if stall diagnostics didn&#39;t run. No plugin in</span>
+<span class="sd">  this version writes ``waitgraph.yaml``, so this is currently always ``null``;</span>
+<span class="sd">  the key is kept so consumers have a stable schema.</span>
+<span class="sd">- ``panic`` (bool|null): kernel panic observed. ``True`` when one was seen,</span>
+<span class="sd">  ``False`` when the console was read and none was found, and ``null`` when the</span>
+<span class="sd">  check did not run -- there was no ``console.log`` or it could not be read, or the caller</span>
+<span class="sd">  scored with ``have_console=False`` (``core.show_output: true`` sends serial to</span>
+<span class="sd">  stdout *instead of* a log file, so the detector has nothing to read). A run</span>
+<span class="sd">  that stopped without panicking and a run whose panic detector never ran are</span>
+<span class="sd">  different facts and must not both report ``False``. The panic the kernel</span>
+<span class="sd">  raises because init exited is not counted here; see ``init_exit``.</span>
+<span class="sd">- ``init_exit`` (str|false|null): init (PID 1) exited or was killed, which</span>
+<span class="sd">  stops the kernel (&quot;Attempted to kill init!&quot;). The value is the exit code</span>
+<span class="sd">  as the kernel printed it, e.g. ``&quot;0x00000000&quot;`` for a clean exit or</span>
+<span class="sd">  ``&quot;0x0000000b&quot;`` for SIGSEGV. ``false`` when the console was read and init</span>
+<span class="sd">  did not exit; ``null`` under the same conditions as ``panic``. The</span>
+<span class="sd">  ``nopanic`` score is 0 for either a panic or an init exit.</span>
+<span class="sd">- ``portal_dropped`` (int|null): portal calls the guest driver dropped</span>
+<span class="sd">  because it had no region page for them, so the host never saw those</span>
+<span class="sd">  events. Taken from the driver&#39;s ratelimited ``dropped`` messages in</span>
+<span class="sd">  ``console.log``, each of which carries the running total, so it is a lower</span>
+<span class="sd">  bound if the last warnings were ratelimited away. ``0`` when the console</span>
+<span class="sd">  shows none; ``null`` under the same conditions as ``panic``. A non-zero</span>
+<span class="sd">  value is also logged as a warning.</span>
+<span class="sd">- ``wallclock_s`` (float|null): wallclock duration of the emulation run,</span>
+<span class="sd">  measured by the caller; ``null`` if unknown.</span>
+<span class="sd">- ``end_reason`` (str|null): how the emulation ended (added in schema 3):</span>
+
+<span class="sd">  - ``&quot;timeout&quot;``: ``core.timeout`` (or ``--timeout``) ran out.</span>
+<span class="sd">  - ``&quot;timeout_backstop&quot;``: the run was still going 120 s after its timeout,</span>
+<span class="sd">    so ``penguin run`` stopped it with a SIGTERM.</span>
+<span class="sd">  - ``&quot;plugin_request&quot;``: a plugin ended the run (``plugins.request_shutdown``,</span>
+<span class="sd">    e.g. the verifier once all tests passed, or ``fetch_web`` when done).</span>
+<span class="sd">  - ``&quot;plugin_error&quot;``: a plugin callback raised, which stops the emulation.</span>
+<span class="sd">  - ``&quot;guest_exit&quot;``: nothing penguin knows of asked it to stop: the guest</span>
+<span class="sd">    powered off or rebooted, or the emulator stopped by itself.</span>
+<span class="sd">  - ``&quot;sigterm&quot;``: stopped by SIGTERM (``penguin down``, ``docker stop``,</span>
+<span class="sd">    ``kill``).</span>
+<span class="sd">  - ``&quot;sigint&quot;``: stopped by Ctrl+C.</span>
+<span class="sd">  - ``&quot;sigusr1&quot;``: stopped by SIGUSR1, the deprecated alias for SIGTERM.</span>
+
+<span class="sd">  ``null`` if the caller did not say.</span>
+<span class="sd">- ``suggest`` (list): remediation suggestions. Always present (stable key</span>
+<span class="sd">  for consumers); currently always empty, populated as suggestion/escalation</span>
+<span class="sd">  work lands.</span>
+
+<span class="sd">Fields sourced from optional artifacts distinguish &quot;producer didn&#39;t run&quot;</span>
+<span class="sd">(``null``) from &quot;producer ran and found nothing&quot; (``0`` / ``[]``). That rule is</span>
+<span class="sd">the schema&#39;s, not a per-field courtesy: every field above obeys it. Schema 1</span>
+<span class="sd">stated the rule and then contradicted it two paragraphs earlier for ``crashes``</span>
+<span class="sd">and ``panic``, so both reported a negative finding when nothing had been</span>
+<span class="sd">measured.</span>
+
+<span class="sd">``summary.json`` is written only for runs that completed and scored — outer</span>
+<span class="sd">loops must treat a missing ``summary.json`` as &quot;run did not complete&quot;.</span>
+
+<span class="sd">This file is *what happened* in a run. Its sibling ``run_manifest.yaml``</span>
+<span class="sd">(what was run: input hashes, config identity) is a separate artifact with a</span>
+<span class="sd">different lifecycle — the manifest describes inputs and can be written even</span>
+<span class="sd">when a run dies; the summary exists only once a run completed and scored.</span>
+
+<span class="sd">Functions</span>
+<span class="sd">---------</span>
+<span class="sd">- build_run_summary</span>
+<span class="sd">- write_run_summary</span>
+<span class="sd">&quot;&quot;&quot;</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">csv</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">penguin</span><span class="w"> </span><span class="kn">import</span> <span class="n">getColoredLogger</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.common</span><span class="w"> </span><span class="kn">import</span> <span class="n">yaml</span>
+
+<span class="n">logger</span> <span class="o">=</span> <span class="n">getColoredLogger</span><span class="p">(</span><span class="s2">&quot;penguin.run_summary&quot;</span><span class="p">)</span>
+
+<span class="n">SUMMARY_FILE</span> <span class="o">=</span> <span class="s2">&quot;summary.json&quot;</span>
+<span class="n">SUMMARY_SCHEMA_VERSION</span> <span class="o">=</span> <span class="mi">3</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_load_yaml</span><span class="p">(</span><span class="n">path</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;Load a YAML artifact, returning None if absent or unparseable.&quot;&quot;&quot;</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">path</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">yaml</span><span class="o">.</span><span class="n">safe_load</span><span class="p">(</span><span class="n">f</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">FileNotFoundError</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">except</span> <span class="n">yaml</span><span class="o">.</span><span class="n">YAMLError</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Could not parse </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">e</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+        <span class="k">return</span> <span class="kc">None</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_load_binds</span><span class="p">(</span><span class="n">result_dir</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">dict</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;Read first-seen binds from netbinds.csv (written by the netbinds plugin).</span>
+
+<span class="sd">    Base columns: procname,ipvn,domain,guest_ip,guest_port,[pid,]time. The</span>
+<span class="sd">    lifecycle rework adds state,closed_time, where state is one of</span>
+<span class="sd">    pending|listening|transient|closed. Per the lifecycle contract a</span>
+<span class="sd">    pending/transient socket must not read as a working service, so those rows</span>
+<span class="sd">    are excluded from ``binds``; listening and (cleanly) closed sockets are</span>
+<span class="sd">    kept. CSVs without a state column are read as before, all rows included.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">binds</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="n">path</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">result_dir</span><span class="p">,</span> <span class="s2">&quot;netbinds.csv&quot;</span><span class="p">)</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="n">newline</span><span class="o">=</span><span class="s2">&quot;&quot;</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
+            <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">row</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">csv</span><span class="o">.</span><span class="n">DictReader</span><span class="p">(</span><span class="n">f</span><span class="p">)):</span>
+                <span class="n">state</span> <span class="o">=</span> <span class="n">row</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;state&quot;</span><span class="p">)</span> <span class="ow">or</span> <span class="kc">None</span>
+                <span class="k">if</span> <span class="n">state</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">state</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">&quot;listening&quot;</span><span class="p">,</span> <span class="s2">&quot;closed&quot;</span><span class="p">):</span>
+                    <span class="k">continue</span>
+                <span class="k">try</span><span class="p">:</span>
+                    <span class="n">bind</span> <span class="o">=</span> <span class="p">{</span>
+                        <span class="s2">&quot;proc&quot;</span><span class="p">:</span> <span class="n">row</span><span class="p">[</span><span class="s2">&quot;procname&quot;</span><span class="p">],</span>
+                        <span class="s2">&quot;proto&quot;</span><span class="p">:</span> <span class="n">row</span><span class="p">[</span><span class="s2">&quot;domain&quot;</span><span class="p">],</span>
+                        <span class="s2">&quot;ipvn&quot;</span><span class="p">:</span> <span class="nb">int</span><span class="p">(</span><span class="n">row</span><span class="p">[</span><span class="s2">&quot;ipvn&quot;</span><span class="p">]),</span>
+                        <span class="s2">&quot;ip&quot;</span><span class="p">:</span> <span class="n">row</span><span class="p">[</span><span class="s2">&quot;guest_ip&quot;</span><span class="p">],</span>
+                        <span class="s2">&quot;port&quot;</span><span class="p">:</span> <span class="nb">int</span><span class="p">(</span><span class="n">row</span><span class="p">[</span><span class="s2">&quot;guest_port&quot;</span><span class="p">]),</span>
+                        <span class="s2">&quot;time&quot;</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">row</span><span class="p">[</span><span class="s2">&quot;time&quot;</span><span class="p">]),</span>
+                    <span class="p">}</span>
+                    <span class="n">pid</span> <span class="o">=</span> <span class="n">row</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;pid&quot;</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">pid</span><span class="p">:</span>
+                        <span class="n">bind</span><span class="p">[</span><span class="s2">&quot;pid&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">pid</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">state</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                        <span class="n">bind</span><span class="p">[</span><span class="s2">&quot;state&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">state</span>
+                        <span class="n">closed_time</span> <span class="o">=</span> <span class="n">row</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;closed_time&quot;</span><span class="p">)</span>
+                        <span class="n">bind</span><span class="p">[</span><span class="s2">&quot;closed_time&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">closed_time</span><span class="p">)</span> <span class="k">if</span> <span class="n">closed_time</span> <span class="k">else</span> <span class="kc">None</span>
+                    <span class="n">binds</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">bind</span><span class="p">)</span>
+                <span class="k">except</span> <span class="p">(</span><span class="ne">KeyError</span><span class="p">,</span> <span class="ne">TypeError</span><span class="p">,</span> <span class="ne">ValueError</span><span class="p">)</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+                    <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Skipping malformed row </span><span class="si">{</span><span class="n">i</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">1</span><span class="si">}</span><span class="s2"> in </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">e</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">FileNotFoundError</span><span class="p">:</span>
+        <span class="k">pass</span>
+    <span class="k">except</span> <span class="p">(</span><span class="ne">IOError</span><span class="p">,</span> <span class="n">csv</span><span class="o">.</span><span class="n">Error</span><span class="p">)</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Could not read </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">e</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">binds</span>
+
+
+<div class="viewcode-block" id="load_crash_records">
+<a class="viewcode-back" href="../../penguin.run_summary.html#penguin.run_summary.load_crash_records">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">load_crash_records</span><span class="p">(</span><span class="n">result_dir</span><span class="p">:</span> <span class="nb">str</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;Read crash records from crashes.yaml (crash reporter).</span>
+
+<span class="sd">    Returns the list of records (``[]`` when the reporter ran and found</span>
+<span class="sd">    none), or None when there is no usable report: the reporter didn&#39;t run</span>
+<span class="sd">    (no ``crashes.yaml``), or the file is empty, truncated or not a crash</span>
+<span class="sd">    report. The reporter rewrites the file in its uninit(), so a run killed</span>
+<span class="sd">    during that rewrite leaves one behind; &quot;could not read the report&quot; is</span>
+<span class="sd">    not &quot;nothing crashed&quot;. The reporter is also off in most runs, so an</span>
+<span class="sd">    unconditional ``[]`` would report &quot;nothing crashed&quot; where nothing was</span>
+<span class="sd">    watching. :func:`penguin.manager.calculate_score` reads it through this</span>
+<span class="sd">    function too, so the score and the summary agree.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">path</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">result_dir</span><span class="p">,</span> <span class="s2">&quot;crashes.yaml&quot;</span><span class="p">)</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">path</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
+            <span class="n">data</span> <span class="o">=</span> <span class="n">yaml</span><span class="o">.</span><span class="n">safe_load</span><span class="p">(</span><span class="n">f</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">FileNotFoundError</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">except</span> <span class="p">(</span><span class="ne">OSError</span><span class="p">,</span> <span class="n">yaml</span><span class="o">.</span><span class="n">YAMLError</span><span class="p">)</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Could not read or parse </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">e</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="c1"># Written as {&quot;crashes&quot;: [...]}; tolerate a bare list too.</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+        <span class="n">data</span> <span class="o">=</span> <span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;crashes&quot;</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;</span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2"> is empty or not a crash report; crashes unknown&quot;</span><span class="p">)</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">return</span> <span class="n">data</span></div>
+
+
+
+<span class="n">_INIT_EXIT</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span><span class="sa">r</span><span class="s2">&quot;Attempted to kill init!?\s*exitcode=(0x[0-9a-fA-F]+)&quot;</span><span class="p">)</span>
+
+
+<div class="viewcode-block" id="scan_console">
+<a class="viewcode-back" href="../../penguin.run_summary.html#penguin.run_summary.scan_console">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">scan_console</span><span class="p">(</span><span class="n">result_dir</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">have_console</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">True</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;Look for a kernel panic and for init exiting in the run&#39;s console.log.</span>
+
+<span class="sd">    Returns ``(panic, init_exit)``. ``panic`` is True when the console shows a</span>
+<span class="sd">    kernel panic other than the one the kernel raises because init (PID 1)</span>
+<span class="sd">    exited, and False when the console was read and has none. ``init_exit``</span>
+<span class="sd">    is init&#39;s exit code as printed (``&quot;0x00000000&quot;``) when it exited, and</span>
+<span class="sd">    False when the console was read and it did not. Both are None when the</span>
+<span class="sd">    check could not run: the caller scored without a console</span>
+<span class="sd">    (``have_console=False``), there is no ``console.log``, or it could not be</span>
+<span class="sd">    read.</span>
+
+<span class="sd">    &quot;Attempted to kill init&quot; is not a kernel fault: the kernel stops because</span>
+<span class="sd">    the firmware&#39;s init exited or was killed. Reporting it as a panic sends</span>
+<span class="sd">    triage to the kernel when the cause is in userspace.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="k">if</span> <span class="n">have_console</span> <span class="ow">is</span> <span class="kc">False</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span><span class="p">,</span> <span class="kc">None</span>
+    <span class="n">path</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">result_dir</span><span class="p">,</span> <span class="s2">&quot;console.log&quot;</span><span class="p">)</span>
+    <span class="n">panic</span><span class="p">,</span> <span class="n">init_exit</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span> <span class="kc">False</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="s2">&quot;r&quot;</span><span class="p">,</span> <span class="n">encoding</span><span class="o">=</span><span class="s2">&quot;utf-8&quot;</span><span class="p">,</span> <span class="n">errors</span><span class="o">=</span><span class="s2">&quot;ignore&quot;</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
+            <span class="k">for</span> <span class="n">line</span> <span class="ow">in</span> <span class="n">f</span><span class="p">:</span>
+                <span class="k">if</span> <span class="s2">&quot;Attempted to kill init&quot;</span> <span class="ow">in</span> <span class="n">line</span><span class="p">:</span>
+                    <span class="k">if</span> <span class="n">init_exit</span> <span class="ow">is</span> <span class="kc">False</span><span class="p">:</span>
+                        <span class="n">m</span> <span class="o">=</span> <span class="n">_INIT_EXIT</span><span class="o">.</span><span class="n">search</span><span class="p">(</span><span class="n">line</span><span class="p">)</span>
+                        <span class="n">init_exit</span> <span class="o">=</span> <span class="n">m</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span> <span class="k">if</span> <span class="n">m</span> <span class="k">else</span> <span class="s2">&quot;unknown&quot;</span>
+                <span class="k">elif</span> <span class="s2">&quot;Kernel panic&quot;</span> <span class="ow">in</span> <span class="n">line</span><span class="p">:</span>
+                    <span class="n">panic</span> <span class="o">=</span> <span class="kc">True</span>
+    <span class="k">except</span> <span class="ne">FileNotFoundError</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span><span class="p">,</span> <span class="kc">None</span>
+    <span class="k">except</span> <span class="ne">OSError</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Could not read </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">e</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+        <span class="k">return</span> <span class="kc">None</span><span class="p">,</span> <span class="kc">None</span>
+    <span class="k">return</span> <span class="n">panic</span><span class="p">,</span> <span class="n">init_exit</span></div>
+
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_count_unmodeled_pseudofiles</span><span class="p">(</span><span class="n">result_dir</span><span class="p">:</span> <span class="nb">str</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;Count distinct failing paths in pseudofiles_failures.yaml.</span>
+
+<span class="sd">    Returns None when the pseudofile tracker didn&#39;t produce the file, so</span>
+<span class="sd">    consumers can tell &quot;tracker off&quot; apart from &quot;no failures&quot;.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">path</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">result_dir</span><span class="p">,</span> <span class="s2">&quot;pseudofiles_failures.yaml&quot;</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isfile</span><span class="p">(</span><span class="n">path</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="n">data</span> <span class="o">=</span> <span class="n">_load_yaml</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+    <span class="k">return</span> <span class="nb">len</span><span class="p">(</span><span class="n">data</span><span class="p">)</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="k">else</span> <span class="mi">0</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_count_devfs_failures</span><span class="p">(</span><span class="n">result_dir</span><span class="p">:</span> <span class="nb">str</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;Count /dev nodes listed in devfs_failures.yaml (devfs plugin).</span>
+
+<span class="sd">    None when the file is absent (devfs didn&#39;t run), so &quot;no failures&quot; (0) is</span>
+<span class="sd">    distinguishable from &quot;not measured&quot;.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">path</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">result_dir</span><span class="p">,</span> <span class="s2">&quot;devfs_failures.yaml&quot;</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isfile</span><span class="p">(</span><span class="n">path</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="n">data</span> <span class="o">=</span> <span class="n">_load_yaml</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+    <span class="k">return</span> <span class="nb">len</span><span class="p">(</span><span class="n">data</span><span class="p">)</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="k">else</span> <span class="mi">0</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_count_stalled_threads</span><span class="p">(</span><span class="n">result_dir</span><span class="p">:</span> <span class="nb">str</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;Count blocked threads from waitgraph.yaml (stall diagnostics) when present.&quot;&quot;&quot;</span>
+    <span class="n">path</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">result_dir</span><span class="p">,</span> <span class="s2">&quot;waitgraph.yaml&quot;</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isfile</span><span class="p">(</span><span class="n">path</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="n">data</span> <span class="o">=</span> <span class="n">_load_yaml</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+        <span class="n">threads</span> <span class="o">=</span> <span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;threads&quot;</span><span class="p">,</span> <span class="p">[])</span>
+        <span class="k">return</span> <span class="nb">len</span><span class="p">(</span><span class="n">threads</span><span class="p">)</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">threads</span><span class="p">,</span> <span class="nb">list</span><span class="p">)</span> <span class="k">else</span> <span class="mi">0</span>
+    <span class="k">return</span> <span class="mi">0</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_console_state</span><span class="p">(</span><span class="n">result_dir</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">scores</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">],</span> <span class="n">have_console</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;Resolve ``panic`` and ``init_exit`` (see :func:`scan_console`).</span>
+
+<span class="sd">    ``nopanic`` is 0 when either was seen, so it can&#39;t tell them apart, and a</span>
+<span class="sd">    1 is both &quot;read the console, found nothing&quot; and &quot;could not read it&quot;. The</span>
+<span class="sd">    console is read again with the same detector. Only if that read fails</span>
+<span class="sd">    does a 0 still count: it came from a positive match, so something was</span>
+<span class="sd">    seen, and it is reported as a panic. The presence of ``console.log``</span>
+<span class="sd">    alone is not enough: an unreadable file is present.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">panic</span><span class="p">,</span> <span class="n">init_exit</span> <span class="o">=</span> <span class="n">scan_console</span><span class="p">(</span><span class="n">result_dir</span><span class="p">,</span> <span class="n">have_console</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">panic</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">scores</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;nopanic&quot;</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">True</span><span class="p">,</span> <span class="kc">None</span>
+    <span class="k">return</span> <span class="n">panic</span><span class="p">,</span> <span class="n">init_exit</span>
+
+
+<span class="c1"># igloo_driver&#39;s warning for a portal call dropped for lack of a region page:</span>
+<span class="c1"># &quot;igloo: portal call &lt;name&gt; (&lt;num&gt;) dropped: no region page (&lt;why&gt;); &lt;n&gt; dropped so far&quot;</span>
+<span class="n">_PORTAL_DROP_RE</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span><span class="sa">r</span><span class="s2">&quot;igloo: portal call (\S+) \(\S+\) dropped: .*; (\d+) dropped so far&quot;</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_portal_drops</span><span class="p">(</span><span class="n">result_dir</span><span class="p">:</span> <span class="nb">str</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;Portal calls the driver dropped, from its warnings in console.log.</span>
+
+<span class="sd">    Returns (count, names): count is the highest running total printed (a</span>
+<span class="sd">    lower bound, since the warning is ratelimited), names the call names</span>
+<span class="sd">    seen. (None, []) when there is no console.log.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">path</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">result_dir</span><span class="p">,</span> <span class="s2">&quot;console.log&quot;</span><span class="p">)</span>
+    <span class="n">count</span><span class="p">,</span> <span class="n">names</span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span> <span class="p">[]</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="n">encoding</span><span class="o">=</span><span class="s2">&quot;utf-8&quot;</span><span class="p">,</span> <span class="n">errors</span><span class="o">=</span><span class="s2">&quot;replace&quot;</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
+            <span class="k">for</span> <span class="n">line</span> <span class="ow">in</span> <span class="n">f</span><span class="p">:</span>
+                <span class="k">if</span> <span class="s2">&quot;dropped so far&quot;</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">line</span><span class="p">:</span>
+                    <span class="k">continue</span>
+                <span class="n">m</span> <span class="o">=</span> <span class="n">_PORTAL_DROP_RE</span><span class="o">.</span><span class="n">search</span><span class="p">(</span><span class="n">line</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">m</span><span class="p">:</span>
+                    <span class="n">count</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">count</span><span class="p">,</span> <span class="nb">int</span><span class="p">(</span><span class="n">m</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">2</span><span class="p">)))</span>
+                    <span class="k">if</span> <span class="n">m</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">names</span><span class="p">:</span>
+                        <span class="n">names</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">m</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">))</span>
+    <span class="k">except</span> <span class="ne">FileNotFoundError</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span><span class="p">,</span> <span class="p">[]</span>
+    <span class="k">except</span> <span class="ne">OSError</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Could not read </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">e</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+        <span class="k">return</span> <span class="kc">None</span><span class="p">,</span> <span class="p">[]</span>
+    <span class="k">return</span> <span class="n">count</span><span class="p">,</span> <span class="n">names</span>
+
+
+<div class="viewcode-block" id="build_run_summary">
+<a class="viewcode-back" href="../../penguin.run_summary.html#penguin.run_summary.build_run_summary">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">build_run_summary</span><span class="p">(</span>
+    <span class="n">result_dir</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+    <span class="n">scores</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">],</span>
+    <span class="n">wallclock_s</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">have_console</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">end_reason</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Aggregate a completed run&#39;s artifacts into the summary dict.</span>
+
+<span class="sd">    :param result_dir: Directory containing the run&#39;s output artifacts.</span>
+<span class="sd">    :param scores: Per-metric score dict from ``calculate_score`` (embedded</span>
+<span class="sd">        verbatim; the total is derived from it, matching ``score.txt``).</span>
+<span class="sd">    :param wallclock_s: Emulation wallclock seconds, if the caller measured it.</span>
+<span class="sd">    :param have_console: The same value the caller passed to</span>
+<span class="sd">        ``calculate_score``. Pass it: without it, a run scored with</span>
+<span class="sd">        ``have_console=False`` that happens to have a stale ``console.log``</span>
+<span class="sd">        reports ``panic: false`` for a check that never ran. ``None`` means</span>
+<span class="sd">        &quot;unknown&quot; and falls back to the console log&#39;s presence.</span>
+<span class="sd">    :param end_reason: How the emulation ended, as returned by</span>
+<span class="sd">        :meth:`penguin.manager.PandaRunner.run`; ``None`` if unknown.</span>
+<span class="sd">    :return: The summary dict (see module docstring for the schema).</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">portal_dropped</span><span class="p">,</span> <span class="n">portal_drop_calls</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">_portal_drops</span><span class="p">(</span><span class="n">result_dir</span><span class="p">)</span> <span class="k">if</span> <span class="n">have_console</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">False</span> <span class="k">else</span> <span class="p">(</span><span class="kc">None</span><span class="p">,</span> <span class="p">[]))</span>
+    <span class="k">if</span> <span class="n">portal_dropped</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">&quot;The guest driver dropped at least </span><span class="si">{</span><span class="n">portal_dropped</span><span class="si">}</span><span class="s2"> portal calls &quot;</span>
+            <span class="sa">f</span><span class="s2">&quot;(</span><span class="si">{</span><span class="s1">&#39;, &#39;</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">portal_drop_calls</span><span class="p">)</span><span class="si">}</span><span class="s2">): no memory for a region page, so &quot;</span>
+            <span class="s2">&quot;the host never saw those events. See console.log.&quot;</span><span class="p">)</span>
+    <span class="n">panic</span><span class="p">,</span> <span class="n">init_exit</span> <span class="o">=</span> <span class="n">_console_state</span><span class="p">(</span><span class="n">result_dir</span><span class="p">,</span> <span class="n">scores</span><span class="p">,</span> <span class="n">have_console</span><span class="p">)</span>
+    <span class="k">return</span> <span class="p">{</span>
+        <span class="s2">&quot;schema_version&quot;</span><span class="p">:</span> <span class="n">SUMMARY_SCHEMA_VERSION</span><span class="p">,</span>
+        <span class="s2">&quot;score&quot;</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="nb">sum</span><span class="p">(</span><span class="n">scores</span><span class="o">.</span><span class="n">values</span><span class="p">())),</span>
+        <span class="s2">&quot;scores&quot;</span><span class="p">:</span> <span class="n">scores</span><span class="p">,</span>
+        <span class="s2">&quot;binds&quot;</span><span class="p">:</span> <span class="n">_load_binds</span><span class="p">(</span><span class="n">result_dir</span><span class="p">),</span>
+        <span class="s2">&quot;crashes&quot;</span><span class="p">:</span> <span class="n">load_crash_records</span><span class="p">(</span><span class="n">result_dir</span><span class="p">),</span>
+        <span class="s2">&quot;unmodeled_pseudofiles&quot;</span><span class="p">:</span> <span class="n">_count_unmodeled_pseudofiles</span><span class="p">(</span><span class="n">result_dir</span><span class="p">),</span>
+        <span class="s2">&quot;devfs_failures&quot;</span><span class="p">:</span> <span class="n">_count_devfs_failures</span><span class="p">(</span><span class="n">result_dir</span><span class="p">),</span>
+        <span class="s2">&quot;stalled_threads&quot;</span><span class="p">:</span> <span class="n">_count_stalled_threads</span><span class="p">(</span><span class="n">result_dir</span><span class="p">),</span>
+        <span class="s2">&quot;portal_dropped&quot;</span><span class="p">:</span> <span class="n">portal_dropped</span><span class="p">,</span>
+        <span class="s2">&quot;panic&quot;</span><span class="p">:</span> <span class="n">panic</span><span class="p">,</span>
+        <span class="s2">&quot;init_exit&quot;</span><span class="p">:</span> <span class="n">init_exit</span><span class="p">,</span>
+        <span class="s2">&quot;wallclock_s&quot;</span><span class="p">:</span> <span class="nb">round</span><span class="p">(</span><span class="n">wallclock_s</span><span class="p">,</span> <span class="mi">3</span><span class="p">)</span> <span class="k">if</span> <span class="n">wallclock_s</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="s2">&quot;end_reason&quot;</span><span class="p">:</span> <span class="n">end_reason</span><span class="p">,</span>
+        <span class="s2">&quot;suggest&quot;</span><span class="p">:</span> <span class="p">[],</span>
+    <span class="p">}</span></div>
+
+
+
+<div class="viewcode-block" id="write_run_summary">
+<a class="viewcode-back" href="../../penguin.run_summary.html#penguin.run_summary.write_run_summary">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">write_run_summary</span><span class="p">(</span>
+    <span class="n">result_dir</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+    <span class="n">scores</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">],</span>
+    <span class="n">wallclock_s</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">have_console</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">end_reason</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;</span>
+<span class="sd">    Build and write ``summary.json`` into ``result_dir``. Returns its path.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">summary</span> <span class="o">=</span> <span class="n">build_run_summary</span><span class="p">(</span>
+        <span class="n">result_dir</span><span class="p">,</span> <span class="n">scores</span><span class="p">,</span> <span class="n">wallclock_s</span><span class="o">=</span><span class="n">wallclock_s</span><span class="p">,</span> <span class="n">have_console</span><span class="o">=</span><span class="n">have_console</span><span class="p">,</span>
+        <span class="n">end_reason</span><span class="o">=</span><span class="n">end_reason</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="n">path</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">result_dir</span><span class="p">,</span> <span class="n">SUMMARY_FILE</span><span class="p">)</span>
+    <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="s2">&quot;w&quot;</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
+        <span class="n">json</span><span class="o">.</span><span class="n">dump</span><span class="p">(</span><span class="n">summary</span><span class="p">,</span> <span class="n">f</span><span class="p">,</span> <span class="n">indent</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
+        <span class="n">f</span><span class="o">.</span><span class="n">write</span><span class="p">(</span><span class="s2">&quot;</span><span class="se">\n</span><span class="s2">&quot;</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">path</span></div>
+
+</pre></div>
+        </article>
+      </div>
+      <footer>
+        
+        <div class="related-pages">
+          
+          
+        </div>
+        <div class="bottom-of-page">
+          <div class="left-details">
+            <div class="copyright">
+                Copyright &#169; 
+            </div>
+            Made with <a href="https://www.sphinx-doc.org/">Sphinx</a> and <a class="muted-link" href="https://pradyunsg.me">@pradyunsg</a>'s
+            
+            <a href="https://github.com/pradyunsg/furo">Furo</a>
+            
+          </div>
+          <div class="right-details">
+            
+          </div>
+        </div>
+        
+      </footer>
+    </div>
+    <aside class="toc-drawer no-toc">
+      
+      
+      
+    </aside>
+  </div>
+</div><script src="../../_static/documentation_options.js?v=6ab4c122"></script>
+    <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
+    <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../../_static/scripts/furo.js?v=46bd48cc"></script>
+    <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
+    <script src="../../_static/copybutton.js?v=f281be69"></script>
+    </body>
+</html>
