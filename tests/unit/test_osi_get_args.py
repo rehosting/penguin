@@ -16,9 +16,9 @@ vanished) and also dropped any argument with a control byte, renumbering every
 argument after it. These tests pin each of those, against both ops, plus how
 truncation is reported.
 
-The pinned driver's real ISF provides the old op. The new op is simulated by
-adding ``HYPER_OP_READ_PROCARGV`` to the enum the plugin sees; the driver side
-of each op is mirrored by ``_old_driver`` / ``_new_driver`` below.
+The pinned driver's real ISF has both ops. An older driver is simulated by
+removing ``HYPER_OP_READ_PROCARGV`` from the enum the plugin sees; the driver
+side of each op is mirrored by ``_old_driver`` / ``_new_driver`` below.
 """
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,22 +32,26 @@ OSI = str(REPO_ROOT / "pyplugins" / "apis" / "osi.py")
 
 # CHUNK_SIZE on a 4 KiB page: PAGE_SIZE minus the 24-byte region header.
 CHUNK = 4096 - 24
-FAKE_PROCARGV_OP = 0x7FFF
 
 
 class _OldKffi(RealKffi):
-    """The pinned driver's ISF as-is: no READ_PROCARGV."""
-
-
-class _NewKffi(RealKffi):
-    """The pinned ISF plus HYPER_OP_READ_PROCARGV, as a newer driver has."""
+    """The pinned ISF without HYPER_OP_READ_PROCARGV, as an older driver has."""
 
     def get_enum_dict(self, name):
         d = dict(super().get_enum_dict(name))
         if name == "HYPER_OP":
-            assert "HYPER_OP_READ_PROCARGV" not in d, \
-                "the pinned driver has READ_PROCARGV now; use the real value"
-            d["HYPER_OP_READ_PROCARGV"] = FAKE_PROCARGV_OP
+            d.pop("HYPER_OP_READ_PROCARGV", None)
+        return d
+
+
+class _NewKffi(RealKffi):
+    """The pinned driver's ISF as-is: it has HYPER_OP_READ_PROCARGV."""
+
+    def get_enum_dict(self, name):
+        d = super().get_enum_dict(name)
+        if name == "HYPER_OP":
+            assert "HYPER_OP_READ_PROCARGV" in d, \
+                "the pinned driver lacks READ_PROCARGV"
         return d
 
 
@@ -100,7 +104,7 @@ def _run(lp, method, block, *, chunk=CHUNK, fail_at=None):
             elif cmd.op == hop.HYPER_OP_READ_PROCARGS:
                 reply = _old_driver(block, chunk)
             else:
-                assert cmd.op == FAKE_PROCARGV_OP
+                assert cmd.op == hop.HYPER_OP_READ_PROCARGV
                 reply = _new_driver(block, cmd.addr, chunk)
             cmd = gen.send(reply)
     except StopIteration as e:
@@ -135,7 +139,8 @@ def test_new_driver_returns_argv_exactly(tmp_path, igloo_ko_isf, label, argv):
     got, requests = _run(lp, "get_args", _block(argv))
     assert got == _latin1(argv), label
     assert got.truncated is False
-    assert requests == [(FAKE_PROCARGV_OP, 0)]
+    hop = lp.plugin.__class__.get_args.__globals__["hop"]
+    assert requests == [(hop.HYPER_OP_READ_PROCARGV, 0)]
 
 
 # What the old op can give back. Only an argument containing a space is lost,

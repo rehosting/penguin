@@ -43,8 +43,9 @@ def ffi(igloo_ko_isf):
 
 
 class _FFI:
-    """The real ISF's ffi plus ``functions``; with ``word_mode``, also the enum
-    a word-mode driver advertises (portal_abi.h)."""
+    """The real ISF's ffi plus ``functions``. ``word_mode`` says whether the
+    enum a word-mode driver advertises (portal_abi.h) is there; without it the
+    enum is hidden, as on an older driver that predates it."""
 
     def __init__(self, ffi, functions, word_mode=False):
         self._ffi, self._functions, self._word_mode = ffi, functions, word_mode
@@ -53,8 +54,9 @@ class _FFI:
         return self._functions.get(name)
 
     def get_type(self, name):
-        if self._word_mode and name == "portal_ffi_abi":
-            return SimpleNamespace(constants={"PORTAL_FFI_MAX_WORDS": 16})
+        if name == "portal_ffi_abi":
+            return (SimpleNamespace(constants={"PORTAL_FFI_MAX_WORDS": 16})
+                    if self._word_mode else None)
         return self._ffi.get_type(name)
 
     def __getattr__(self, name):

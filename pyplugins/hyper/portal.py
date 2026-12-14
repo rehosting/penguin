@@ -57,8 +57,9 @@ _NONE_CMD = None
 # warning adds nothing but noise:
 # - OSI and per-task reads: the task exited, or is a kernel thread with no mm,
 #   between being named and being asked about.
-# - READ_FILE / WRITE_FILE / VFS_*: fs.py raises or warns with the path. The
-#   pinned driver also answers READ_FILE at end of file with READ_FAIL.
+# - READ_FILE / WRITE_FILE / VFS_*: fs.py raises or warns with the path.
+#   Drivers before v0.0.115 also answer READ_FILE at end of file with
+#   READ_FAIL (later ones answer READ_OK with no data).
 # - REGISTER_NETDEV / LOOKUP_NETDEV: the device already exists, or doesn't;
 #   net.py falls back or reports.
 # - KALLSYMS_LOOKUP: kffi logs the missing symbol by name.
