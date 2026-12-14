@@ -4,8 +4,7 @@ Callbacks (kffi.callback):
 
 * A driver that advertises PORTAL_TRAMP_STACK_ARGS hands the host the caller's
   real stack pointer, so a callback may take any number of argument words. An
-  older driver (the pinned v0.0.105 among them) passes eight; with it a
-  callback whose signature needs more is refused up front with a ValueError,
+  older driver (v0.0.105 and before) passes eight; with it a callback whose signature needs more is refused up front with a ValueError,
   counted per architecture: on a 32-bit kernel a 64-bit integer takes two
   words, plus a pad word on arm / mips o32 / ppc32 when it would start at an
   odd word.
@@ -59,8 +58,9 @@ def ffi(igloo_ko_isf):
 
 
 class _AbiFFI:
-    """The real ISF's ffi, plus the portal_abi.h enums a word-mode driver
-    advertises (``abi``), plus extra function signatures (``functions``)."""
+    """The real ISF's ffi with the portal_abi.h enums replaced by ``abi`` (a
+    name mapped to None is hidden, as on an older driver that predates it),
+    plus extra function signatures (``functions``)."""
 
     def __init__(self, ffi, abi=None, functions=None):
         self._ffi = ffi
@@ -69,7 +69,8 @@ class _AbiFFI:
 
     def get_type(self, name):
         if name in self._abi:
-            return SimpleNamespace(constants=dict(self._abi[name]))
+            consts = self._abi[name]
+            return None if consts is None else SimpleNamespace(constants=dict(consts))
         return self._ffi.get_type(name)
 
     def get_function(self, name):
@@ -88,13 +89,17 @@ WORD_MODE = {
                           "PORTAL_FFI_TOO_MANY_WORDS": 2, "PORTAL_FFI_NO_ENDBR": 3},
 }
 
+# A driver from before word mode (v0.0.105 and older): none of those enums.
+OLDER_DRIVER = {name: None for name in WORD_MODE}
+
 
 def _kffi(mod, ffi, arch, bits, replies=None, abi=None, functions=None, big_endian=False):
     """A KFFI with just what callback() and the call path touch. ``replies``
     are what generate_trampoline returns, in order (default: a fresh id each
-    time). ``abi`` adds portal_abi.h enums (WORD_MODE: a word-mode driver)."""
+    time). ``abi`` sets the portal_abi.h enums: WORD_MODE for a word-mode
+    driver, OLDER_DRIVER (the default) for one that predates them."""
     k = mod.KFFI.__new__(mod.KFFI)
-    k.ffi = _AbiFFI(ffi, abi, functions) if (abi or functions) else ffi
+    k.ffi = _AbiFFI(ffi, OLDER_DRIVER if abi is None else abi, functions)
     k.panda = SimpleNamespace(arch_name=arch, bits=bits)
     k._is_32bit = bits == 32
     k._is_big_endian = big_endian
@@ -229,6 +234,15 @@ def test_same_function_reuses_its_trampoline(mod, ffi):
 
 
 # --- callback: word-mode driver ------------------------------------------------ #
+def test_pinned_driver_advertises_word_mode(mod, ffi):
+    """The pinned release has word mode; WORD_MODE above mirrors its enums."""
+    for name, consts in WORD_MODE.items():
+        assert dict(ffi.get_type(name).constants) == consts
+    k = _kffi(mod, ffi, "x86_64", 64)
+    k.ffi = ffi
+    assert k._ffi_max_words() == 16 and k._tramp_stack_args()
+
+
 @pytest.mark.parametrize("arch, bits", [("x86_64", 64), ("arm", 32), ("mipsel", 32), ("riscv64", 64)])
 def test_stack_args_driver_takes_wide_callbacks(mod, ffi, arch, bits):
     """With PORTAL_TRAMP_STACK_ARGS the 8-word refusal is gone: the host reads

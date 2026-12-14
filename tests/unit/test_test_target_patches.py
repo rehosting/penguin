@@ -226,9 +226,9 @@ KNOWN_UNRUN = {
     # run by hand with test.py -t anonfs_storm.yaml.
     "anonfs_storm.yaml",
     "nvram_persist.yaml",
-    # Out of base_config.yaml until the pinned igloo_driver has the
-    # probe-context portal fixes (rehosting/igloo_driver#113); run by hand
-    # with test.py -t portal_mem_pressure.yaml.
+    # Needs the probe-context portal fixes (rehosting/igloo_driver#113, in
+    # the pinned driver since v0.0.113); not yet added to base_config.yaml.
+    # Run by hand with test.py -t portal_mem_pressure.yaml.
     "portal_mem_pressure.yaml",
     # Stress run of portal_mem_pressure.yaml (minutes per cell), run by hand
     # with test.py -t portal_stress.yaml.

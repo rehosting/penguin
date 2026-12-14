@@ -375,19 +375,32 @@ def test_ioctl_hooks_split_around_the_tty_range(tmp_path, igloo_ko_isf):
 
 # --- in-kernel path filtering ------------------------------------------------ #
 
-@pytest.fixture
-def isf_with_not_startswith(igloo_ko_isf, tmp_path):
-    """The pinned ISF plus the STR_NOT_STARTSWITH enum value a newer driver has."""
+def _isf_variant(igloo_ko_isf, tmp_path, not_startswith):
+    """The pinned ISF with the STR_NOT_STARTSWITH filter type present (as on
+    v0.0.109 and later) or removed (as on an older driver)."""
     import json
     import lzma
     opener = lzma.open if str(igloo_ko_isf).endswith(".xz") else open
     with opener(igloo_ko_isf, "rt") as f:
         isf = json.load(f)
     consts = isf["enums"]["value_filter_type"]["constants"]
-    consts.setdefault("SYSCALLS_HC_FILTER_STR_NOT_STARTSWITH", max(consts.values()) + 1)
-    out = tmp_path / "igloo.ko.newer.json"
+    if not_startswith:
+        consts.setdefault("SYSCALLS_HC_FILTER_STR_NOT_STARTSWITH", max(consts.values()) + 1)
+    else:
+        consts.pop("SYSCALLS_HC_FILTER_STR_NOT_STARTSWITH", None)
+    out = tmp_path / f"igloo.ko.{'newer' if not_startswith else 'older'}.json"
     out.write_text(json.dumps(isf))
     return str(out)
+
+
+@pytest.fixture
+def isf_with_not_startswith(igloo_ko_isf, tmp_path):
+    return _isf_variant(igloo_ko_isf, tmp_path, True)
+
+
+@pytest.fixture
+def isf_without_not_startswith(igloo_ko_isf, tmp_path):
+    return _isf_variant(igloo_ko_isf, tmp_path, False)
 
 
 # (path as passed by the guest, dfd's path for openat, path the tracker records)
@@ -410,8 +423,8 @@ def _hooks_per_syscall(lp, name):
     return sum(1 for h in lp.manager.syscall_hooks if h["name"] == name)
 
 
-def test_path_hooks_fall_back_to_unfiltered_on_an_older_driver(tmp_path, igloo_ko_isf):
-    lp = _load(tmp_path, igloo_ko_isf)
+def test_path_hooks_fall_back_to_unfiltered_on_an_older_driver(tmp_path, isf_without_not_startswith):
+    lp = _load(tmp_path, isf_without_not_startswith)
     assert _hooks_per_syscall(lp, "stat64") == 1
     assert _hooks_per_syscall(lp, "openat") == 1
 

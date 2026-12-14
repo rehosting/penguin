@@ -51,6 +51,10 @@ class _Log:
 class _Mem:
     """The shared region: a header (op, pid, addr, size) and data."""
 
+    # mem.py's write queue, which portal swaps per call when the driver has
+    # HYPER_OP_WRITE_LAST; None means writes go out immediately.
+    _deferred = None
+
     def __init__(self):
         self.buf = bytearray(4096)
 
@@ -211,7 +215,7 @@ def test_every_expected_op_exists_in_the_pinned_driver(env):
 
 
 # --------------------------------------------------------------------------
-# fs.read_file: EOF as READ_FAIL (pinned driver) and as READ_OK + b"" (fixed)
+# fs.read_file: EOF as READ_FAIL (before v0.0.115) and as READ_OK + b"" (since)
 # --------------------------------------------------------------------------
 
 def _fs(tmp_path, isf):
