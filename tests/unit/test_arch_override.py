@@ -153,8 +153,10 @@ def test_refresh_honors_config_arch(tmp_path, monkeypatch):
         gen_config, "InitPluginRunner",
         lambda *a, **k: real_runner(*a, manager=_fresh_manager(), **k))
     assert gen_config.refresh_project(str(proj), jobs=1)
+    # config.yaml sets core.arch, so refresh leaves it out of base.yaml.
     base = yaml.safe_load((proj / "static_patches" / "base.yaml").read_text())
-    assert base["core"]["arch"] == "armel"
+    assert "arch" not in base.get("core", {})
+    assert yaml.safe_load((proj / "static" / "ArchId.yaml").read_text()) == "armel"
     # And the project now loads with the chosen arch.
     cfg = _load(proj)
     assert cfg["core"]["arch"] == "armel"

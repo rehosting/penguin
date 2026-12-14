@@ -18,6 +18,8 @@ import sys
 import tempfile
 import yaml
 
+from copy import deepcopy
+
 from pathlib import Path
 from penguin import getColoredLogger
 
@@ -35,6 +37,51 @@ from .init_runner import (
 from penguin.penguin_config import dump_config, load_unpatched_config
 
 logger = getColoredLogger("penguin.gen_config")
+
+# Values the base patch computes that penguin init writes into config.yaml
+# instead of static_patches/base.yaml, so editing them there takes effect.
+# Projects made before this keep them in base.yaml and keep working: refresh
+# only moves a value out of base.yaml when config.yaml already sets it.
+CONFIG_VALUES = ("core.arch", "core.kernel", "env.igloo_init")
+BASE_PATCH = "base"
+
+
+def _get_path(d, path):
+    """d[a][b] for path "a.b", or None."""
+    node = d
+    for part in path.split("."):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(part)
+    return node
+
+
+def lift_config_values(patches: dict, keys=CONFIG_VALUES) -> dict:
+    """
+    Remove ``keys`` from the generated base patch and return them as
+    ``{dotted_key: value}``; the caller writes them into config.yaml.
+
+    When core.arch is lifted, the base patch's ``/igloo/serial`` device goes
+    too: its major/minor depend on the arch, and the loader fills it in from
+    core.arch when no layer sets it, so an edited arch gets the right one.
+
+    :param patches: ``{patch_name: (patch_dict, enabled)}``; edited in place.
+    """
+    entry = patches.get(BASE_PATCH)
+    if not entry or not isinstance(entry[0], dict):
+        return {}
+    data = entry[0]
+    lifted = {}
+    for key in keys:
+        section, leaf = key.split(".")
+        node = data.get(section)
+        if isinstance(node, dict) and leaf in node:
+            lifted[key] = node.pop(leaf)
+            if not node:
+                del data[section]
+    if "core.arch" in lifted:
+        (data.get("static_files") or {}).pop("/igloo/serial", None)
+    return lifted
 
 
 def init_plugin_search_dirs(proj_dir: str | Path, extra_dirs=()) -> list:
@@ -111,10 +158,12 @@ class ConfigBuilder:
             logger.debug(f"Running {len(plugin_classes)} init plugins")
             runner = InitPluginRunner(plugin_classes, ctx, jobs=jobs)
             patches = runner.run()
+            # arch, kernel and init go into config.yaml, not base.yaml
+            values = lift_config_values(patches)
             runner.render_patches(patches)
 
             # Generate our base config including our list of patches
-            config = self.generate_initial_config(patches, init_plugin_record)
+            config = self.generate_initial_config(patches, init_plugin_record, values)
 
             # Dump it to disk, leaving out schema defaults that a generated
             # patch overrides (they would have no effect, and would look like
@@ -126,16 +175,20 @@ class ConfigBuilder:
             # Always clean up extracted filesystem
             shutil.rmtree(extracted_fs)
 
-    def generate_initial_config(self, patches: dict, init_plugins: dict | None = None) -> dict:
+    def generate_initial_config(self, patches: dict, init_plugins: dict | None = None,
+                                values: dict | None = None) -> dict:
         '''
         Generate the initial configuration dictionary.
 
         :param patches: Dictionary of patches.
         :type patches: dict
         :param init_plugins: Init plugin record for the init_plugins section.
+        :param values: ``{dotted_key: value}`` from :func:`lift_config_values`
+            (core.arch, core.kernel, env.igloo_init).
         :return: Initial configuration dictionary.
         :rtype: dict
         '''
+        values = values or {}
 
         patch_filenames = []
 
@@ -144,10 +197,15 @@ class ConfigBuilder:
                 patch_filenames.append(f"{self.PATCH_DIR}/{patch_name}.yaml")
 
         core = {}
-        if self.arch:
-            # Recorded so `penguin refresh` keeps the user's choice instead of
-            # re-detecting (ArchId honors core.arch from config.yaml).
-            core["arch"] = self.arch
+        # core.arch is also what `penguin refresh` uses instead of detecting.
+        arch = values.get("core.arch") or self.arch
+        if arch:
+            core["arch"] = arch
+        if values.get("core.kernel"):
+            core["kernel"] = values["core.kernel"]
+        env = {}
+        if "env.igloo_init" in values:
+            env["igloo_init"] = values["env.igloo_init"]
         # core.root_shell is not written: it is set by the interaction-mode
         # patches (manual turns it on), so a value here would have no effect.
         return {
@@ -160,7 +218,7 @@ class ConfigBuilder:
                 "auto_patching": True,
             },
             "patches": patch_filenames,
-            "env": {},
+            "env": env,
             "blocked_signals": [],
             "netdevs": [],
             "lib_inject": {},
@@ -310,6 +368,11 @@ def refresh_project(
     config.yaml.bak. Patch files the user edited since generation are
     preserved (new content lands in <name>.yaml.new).
 
+    core.arch, core.kernel and env.igloo_init that config.yaml sets are left
+    out of the regenerated base.yaml (projects from ``penguin init`` keep them
+    in config.yaml). Refresh does not edit them: when detection now finds a
+    different kernel or init, it writes config.yaml.new with the new values.
+
     The config's init_plugins: section is the source of truth for which
     plugins run; entries with enabled=false are skipped. CLI --enable/--disable
     override per-invocation, and --only restricts execution to the named
@@ -333,6 +396,9 @@ def refresh_project(
     arch = (config.get("core") or {}).get("arch")
     if arch:
         logger.info(f"Using core.arch {arch!r} from {config_path} instead of detecting it")
+    # Values config.yaml holds stay out of base.yaml (else base.yaml would
+    # override them); a project from an older penguin keeps them in base.yaml.
+    in_config = [k for k in CONFIG_VALUES if _get_path(config, k) is not None]
 
     all_classes = discover_init_plugins(
         init_plugin_search_dirs(proj, init_plugin_dirs)
@@ -381,6 +447,7 @@ def refresh_project(
         )
         runner = InitPluginRunner(all_classes, ctx, jobs=jobs, skip=skip)
         patches = runner.run()
+        values = lift_config_values(patches, in_config)
         runner.merge_previous_manifest(previous_manifest)
         rendered = runner.render_patches(patches, previous_manifest=previous_manifest)
     finally:
@@ -398,7 +465,43 @@ def refresh_project(
             config_path, config, patches, rendered, runner.manifest,
             all_classes, skip, recorded,
         )
+    _propose_config_values(config_path, config, values)
     return True
+
+
+def _propose_config_values(config_path: Path, config: dict, values: dict) -> None:
+    """
+    Refresh never edits core.arch, core.kernel or env.igloo_init in
+    config.yaml. When the re-run analyses chose different values, write a
+    copy of config.yaml with them to config.yaml.new for the user to merge.
+    """
+    from penguin import arch_registry
+
+    def same(key, old, new):
+        if key == "core.arch" and arch_registry.is_known(str(old)) \
+                and arch_registry.is_known(str(new)):
+            return arch_registry.normalize_arch(old) == arch_registry.normalize_arch(new)
+        return old == new
+
+    changed = {
+        k: v for k, v in values.items()
+        if not same(k, _get_path(config, k), v)
+    }
+    if not changed:
+        return
+    proposed = deepcopy(config)
+    for key, value in changed.items():
+        section, leaf = key.split(".")
+        proposed.setdefault(section, {})[leaf] = value
+    new_path = config_path.with_name(config_path.name + ".new")
+    with open(new_path, "w") as f:
+        yaml.dump(proposed, f, sort_keys=False)
+    for key, value in changed.items():
+        logger.warning(
+            f"{key}: {config_path.name} has {_get_path(config, key)!r}, the "
+            f"analysis now chose {value!r}; {config_path.name} is unchanged"
+        )
+    logger.warning(f"Wrote {new_path} with the new values; merge what you want to keep")
 
 
 def _reconcile_config(
