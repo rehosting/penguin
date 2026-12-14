@@ -857,23 +857,44 @@ def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
 @cli.command()
 @click.argument("project_dir", type=str)
 @click.option("--config", type=str, default=None, help="Path to a config file. Defaults to <project_dir>/config.yaml.")
+@click.option("--effective", is_flag=True,
+              help="Print the merged config, each value annotated with the file "
+                   "(config.yaml, a patch, a drop-in) or loader step that set it.")
+@click.option("--explain", "explain_key", metavar="KEY", default=None,
+              help="List every layer that sets KEY (e.g. core.arch, env.igloo_init), "
+                   "in the order they are applied, and the value that wins.")
 @verbose_option
 @click.pass_context
-def validate(ctx, project_dir, config):
+def validate(ctx, project_dir, config, effective, explain_key):
     """
     Validate a config without running it.
 
     Loads the config, applies patches and drop-ins, and runs full schema
     validation. On failure, prints a located, actionable report (which file,
     which option, what was wrong, allowed values) and exits non-zero.
+
+    Patches are applied on top of config.yaml, so a value set there can be
+    replaced by a patch. --effective and --explain show where each value of
+    the merged config came from.
     """
+    from penguin.penguin_config import provenance
+
     _startup_checks(ctx.obj['VERBOSE'])
 
     project_dir, config = _resolve_project_and_config(project_dir, config)
 
+    prov = provenance.Provenance() if (effective or explain_key) else None
     # load_config routes schema errors through the friendly formatter and
     # exits non-zero itself; a clean return means the config validated.
-    cfg = load_config(project_dir, config, validate=True, verbose=ctx.obj['VERBOSE'])
+    cfg = load_config(project_dir, config, validate=True, verbose=ctx.obj['VERBOSE'],
+                      provenance=prov)
+
+    if effective:
+        click.echo(provenance.render_effective(cfg, prov), nl=False)
+    if explain_key:
+        click.echo(provenance.explain(explain_key, cfg, prov), nl=False)
+    if effective or explain_key:
+        return
 
     click.secho("Config OK", fg="green", bold=True)
     click.echo(f"  arch:   {cfg['core'].get('arch')}")

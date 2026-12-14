@@ -126,10 +126,29 @@ def hash_yaml(section_to_hash):
     return hash_digest
 
 
-def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None, verbose=False):
+def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None, verbose=False,
+                 record=None, on_base_override=None):
+    """
+    Merge ``patch`` over ``base_config`` and return the result.
+
+    ``origin_map`` ({dotted.path: source}) is updated with the layer that last
+    set each option; the base config is recorded as ``"base_config"``.
+
+    ``record(path, source, value, how)``, if given, is called for every value a
+    layer sets, in order (``how`` is one of set/override/same/append/merge/
+    replace), so callers can explain where a value came from.
+
+    ``on_base_override(path, base_value, new_value, patch_name)``, if given, is
+    called when the patch replaces a scalar that the base config itself set
+    with a different value.
+    """
     # Initialize origin map if it wasn't passed in
     if origin_map is None:
         origin_map = {}
+
+    def _note(path, source, value, how):
+        if record is not None:
+            record(path, source, value, how)
 
     # Helper to recursively claim ownership of keys in the origin map
     def _record_origins(obj, path_prefix, source_name):
@@ -145,6 +164,7 @@ def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None
         else:
             # Leaves and lists get recorded directly
             origin_map[path_prefix] = source_name
+            _note(path_prefix, source_name, obj, "set")
 
     if not patch:
         # Empty patch, possibly an empty file or one with all comments
@@ -164,7 +184,9 @@ def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None
 
         if hasattr(base, "merge"):
             origin_map[config_option] = patch_name
-            return base.merge(new)
+            merged = base.merge(new)
+            _note(config_option, patch_name, merged, "merge")
+            return merged
 
         if hasattr(base, "model_fields_set"):
             # Two models of different types cannot be field-merged. The merged
@@ -182,6 +204,7 @@ def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None
             # /dev/gpio, /dev/nvram and friends as read:zero), which is the
             # normal shape of a delta-only config.
             if type(base) is not type(new):
+                _note(config_option, patch_name, new, "replace")
                 _record_origins(new, config_option, patch_name)
                 return new
 
@@ -220,6 +243,8 @@ def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None
 
         if isinstance(base, list):
             # We treat list appends differently, no "conflict" per se, just an addition
+            if new:
+                _note(config_option, patch_name, new, "append")
             return base + new
 
         if isinstance(base, dict):
@@ -243,17 +268,21 @@ def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None
             return result
 
         if base == new:
+            _note(config_option, patch_name, new, "same")
             return base
 
         # --> WE HAVE A CONFLICT <--
+        if on_base_override is not None and origin_map.get(config_option) == "base_config":
+            on_base_override(config_option, base, new, patch_name)
         previous_source = origin_map.get(config_option, "base_config")
 
         # Clean up long paths to just the filenames
         prev_file = basename(previous_source)
         new_file = basename(patch_name)
 
-        # Strip out Pydantic '.root' noise from the config key
-        clean_option = config_option.replace(".root", "")
+        # Strip out Pydantic '.root' segments from the config key (but not
+        # the start of a name like root_shell)
+        clean_option = re.sub(r"\.root(?=\.|$)", "", config_option)
 
         if verbose:
             base_str = yaml.dump(base).strip().removesuffix("...").strip()
@@ -271,6 +300,7 @@ def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None
 
         # Claim ownership of the newly overwritten key
         origin_map[config_option] = patch_name
+        _note(config_option, patch_name, new, "override")
         return new
 
     return _recursive_update(base_config, patch, "")

@@ -61,7 +61,14 @@ does nothing**. `penguin init` records the init it picked in
 `static_patches/base.yaml`, and patches are applied *on top of* `config.yaml`,
 so the generated value wins and the guest goes on dispatching the original
 init. Patches later in the list override earlier ones, which is why a user
-patch has to come after `static_patches/base.yaml`.
+patch has to come after `static_patches/base.yaml`. Penguin logs a warning
+when a patch replaces a value you wrote in `config.yaml`.
+
+To see where a value comes from, run
+`penguin validate <project_dir> --explain env.igloo_init`: it lists every
+layer that sets the key, in the order they are applied. `penguin validate
+<project_dir> --effective` prints the whole merged config with the source of
+each value.
 
 ## Pseudofile modeling
 Unlike regular files stored on disk, files in `/proc` (procfs) and `/dev` (devtmpfs)
