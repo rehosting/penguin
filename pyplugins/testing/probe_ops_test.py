@@ -11,9 +11,11 @@ entry kprobe on do_filp_open scoped to the actor's comm:
   current, LOOKUP_NETDEV and GET_NETDEV_STATE for lo,
   SET_PORTALCALL_FASTPATH and SET_SCOPE_ENABLED (each set to the value it
   already has), COPY_BUF_GUEST and TRAMP_GENERATE;
+* OSI_PROC_EXE and READ_FDS (fds and cwd), for current and pid 1, which run
+  there with a driver whose path lookups are atomic-safe;
 * two ops that must be refused there, and checks that they were refused with
   WOULDBLOCK (counted by the portal plugin), not run: READ_PROCARGS for
-  another task (pid 1), and OSI_PROC_EXE.
+  another task (pid 1), and OSI_MAPPINGS.
 
 It needs a driver with HYPER_RESP_WOULDBLOCK (igloo_driver#131 and its
 follow-up); with an older one it reports that and fails. Run it by name:
@@ -124,11 +126,41 @@ class ProbeOpsTest(Plugin):
         self._check("refused_read_procargs_pid1", raw is None and self._refused() - b == 1,
                     f"raw={raw!r} refused={self._refused() - b}")
 
+        # OSI_PROC_EXE and READ_FDS: run in probe context with a driver that
+        # has the atomic-safe d_path paths, refused with an older one.
         b = self._refused()
         exe = yield from plugins.osi.get_proc_exe()
-        # get_proc_exe turns a failure into "[???]".
-        self._check("refused_osi_proc_exe", exe in (None, "[???]") and self._refused() - b == 1,
-                    f"exe={exe!r} refused={self._refused() - b}")
+        self._expect_ran("osi_proc_exe_current", b, exe and exe.endswith("/busybox"), f"exe={exe!r}")
+
+        b = self._refused()
+        exe1 = yield from plugins.osi.get_proc_exe(1)
+        self._expect_ran("osi_proc_exe_pid1", b, exe1 and exe1.startswith("/") and exe1 != "[???]",
+                         f"exe={exe1!r}")
+
+        b = self._refused()
+        fds = yield from plugins.osi.get_fds()
+        names = [getattr(f, "name", None) for f in fds or []]
+        self._expect_ran("read_fds_current", b, len(names) >= 3 and all(names),
+                         f"fds={[(getattr(f, 'fd', None), n) for f, n in zip(fds or [], names)][:6]}")
+
+        b = self._refused()
+        fds1 = yield from plugins.osi.get_fds(1)
+        self._expect_ran("read_fds_pid1", b, len(fds1 or []) >= 1 and all(getattr(f, "name", None) for f in fds1),
+                         f"n={len(fds1 or [])}")
+
+        b = self._refused()
+        cwd = yield from plugins.osi.get_cwd()
+        self._expect_ran("read_fds_cwd_current", b, cwd is not None and cwd.startswith("/"), f"cwd={cwd!r}")
+
+        b = self._refused()
+        cwd1 = yield from plugins.osi.get_cwd(1)
+        self._expect_ran("read_fds_cwd_pid1", b, cwd1 is not None and cwd1.startswith("/"), f"cwd={cwd1!r}")
+
+        # Still refused here: OSI_MAPPINGS takes the mmap lock.
+        b = self._refused()
+        maps = yield from plugins.osi.get_mappings()
+        self._check("refused_osi_mappings", self._refused() - b >= 1,
+                    f"refused={self._refused() - b} maps={len(getattr(maps, 'mappings', []) or [])}")
 
     def _read_filp_path(self, pt_regs):
         # do_filp_open(int dfd, struct filename *pathname, ...) -> arg index 1.
@@ -148,6 +180,6 @@ class ProbeOpsTest(Plugin):
                 f.write("trigger never seen\n")
             for name, (ok, detail) in self.results.items():
                 f.write(f"{name}: {'PASSED' if ok else 'FAILED'} {detail}\n")
-            all_ok = (self.supported and self.done and len(self.results) >= 12
+            all_ok = (self.supported and self.done and len(self.results) >= 18
                       and all(ok for ok, _ in self.results.values()))
             f.write("probe ops test passed\n" if all_ok else "probe ops test FAILED\n")
