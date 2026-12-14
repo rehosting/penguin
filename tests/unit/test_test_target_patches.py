@@ -226,15 +226,9 @@ KNOWN_UNRUN = {
     # run by hand with test.py -t anonfs_storm.yaml.
     "anonfs_storm.yaml",
     "nvram_persist.yaml",
-    # Needs the probe-context portal fixes (rehosting/igloo_driver#113, in
-    # the pinned driver since v0.0.113); not yet added to base_config.yaml.
-    # Run by hand with test.py -t portal_mem_pressure.yaml.
-    "portal_mem_pressure.yaml",
     # Stress run of portal_mem_pressure.yaml (minutes per cell), run by hand
     # with test.py -t portal_stress.yaml.
     "portal_stress.yaml",
-    # Needs core.smp: 2, so it can't join base_config; run it with -t.
-    "osi_churn.yaml",
     "proc_mtd_missing.yaml",
     "syscall.yaml",
     "sysctl_verify.yaml",
@@ -242,15 +236,24 @@ KNOWN_UNRUN = {
 }
 
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "build.yaml"
+# Workflows that run fixtures standalone with `test.py -t`: the per-PR one and
+# the nightly stress run (portal_mem_pressure, osi_churn).
+CI_WORKFLOWS = [CI_WORKFLOW,
+                REPO_ROOT / ".github" / "workflows" / "nightly-stress.yaml"]
+
+
+def _standalone_ci_fixtures():
+    return set(re.findall(r"-t\s+(\S+\.yaml)",
+                          "\n".join(w.read_text() for w in CI_WORKFLOWS)))
 
 
 def _fixtures_run_somewhere():
     """Fixture names reachable either from base_config's patch list or from a
-    `test.py -t <name>` invocation in CI."""
+    `test.py -t <name>` invocation in CI (per PR or nightly)."""
     cfg = _load(BASE_CONFIG)
     listed = {p.split("/")[-1] for p in (cfg.get("patches") or [])
               if "patches/tests" in p}
-    return listed | set(re.findall(r"-t\s+(\S+\.yaml)", CI_WORKFLOW.read_text()))
+    return listed | _standalone_ci_fixtures()
 
 
 def test_every_fixture_is_run_by_something():
@@ -401,7 +404,7 @@ def test_every_standalone_ci_fixture_exists():
     """The other direction of test_every_fixture_is_run_by_something: a `-t`
     in CI naming a file that is not there."""
     names = {p.name for p in TEST_PATCHES}
-    named = set(re.findall(r"-t\s+(\S+\.yaml)", CI_WORKFLOW.read_text()))
+    named = _standalone_ci_fixtures()
     assert named, "no standalone fixture jobs found in CI; did the -t form change?"
     missing = sorted(named - names)
     assert not missing, f"CI runs fixtures that do not exist: {missing}"

@@ -1,0 +1,154 @@
+name: Nightly stress
+
+# By-name stress fixtures that are too slow or need core.smp > 1, so they are
+# not in base_config.yaml and do not run per PR (build.yaml). Run nightly on
+# main and on demand. A red run is the signal; on a scheduled run a failure
+# also opens (or comments on) one tracking issue, labelled nightly-stress.
+
+on:
+  schedule:
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-stress
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ${{ secrets.REHOSTING_ARC_REGISTRY || 'harbor.harbor.svc.cluster.local' }}
+  USER: ${{ secrets.REHOSTING_ARC_REGISTRY_USER || 'external' }}
+  TARGET: ${{ secrets.REHOSTING_ARC_REGISTRY || 'harbor.harbor.svc.cluster.local/external' }}
+  EXTERNAL_REGISTRY_PASS: 'PctyVGasz15Pn9M0yA9yMNwOawFaXnk3Tl4N'
+
+jobs:
+  # Same version computation as build.yaml's `version` job.
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      v: ${{ steps.v.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: v
+        run: |
+          set -euo pipefail
+          describe="$(git describe --tags --long --dirty 2>/dev/null || true)"
+          if [ -z "$describe" ]; then
+            v="0.0.0.dev0"
+          else
+            dirty=""
+            case "$describe" in *-dirty) dirty=".dirty"; describe="${describe%-dirty}";; esac
+            hash="${describe##*-g}"; rest="${describe%-g*}"; dist="${rest##*-}"
+            base="${rest%-*}"; base="${base#v}"
+            if [ "$dist" = "0" ] && [ -z "$dirty" ]; then
+              v="$base"
+            else
+              maj="${base%%.*}"; r="${base#*.}"; min="${r%%.*}"; pat="${base##*.}"
+              v="${maj}.${min}.$((pat + 1)).dev${dist}+g${hash}${dirty}"
+            fi
+          fi
+          echo "v=$v" >> "$GITHUB_OUTPUT"
+
+  build_container:
+    needs: version
+    uses: rehosting/ci/.github/workflows/nix-image-push.yml@v1
+    with:
+      image: rehosting/penguin
+      flake-attr: .#dockerImage
+      cachix-name: rehosting-tools
+      nix-install-url: https://releases.nixos.org/nix/nix-2.31.2/install
+      enable-kvm: false
+      extra-build-args: --impure
+      build-env: |
+        PENGUIN_OVERRIDE_VERSION=${{ needs.version.outputs.v }}
+    secrets:
+      registry: ${{ secrets.REHOSTING_ARC_REGISTRY }}
+      registry-user: ${{ secrets.REHOSTING_ARC_REGISTRY_USER }}
+      registry-password: ${{ secrets.REHOSTING_ARC_REGISTRY_PASSWORD }}
+      cachix-auth-token: ${{ secrets.CACHIX_REHOSTING }}
+
+  stress:
+    needs: build_container
+    runs-on: rehosting-arc
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, kernel: "6.13" }
+          - { arch: armel, kernel: "4.10" }
+          - { arch: mipsel, kernel: "4.10" }
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: Set up penguin image
+        uses: rehosting/ci/actions/pull-image@v1
+        with:
+          registry: ${{ env.REGISTRY }}
+          target: ${{ env.TARGET }}
+          image: rehosting/penguin
+          tag: ${{ github.sha }}
+          local-tag: rehosting/penguin:${{ github.sha }}
+          username: ${{ env.USER }}
+          password: ${{ secrets.REHOSTING_ARC_REGISTRY_PASSWORD || env.EXTERNAL_REGISTRY_PASS }}
+          install-python: "true"
+          install-cert: "false"
+
+      # Each fixture runs even if the one before it failed (!cancelled()).
+      - name: portal_mem_pressure (${{ matrix.arch }} ${{ matrix.kernel }})
+        if: ${{ !cancelled() }}
+        run: timeout 30m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t portal_mem_pressure.yaml
+
+      - name: osi_churn (${{ matrix.arch }} ${{ matrix.kernel }})
+        if: ${{ !cancelled() }}
+        run: timeout 30m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t osi_churn.yaml
+
+      - name: Test Report
+        uses: dorny/test-reporter@v2.1.1
+        if: ${{ !cancelled() }}
+        with:
+          name: nightly-${{ matrix.arch }}-${{ matrix.kernel }}-stress-results
+          path: ${{ github.workspace }}/tests/integration/test_target/results/[0-9]*/verifier.xml
+          reporter: java-junit
+
+      - name: Debug info
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-${{ matrix.arch }}-${{ matrix.kernel }}-stress
+          if-no-files-found: ignore
+          path: |
+            ${{ github.workspace }}/tests/integration/test_target/results/[0-9]*/console.log
+            ${{ github.workspace }}/tests/integration/test_target/results/[0-9]*/verifier.xml
+            ${{ github.workspace }}/tests/integration/test_target/results/[0-9]*/*.txt
+            ${{ github.workspace }}/tests/integration/test_target/results/[0-9]*/shared/tests/
+
+  # One open issue tracks a red nightly: create it on the first failure,
+  # comment on it after that. Closing it is manual, once the nightly is green.
+  report:
+    needs: [build_container, stress]
+    if: ${{ failure() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          body="Nightly stress failed on ${GITHUB_SHA}: ${RUN_URL}"
+          n=$(gh issue list --state open --label nightly-stress --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --body "$body"
+          else
+            gh label create nightly-stress --color B60205 --description "Nightly stress workflow failures" 2>/dev/null || true
+            gh issue create --title "Nightly stress is failing" --label nightly-stress --body "$body"
+          fi
