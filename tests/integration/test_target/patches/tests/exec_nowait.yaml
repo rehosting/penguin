@@ -1,0 +1,55 @@
+# fs.exec_program(wait=False), many in one portal call, and wait=True.
+# exec_nowait_test (pyplugins/testing) starts 16 wait=False execs back to back
+# from one portalcall, each writing its own index, last argv entry and env var
+# to /tmp/enw.<i>; the script below checks all 16, three rounds. With a driver
+# that still reads the EXEC op's argv/envp after the op returned
+# (rehosting/igloo_driver#139), children get another exec's arguments or none.
+# Then one wait=True exec must return its exit code (7) and see its env.
+plugins:
+  exec_nowait_test: {}
+  verifier:
+    conditions:
+      exec_nowait_all:
+        type: file_contains
+        file: shared/tests/exec_nowait.sh/stdout
+        string: "EXEC_NOWAIT_ALL_OK"
+      exec_wait:
+        type: file_contains
+        file: shared/tests/exec_nowait.sh/stdout
+        string: "EXEC_WAIT_OK"
+
+static_files:
+  /tests/exec_nowait.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      B=/igloo/utils/busybox
+      S=/igloo/utils/send_portalcall
+      M=0xe7ec0001
+      for round in 1 2 3; do
+        $B rm -f /tmp/enw.*
+        $S $M 1 0 0 0
+        n=0
+        while [ $n -lt 60 ]; do
+          c=$($B ls /tmp/enw.* 2>/dev/null | $B wc -l)
+          [ "$c" -ge 16 ] && break
+          $B sleep 0.5; n=$((n+1))
+        done
+        bad=0
+        i=0
+        while [ $i -lt 16 ]; do
+          want="i=$i last=p${i}_9 env=E$i"
+          got=$($B cat /tmp/enw.$i 2>/dev/null)
+          if [ "$got" != "$want" ]; then echo "round $round MISMATCH $i: want '$want' got '$got'"; bad=1; fi
+          i=$((i+1))
+        done
+        echo "round $round files=$($B ls /tmp/enw.* 2>/dev/null | $B wc -l) bad=$bad"
+        [ $bad -eq 0 ] || fail=1
+      done
+      [ -z "$fail" ] && echo EXEC_NOWAIT_ALL_OK
+      $S $M 2 0 0 0
+      rc=$?
+      echo "wait portalcall rc=$rc ew=$($B cat /tmp/ew 2>/dev/null)"
+      [ $rc -eq 1 ] && [ "$($B cat /tmp/ew)" = "wait env=W1" ] && echo EXEC_WAIT_OK
+      exit 0
