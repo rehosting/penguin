@@ -43,13 +43,22 @@ mips64el
 powerpc64le
 ```
 
-### `core.kernel` Path to kernel image
+### `core.kernel` Kernel version or path to kernel image
 
 |||
 |-|-|
 |__Type__|string or null|
 |__Default__|`null`|
 
+A kernel version (e.g. 6.13), which selects the matching /igloo_static/kernels/<version>/ image for core.arch, or a path to a kernel image. penguin init writes the version it chose here.
+
+```yaml
+'6.13'
+```
+
+```yaml
+'4.10'
+```
 
 ```yaml
 /igloo_static/kernels/zImage.armel

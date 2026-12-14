@@ -745,7 +745,8 @@ def refresh(ctx, project_dir, only, jobs, init_plugin_path, enable, disable, upd
     If config.yaml sets core.arch, that architecture is used instead of
     detecting one, so the regenerated patches match it. core.arch,
     core.kernel and env.igloo_init in config.yaml are never changed: if the
-    analyses now pick a different kernel or init, config.yaml.new holds them.
+    analyses pick a different kernel or init than last time, config.yaml.new
+    holds them.
     """
     _startup_checks(ctx.obj['VERBOSE'])
 

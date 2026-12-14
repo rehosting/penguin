@@ -52,9 +52,11 @@ env:
 ```
 
 `penguin init` writes its pick there, along with `core.arch` and
-`core.kernel`. `penguin refresh` does not change these values; if the
-re-run analysis picks a different init or kernel, it writes `config.yaml.new`
-with the new values for you to merge.
+`core.kernel`. `penguin refresh` does not change these values. If the
+re-run analysis picks a different init or kernel than it did last time, it
+writes `config.yaml.new` with the new values for you to merge; a value you
+chose yourself is not proposed again while the analysis keeps finding the same
+thing.
 
 Projects made by an older penguin record these values in
 `static_patches/base.yaml`, and patches are applied *on top of* `config.yaml`,

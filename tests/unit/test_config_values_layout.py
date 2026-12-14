@@ -23,6 +23,7 @@ import yaml
 from penguin import arch_registry, gen_config
 from penguin import penguin_config as pc
 from penguin.init_plugin import InitPlugin, cached_analysis
+from penguin.init_runner import load_manifest
 from pyplugins.init import base_patch as base_patch_mod
 from pyplugins.init.arch_id import ArchId
 from pyplugins.init.base_patch import BasePatch
@@ -45,7 +46,7 @@ class KernelVersionFinder(InitPlugin):
 class InitFinder(InitPlugin):
     @cached_analysis
     def inits(self):
-        return [DETECTED["init"]]
+        return [DETECTED["init"]] if DETECTED["init"] else []
 
 
 PLUGINS = [ArchId, BasePatch, KernelVersionFinder, InitFinder]
@@ -83,6 +84,14 @@ def env(tmp_path, monkeypatch):
 def warnings(monkeypatch):
     seen = []
     monkeypatch.setattr(pc.logger, "warning", lambda msg, *a, **k: seen.append(str(msg)))
+    return seen
+
+
+@pytest.fixture
+def genlog(monkeypatch):
+    """Warnings refresh logs (gen_config)."""
+    seen = []
+    monkeypatch.setattr(gen_config.logger, "warning", lambda msg, *a, **k: seen.append(str(msg)))
     return seen
 
 
@@ -135,7 +144,7 @@ def test_init_with_arch_override(tmp_path):
 
 
 def test_init_unknown_init_lands_in_config_yaml(tmp_path, monkeypatch):
-    monkeypatch.setattr(InitFinder, "inits", property(lambda self: []))
+    monkeypatch.setitem(DETECTED, "init", None)
     proj = _init(tmp_path)
     assert _read(proj / "config.yaml")["env"]["igloo_init"] == BasePatch.UNKNOWN_INIT
 
@@ -196,14 +205,19 @@ def test_refresh_keeps_values_in_config_yaml(tmp_path):
     assert "igloo_init" not in base.get("env", {})
 
 
-def test_refresh_writes_config_yaml_new_when_analysis_differs(tmp_path, monkeypatch):
+def test_refresh_writes_config_yaml_new_when_analysis_differs(tmp_path, monkeypatch, genlog):
     proj = _init(tmp_path)
     before = (proj / "config.yaml").read_text()
     monkeypatch.setitem(DETECTED, "init", "/sbin/procd")
     monkeypatch.setitem(DETECTED, "kernel", "4.10")
     assert gen_config.refresh_project(str(proj), jobs=1)
     assert (proj / "config.yaml").read_text() == before
-    new = _read(proj / "config.yaml.new")
+    text = (proj / "config.yaml.new").read_text()
+    assert text.startswith(gen_config.PROPOSAL_HEADER)
+    header = [ln for ln in text.splitlines() if ln.startswith("#")]
+    assert any("env.igloo_init" in ln and "/sbin/procd" in ln for ln in header)
+    assert any("core.kernel" in ln and "4.10" in ln for ln in header)
+    new = yaml.safe_load(text)
     assert new["env"]["igloo_init"] == "/sbin/procd"
     assert new["core"]["kernel"] == "4.10"
     assert new["core"]["arch"] == "mips64eb"
@@ -211,18 +225,79 @@ def test_refresh_writes_config_yaml_new_when_analysis_differs(tmp_path, monkeypa
     old = _read(proj / "config.yaml")
     assert new["patches"] == old["patches"]
     assert new["init_plugins"] == old["init_plugins"]
+    assert any("chose '/sbin/procd'" in w and "'/sbin/init' before" in w for w in genlog)
+
+    # A second refresh with the same analysis keeps the proposal and does
+    # not warn again.
+    genlog.clear()
+    assert gen_config.refresh_project(str(proj), jobs=1)
+    assert (proj / "config.yaml.new").read_text() == text
+    assert not [w for w in genlog if "analysis now chose" in w]
+
+    # Once config.yaml agrees with the analyses, the proposal is removed.
+    # The user took the init; the kernel analysis went back to 6.13, which
+    # config.yaml has unquoted (a YAML float, compared as a string).
+    monkeypatch.setitem(DETECTED, "kernel", "6.13")
+    cfg = _read(proj / "config.yaml")
+    cfg["env"]["igloo_init"] = "/sbin/procd"
+    cfg["core"]["kernel"] = "KERNEL"
+    (proj / "config.yaml").write_text(
+        yaml.safe_dump(cfg, sort_keys=False).replace("KERNEL", "6.13"))
+    assert _read(proj / "config.yaml")["core"]["kernel"] == 6.13
+    assert gen_config.refresh_project(str(proj), jobs=1)
+    assert not (proj / "config.yaml.new").exists()
 
 
-def test_refresh_keeps_user_chosen_init(tmp_path):
-    """A user's edit is kept; config.yaml.new offers the detected value."""
+def test_refresh_keeps_user_chosen_init(tmp_path, genlog):
+    """A user's edit is not proposed over while the analysis is unchanged."""
     proj = _init(tmp_path)
     cfg = _read(proj / "config.yaml")
     cfg["env"]["igloo_init"] = "/bin/mine"
     (proj / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
-    assert gen_config.refresh_project(str(proj), jobs=1)
-    assert _read(proj / "config.yaml")["env"]["igloo_init"] == "/bin/mine"
-    assert _read(proj / "config.yaml.new")["env"]["igloo_init"] == "/sbin/init"
+    for _ in range(2):
+        assert gen_config.refresh_project(str(proj), jobs=1)
+        assert _read(proj / "config.yaml")["env"]["igloo_init"] == "/bin/mine"
+        assert not (proj / "config.yaml.new").exists()
+    assert not [w for w in genlog if "igloo_init" in w]
     assert _load(proj)["env"]["igloo_init"] == "/bin/mine"
+
+
+def test_refresh_leaves_a_foreign_config_yaml_new_alone(tmp_path):
+    proj = _init(tmp_path)
+    (proj / "config.yaml.new").write_text("mine: true\n")
+    assert gen_config.refresh_project(str(proj), jobs=1)
+    assert (proj / "config.yaml.new").read_text() == "mine: true\n"
+
+
+def test_refresh_never_proposes_unknown_init(tmp_path, monkeypatch):
+    # Init found nothing; the user fixed it.
+    monkeypatch.setitem(DETECTED, "init", None)
+    proj = _init(tmp_path)
+    assert _read(proj / "config.yaml")["env"]["igloo_init"] == BasePatch.UNKNOWN_INIT
+    cfg = _read(proj / "config.yaml")
+    cfg["env"]["igloo_init"] = "/bin/sh_fixed"
+    (proj / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    assert gen_config.refresh_project(str(proj), jobs=1)
+    assert not (proj / "config.yaml.new").exists()
+
+
+def test_refresh_does_not_propose_unknown_init_when_analysis_loses_it(tmp_path, monkeypatch):
+    proj = _init(tmp_path)
+    monkeypatch.setitem(DETECTED, "init", None)
+    assert gen_config.refresh_project(str(proj), jobs=1)
+    assert not (proj / "config.yaml.new").exists()
+    assert _read(proj / "config.yaml")["env"]["igloo_init"] == "/sbin/init"
+
+
+def test_refresh_records_generated_values(tmp_path, monkeypatch):
+    proj = _init(tmp_path)
+    entry = gen_config.base_manifest_entry(load_manifest(proj / "static"))
+    assert entry["generated"] == {"core.arch": "mips64eb", "core.kernel": "6.13",
+                                  "env.igloo_init": "/sbin/init"}
+    monkeypatch.setitem(DETECTED, "kernel", "4.10")
+    assert gen_config.refresh_project(str(proj), jobs=1)
+    entry = gen_config.base_manifest_entry(load_manifest(proj / "static"))
+    assert entry["generated"]["core.kernel"] == "4.10"
 
 
 def test_refresh_after_arch_edit_regenerates_for_it(tmp_path, warnings):
@@ -235,6 +310,19 @@ def test_refresh_after_arch_edit_regenerates_for_it(tmp_path, warnings):
     assert not (proj / "config.yaml.new").exists()
     warnings.clear()
     assert _load(proj)["core"]["arch"] == "armel"
+    assert not [w for w in warnings if "penguin refresh" in w]
+
+
+def test_refresh_with_arch_alias_in_config_proposes_nothing(tmp_path, warnings):
+    proj = _init(tmp_path)
+    cfg = _read(proj / "config.yaml")
+    cfg["core"]["arch"] = "arm64"
+    (proj / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    assert gen_config.refresh_project(str(proj), jobs=1)
+    assert not (proj / "config.yaml.new").exists()
+    assert _read(proj / "config.yaml")["core"]["arch"] == "arm64"
+    warnings.clear()
+    assert _load(proj)["core"]["arch"] == "aarch64"
     assert not [w for w in warnings if "penguin refresh" in w]
 
 
@@ -310,6 +398,172 @@ def test_old_layout_refresh_moves_a_value_config_yaml_sets(tmp_path, warnings):
     assert "igloo_init" not in base.get("env", {})
     assert base["core"]["arch"] == "mips64eb"  # not set in config.yaml: stays
     assert _load(proj)["env"]["igloo_init"] == "/bin/mine"
+
+
+def _old_init(tmp_path, monkeypatch, kernel="6.13"):
+    """
+    A project as an older penguin init made it, with static/manifest.yaml:
+    values in base.yaml, none in config.yaml, no generated-values record.
+    """
+    with monkeypatch.context() as m:
+        m.setattr(gen_config, "lift_config_values", lambda patches, keys=None: {})
+        m.setattr(gen_config, "record_generated_values", lambda patches, manifest: None)
+        m.setitem(DETECTED, "kernel", kernel)
+        proj = _init(tmp_path)
+    cfg = _read(proj / "config.yaml")
+    assert "kernel" not in cfg["core"] and "igloo_init" not in cfg["env"]
+    base = _read(proj / "static_patches" / "base.yaml")
+    assert base["core"]["kernel"] == kernel and "/igloo/serial" in base["static_files"]
+    return proj
+
+
+def _set_config(proj, section, key, value):
+    cfg = _read(proj / "config.yaml")
+    cfg.setdefault(section, {})[key] = value
+    (proj / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+
+
+def test_old_layout_with_manifest_refresh_is_a_no_op(tmp_path, monkeypatch, genlog):
+    proj = _old_init(tmp_path, monkeypatch)
+    base_before = (proj / "static_patches" / "base.yaml").read_bytes()
+    assert gen_config.refresh_project(str(proj), jobs=1)
+    assert (proj / "static_patches" / "base.yaml").read_bytes() == base_before
+    assert not (proj / "static_patches" / "base.yaml.new").exists()
+    assert not (proj / "config.yaml.new").exists()
+    assert not genlog
+
+
+def test_old_layout_unedited_base_hands_value_to_config_yaml(tmp_path, monkeypatch,
+                                                             warnings, genlog):
+    """config.yaml has a kernel that base.yaml was overriding (#923)."""
+    proj = _old_init(tmp_path, monkeypatch, kernel="4.10")
+    _set_config(proj, "core", "kernel", "6.13")
+    _load(proj)
+    hint = [w for w in warnings if w.startswith("core.kernel")]
+    assert hint and "penguin refresh" in hint[0] and "base.yaml.new" in hint[0]
+
+    monkeypatch.setitem(DETECTED, "kernel", "4.10")
+    assert gen_config.refresh_project(str(proj), jobs=1)
+    base = _read(proj / "static_patches" / "base.yaml")
+    assert "kernel" not in base["core"]
+    assert base["env"]["igloo_init"] == "/sbin/init"  # not in config.yaml: stays
+    msg = [w for w in genlog if w.startswith("core.kernel")]
+    assert msg == ["core.kernel: now taken from config.yaml ('6.13'); "
+                   "static_patches/base.yaml used to set '4.10'"]
+    assert not (proj / "config.yaml.new").exists()
+    warnings.clear()
+    assert _load_raw_kernel(proj, monkeypatch) == "6.13"
+    assert not [w for w in warnings if w.startswith("core.kernel")]
+
+
+def _load_raw_kernel(proj, monkeypatch):
+    """core.kernel as merged, before the loader resolves it to a path."""
+    monkeypatch.setattr(pc, "get_kernel", lambda conf, proj_dir: str(conf["core"]["kernel"]))
+    return pc.load_config(str(proj), str(proj / "config.yaml"), validate=False)["core"]["kernel"]
+
+
+def test_old_layout_edited_base_keeps_it_and_says_to_merge(tmp_path, monkeypatch, genlog):
+    proj = _old_init(tmp_path, monkeypatch, kernel="4.10")
+    base_path = proj / "static_patches" / "base.yaml"
+    base = _read(base_path)
+    base["env"]["igloo_init"] = "/bin/edited"
+    base_path.write_text(yaml.safe_dump(base))
+    _set_config(proj, "core", "kernel", "6.13")
+
+    monkeypatch.setitem(DETECTED, "kernel", "4.10")
+    assert gen_config.refresh_project(str(proj), jobs=1)
+    assert _read(base_path)["core"]["kernel"] == "4.10"  # preserved
+    new_base = _read(proj / "static_patches" / "base.yaml.new")
+    assert "kernel" not in new_base["core"]
+    msg = [w for w in genlog if w.startswith("core.kernel")]
+    assert len(msg) == 1 and "base.yaml.new" in msg[0] and "'4.10'" in msg[0]
+    assert not (proj / "config.yaml.new").exists()
+    assert _load_raw_kernel(proj, monkeypatch) == "4.10"
+
+
+# ------------------------------------------------------- loader / warnings
+
+def test_stale_arch_check_normalizes_detection_spelling(tmp_path, warnings):
+    proj = _init(tmp_path, arch="x86_64")
+    assert yaml.safe_load((proj / "static" / "ArchId.yaml").read_text()) == "intel64"
+    assert _load(proj)["core"]["arch"] == "x86_64"
+    assert not [w for w in warnings if "penguin refresh" in w]
+
+
+def test_arch_set_only_in_a_patch_renders_base_yaml(tmp_path, warnings):
+    """Following the override hint (arch in a patch, not config.yaml)."""
+    proj = _init(tmp_path)
+    cfg = _read(proj / "config.yaml")
+    del cfg["core"]["arch"]
+    # config.yaml's own templates render against the patch's arch too.
+    cfg["static_files"]["/mine"] = {"type": "host_file", "mode": 0o644,
+                                    "host_path": "/x/{{ arch_dir }}/f"}
+    (proj / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    (proj / "patches").mkdir()
+    (proj / "patches" / "arch.yaml").write_text(yaml.safe_dump({"core": {"arch": "mipsel"}}))
+    loaded = _load(proj)
+    assert loaded["core"]["arch"] == "mipsel"
+    from penguin.utils import get_arch_subdir
+    sub = get_arch_subdir({"core": {"arch": "mipsel"}})
+    assert loaded["static_files"]["/igloo/utils/*"]["host_path"].endswith(f"/{sub}/*")
+    assert loaded["static_files"]["/mine"]["host_path"] == f"/x/{sub}/f"
+    # The arch is not from config.yaml, so refresh would not use it: no
+    # "run penguin refresh" stale warning.
+    assert not [w for w in warnings if "static analyses" in w]
+
+
+def test_patch_arch_retargets_base_yaml_templates(tmp_path):
+    """A patch's core.arch now also picks base.yaml's utilities."""
+    proj = _init(tmp_path)
+    (proj / "patches").mkdir()
+    (proj / "patches" / "arch.yaml").write_text(yaml.safe_dump({"core": {"arch": "armel"}}))
+    from penguin.utils import get_arch_subdir
+    sub = get_arch_subdir({"core": {"arch": "armel"}})
+    assert _load(proj)["static_files"]["/igloo/utils/*"]["host_path"].endswith(f"/{sub}/*")
+
+
+def test_missing_arch_is_a_clear_error(tmp_path, monkeypatch):
+    proj = _init(tmp_path)
+    cfg = _read(proj / "config.yaml")
+    del cfg["core"]["arch"]
+    (proj / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    errors = []
+    monkeypatch.setattr(pc.logger, "error", lambda msg, *a, **k: errors.append(str(msg)))
+    with pytest.raises(SystemExit):
+        _load(proj)
+    assert errors and "core.arch is not set" in errors[0]
+
+
+def test_arch_override_from_user_patch_hint(tmp_path, warnings):
+    proj = _init(tmp_path)
+    (proj / "patches").mkdir()
+    (proj / "patches" / "arch.yaml").write_text(yaml.safe_dump({"core": {"arch": "armel"}}))
+    _load(proj)
+    msg = [w for w in warnings if w.startswith("core.arch")]
+    assert len(msg) == 1
+    assert "Set core.arch in config.yaml rather than in a patch" in msg[0]
+    assert "penguin refresh" in msg[0]
+    assert not [w for w in warnings if "static analyses" in w]
+
+
+def test_user_patch_over_init_written_value_does_not_warn(tmp_path, warnings):
+    proj = _init(tmp_path)
+    (proj / "patches").mkdir()
+    (proj / "patches" / "init.yaml").write_text(yaml.safe_dump(
+        {"env": {"igloo_init": "/init.sh"}, "core": {"kernel": "4.10"}}))
+    loaded = _load(proj)
+    assert loaded["env"]["igloo_init"] == "/init.sh"
+    assert not [w for w in warnings if "Patches are applied" in w]
+
+
+def test_user_patch_over_edited_value_still_warns(tmp_path, warnings):
+    proj = _init(tmp_path)
+    _set_config(proj, "env", "igloo_init", "/bin/edited")
+    (proj / "patches").mkdir()
+    (proj / "patches" / "init.yaml").write_text(yaml.safe_dump({"env": {"igloo_init": "/init.sh"}}))
+    _load(proj)
+    msg = [w for w in warnings if "Patches are applied" in w]
+    assert len(msg) == 1 and "'/bin/edited'" in msg[0]
 
 
 # ----------------------------------------------------------------- helper

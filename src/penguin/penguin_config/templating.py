@@ -93,7 +93,18 @@ def _arch_derived_vars(arch):
     return out
 
 
-def build_context(raw_config, extra=None, env=None, where="vars"):
+def _set_arch(ctx, arch):
+    """Expose ``arch`` (canonical name) and its derived vars in ``ctx``."""
+    ctx["arch"] = arch
+    try:
+        from penguin.arch_registry import normalize_arch
+        ctx["arch"] = normalize_arch(arch)
+    except Exception:
+        pass
+    ctx.update(_arch_derived_vars(arch))
+
+
+def build_context(raw_config, extra=None, env=None, where="vars", arch=None):
     """
     Build the Jinja context for a config/patch dict.
 
@@ -102,6 +113,10 @@ def build_context(raw_config, extra=None, env=None, where="vars"):
     ``kernel_version`` sentinel, anything in ``extra`` (e.g. the main config's
     context when rendering a patch), and the file's own ``vars:`` (which may
     themselves reference earlier vars / arch).
+
+    ``arch``, if given, is the project's final core.arch (after all patches)
+    and replaces the file's own for ``arch``/``arch_dir``/``dylib_dir``, so
+    every file targets the arch the run uses.
     """
     env = env or _env()
     ctx = {"kernel_version": KERNEL_VERSION_SENTINEL}
@@ -110,17 +125,13 @@ def build_context(raw_config, extra=None, env=None, where="vars"):
     core = raw_config.get("core") if isinstance(raw_config, dict) else None
     if isinstance(core, dict):
         ctx["core"] = dict(core)
-        arch = core.get("arch")
-        if arch:
+        own_arch = core.get("arch")
+        if own_arch and not arch:
             # Expose the canonical arch name so {{ arch }} is stable regardless of
             # which accepted alias the user wrote (e.g. intel64 -> x86_64).
-            ctx["arch"] = arch
-            try:
-                from penguin.arch_registry import normalize_arch
-                ctx["arch"] = normalize_arch(arch)
-            except Exception:
-                pass
-            ctx.update(_arch_derived_vars(arch))
+            _set_arch(ctx, own_arch)
+    if arch:
+        _set_arch(ctx, arch)
     user_vars = raw_config.get("vars") if isinstance(raw_config, dict) else None
     if isinstance(user_vars, dict):
         for k, v in user_vars.items():
@@ -128,13 +139,13 @@ def build_context(raw_config, extra=None, env=None, where="vars"):
     return ctx
 
 
-def render_config(raw_config, extra=None, env=None, where="config"):
+def render_config(raw_config, extra=None, env=None, where="config", arch=None):
     """
     Render a raw config/patch dict in place-equivalent fashion, returning the
     rendered dict and the context used (so callers can reuse it for patches).
     """
     env = env or _env()
-    ctx = build_context(raw_config, extra=extra, env=env)
+    ctx = build_context(raw_config, extra=extra, env=env, arch=arch)
     return substitute(raw_config, ctx, env, where), ctx
 
 

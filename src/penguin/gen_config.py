@@ -34,7 +34,7 @@ from .init_runner import (
     discover_init_plugins,
     load_manifest,
 )
-from penguin.penguin_config import dump_config, load_unpatched_config
+from penguin.penguin_config import CONFIG_VALUES, dump_config, load_unpatched_config
 
 logger = getColoredLogger("penguin.gen_config")
 
@@ -42,8 +42,12 @@ logger = getColoredLogger("penguin.gen_config")
 # instead of static_patches/base.yaml, so editing them there takes effect.
 # Projects made before this keep them in base.yaml and keep working: refresh
 # only moves a value out of base.yaml when config.yaml already sets it.
-CONFIG_VALUES = ("core.arch", "core.kernel", "env.igloo_init")
 BASE_PATCH = "base"
+# BasePatch.UNKNOWN_INIT: never proposed back to the user.
+UNKNOWN_INIT = "UNKNOWN_FIX_ME"
+# First line of a config.yaml.new written by refresh (so a later refresh
+# knows it may remove it).
+PROPOSAL_HEADER = "# Written by penguin refresh."
 
 
 def _get_path(d, path):
@@ -54,6 +58,35 @@ def _get_path(d, path):
             return None
         node = node.get(part)
     return node
+
+
+def base_manifest_entry(manifest: dict) -> dict:
+    """The manifest entry of the plugin that generated the base patch."""
+    for entry in manifest.values():
+        if isinstance(entry, dict) and entry.get("patch_name") == BASE_PATCH:
+            return entry
+    return {}
+
+
+def record_generated_values(patches: dict, manifest: dict) -> None:
+    """
+    Record core.arch, core.kernel and env.igloo_init as the base patch
+    generated them in its manifest entry (``generated``), wherever they end
+    up. Refresh compares against this to tell an analysis change from a
+    user edit; the loader uses it to recognise init-written values.
+    Call before :func:`lift_config_values` and before the manifest is written.
+    """
+    entry = patches.get(BASE_PATCH)
+    if not entry or not isinstance(entry[0], dict):
+        return
+    generated = {}
+    for key in CONFIG_VALUES:
+        value = _get_path(entry[0], key)
+        if value is not None:
+            generated[key] = str(value)
+    target = base_manifest_entry(manifest)
+    if target:
+        target["generated"] = generated
 
 
 def lift_config_values(patches: dict, keys=CONFIG_VALUES) -> dict:
@@ -159,6 +192,7 @@ class ConfigBuilder:
             runner = InitPluginRunner(plugin_classes, ctx, jobs=jobs)
             patches = runner.run()
             # arch, kernel and init go into config.yaml, not base.yaml
+            record_generated_values(patches, runner.manifest)
             values = lift_config_values(patches)
             runner.render_patches(patches)
 
@@ -399,6 +433,12 @@ def refresh_project(
     # Values config.yaml holds stay out of base.yaml (else base.yaml would
     # override them); a project from an older penguin keeps them in base.yaml.
     in_config = [k for k in CONFIG_VALUES if _get_path(config, k) is not None]
+    base_file = proj / ConfigBuilder.PATCH_DIR / f"{BASE_PATCH}.yaml"
+    try:
+        old_base = load_unpatched_config(base_file) if base_file.is_file() else {}
+    except Exception:  # noqa: BLE001 - unreadable: treat as unset
+        old_base = {}
+    old_base = old_base if isinstance(old_base, dict) else {}
 
     all_classes = discover_init_plugins(
         init_plugin_search_dirs(proj, init_plugin_dirs)
@@ -447,6 +487,7 @@ def refresh_project(
         )
         runner = InitPluginRunner(all_classes, ctx, jobs=jobs, skip=skip)
         patches = runner.run()
+        record_generated_values(patches, runner.manifest)
         values = lift_config_values(patches, in_config)
         runner.merge_previous_manifest(previous_manifest)
         rendered = runner.render_patches(patches, previous_manifest=previous_manifest)
@@ -465,43 +506,99 @@ def refresh_project(
             config_path, config, patches, rendered, runner.manifest,
             all_classes, skip, recorded,
         )
-    _propose_config_values(config_path, config, values)
+    _report_config_values(
+        config_path, config, values,
+        old_base={k: _get_path(old_base, k) for k in values},
+        previous=base_manifest_entry(previous_manifest).get("generated") or {},
+        base_preserved=BASE_PATCH in rendered["preserved"],
+    )
     return True
 
 
-def _propose_config_values(config_path: Path, config: dict, values: dict) -> None:
+def _report_config_values(
+    config_path: Path,
+    config: dict,
+    values: dict,
+    old_base: dict,
+    previous: dict,
+    base_preserved: bool,
+) -> None:
     """
     Refresh never edits core.arch, core.kernel or env.igloo_init in
-    config.yaml. When the re-run analyses chose different values, write a
-    copy of config.yaml with them to config.yaml.new for the user to merge.
+    config.yaml. For each one config.yaml sets (``values`` holds what the
+    analyses generated now):
+
+    - if static_patches/base.yaml used to set it, refresh just moved it out
+      (or could not, because base.yaml is user-edited): say so;
+    - otherwise, if the analysis result changed since the last init/refresh
+      (``previous``, from the manifest) and differs from config.yaml, propose
+      the new value in config.yaml.new. A user's own choice is not proposed
+      over again while the analysis keeps returning the same thing.
+
+    A config.yaml.new written by an earlier refresh is removed once
+    config.yaml agrees with the analyses.
     """
-    from penguin import arch_registry
+    name = config_path.name
+    base_rel = f"{ConfigBuilder.PATCH_DIR}/{BASE_PATCH}.yaml"
+    proposals = {}
+    agree = True
+    for key, new in values.items():
+        current = _get_path(config, key)
+        if old_base.get(key) is not None:
+            was = old_base[key]
+            if base_preserved:
+                logger.warning(
+                    f"{key}: {base_rel} was edited, so refresh wrote the new "
+                    f"version to {base_rel}.new and {base_rel} still sets "
+                    f"{was!r}, overriding {current!r} from {name}. Merge "
+                    f"{base_rel}.new (it leaves {key} out) or delete {key} "
+                    f"from {base_rel}."
+                )
+            elif str(was) != str(current):
+                logger.warning(
+                    f"{key}: now taken from {name} ({current!r}); {base_rel} "
+                    f"used to set {was!r}"
+                )
+            else:
+                logger.info(f"{key}: now set only in {name}")
+            continue
+        if key == "core.arch":
+            continue  # refresh used config.yaml's arch: nothing to propose
+        if str(new) != str(current) and new != UNKNOWN_INIT:
+            agree = False
+            if key in previous and str(previous[key]) != str(new):
+                proposals[key] = (current, new)
 
-    def same(key, old, new):
-        if key == "core.arch" and arch_registry.is_known(str(old)) \
-                and arch_registry.is_known(str(new)):
-            return arch_registry.normalize_arch(old) == arch_registry.normalize_arch(new)
-        return old == new
-
-    changed = {
-        k: v for k, v in values.items()
-        if not same(k, _get_path(config, k), v)
-    }
-    if not changed:
-        return
-    proposed = deepcopy(config)
-    for key, value in changed.items():
-        section, leaf = key.split(".")
-        proposed.setdefault(section, {})[leaf] = value
-    new_path = config_path.with_name(config_path.name + ".new")
-    with open(new_path, "w") as f:
-        yaml.dump(proposed, f, sort_keys=False)
-    for key, value in changed.items():
-        logger.warning(
-            f"{key}: {config_path.name} has {_get_path(config, key)!r}, the "
-            f"analysis now chose {value!r}; {config_path.name} is unchanged"
-        )
-    logger.warning(f"Wrote {new_path} with the new values; merge what you want to keep")
+    new_path = config_path.with_name(name + ".new")
+    if proposals:
+        proposed = deepcopy(config)
+        for key, (_current, new) in proposals.items():
+            section, leaf = key.split(".")
+            proposed.setdefault(section, {})[leaf] = new
+        header = [PROPOSAL_HEADER,
+                  f"# The analyses now pick different values than {name} has for:"]
+        header += [f"#   {k}: {cur!r} in {name}, analysis now {new!r}"
+                   for k, (cur, new) in proposals.items()]
+        header.append(f"# Merge what you want into {name}; the rest of this file "
+                      f"is a copy of {name}.")
+        with open(new_path, "w") as f:
+            f.write("\n".join(header) + "\n")
+            yaml.dump(proposed, f, sort_keys=False)
+        for key, (cur, new) in proposals.items():
+            logger.warning(
+                f"{key}: {name} has {cur!r}, the analysis now chose {new!r} "
+                f"(it chose {previous[key]!r} before); {name} is unchanged"
+            )
+        logger.warning(f"Wrote {new_path} with the new values; merge what you want to keep")
+    elif agree and new_path.is_file():
+        try:
+            with open(new_path) as f:
+                ours = f.readline().startswith(PROPOSAL_HEADER)
+        except OSError:
+            ours = False
+        if ours:
+            new_path.unlink()
+            logger.info(f"Removed {new_path}: {name} now matches the analyses")
 
 
 def _reconcile_config(

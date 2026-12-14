@@ -349,8 +349,16 @@ class Core(PartialModelMixin, BaseModel):
         Optional[str],
         Field(
             None,
-            title="Path to kernel image",
+            title="Kernel version or path to kernel image",
+            description=(
+                "A kernel version (e.g. 6.13), which selects the matching "
+                "/igloo_static/kernels/<version>/ image for core.arch, or a "
+                "path to a kernel image. penguin init writes the version it "
+                "chose here."
+            ),
             examples=[
+                "6.13",
+                "4.10",
                 "/igloo_static/kernels/zImage.armel",
                 "/igloo_static/kernels/zImage.arm64",
                 "/igloo_static/kernels/vmlinux.mipsel",
