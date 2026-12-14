@@ -75,19 +75,25 @@ static_files:
       delta=-1
       [ "$before" -ge 0 ] && delta=$((after - before))
 
-      # Let the blockers go: opening the write end wakes every waiting reader.
-      # Repeat for any blocker that only reached its open after that.
+      # Let the blockers go: opening the FIFO wakes every waiting reader.
+      # Open it read-write, which never blocks: a write-only open waits for a
+      # reader, so it hung forever once the last blocker had left. Repeat for
+      # any blocker that only reached its open after that. Blockers that have
+      # finished stay as zombies (comm kmx_block) until reaped, so count only
+      # live ones.
       t=0
       while [ $t -lt 30 ]; do
-        : > $FIFO
+        : 1<> $FIFO
         left=0
         for d in /proc/[0-9]*; do
-          [ "$($BB cat $d/comm 2>/dev/null)" = kmx_block ] && left=$((left + 1))
+          [ "$($BB cat $d/comm 2>/dev/null)" = kmx_block ] || continue
+          case "$($BB cat $d/stat 2>/dev/null)" in *") Z "*|'') ;; *) left=$((left + 1)) ;; esac
         done
         [ $left -eq 0 ] && break
         $BB sleep 1
         t=$((t + 1))
       done
+      [ $left -eq 0 ] && wait
       $BB rm -f $FIFO
 
       true < /kmx_done.$N.$B.$maxactive.$delta 2>/dev/null
