@@ -502,11 +502,20 @@ def _patch_hint(option, base_value, patch_rel, config_name, proj_dir):
         f"To change it, edit {patch_rel} or set it in a patch applied after it "
         f"(any patches/*.yaml file is), and remove it from {config_name}."
     )
+    if option in ("core.kernel", "env.igloo_init") \
+            and patch_rel == "static_patches/base.yaml":
+        hint = (
+            f"To use the value in {config_name}, run `penguin refresh {proj_dir}`: "
+            f"it leaves {option} out of {patch_rel} when {config_name} sets it "
+            f"(projects from a current `penguin init` already do). "
+            f"Or set it in a patch applied after {patch_rel}."
+        )
     if option == "core.arch" and Path(patch_rel).parts[:1] == ("static_patches",):
         hint = (
             f"To switch the project to {base_value!r}, run `penguin refresh {proj_dir}`: "
-            f"it regenerates static_patches/ (kernel, serial device, guest "
-            f"utilities) for the core.arch in {config_name}. If you edited "
+            f"it regenerates static/ and static_patches/ (guest utilities, "
+            f"libraries, kernel modules) for the core.arch in {config_name} "
+            f"and stops writing core.arch into {patch_rel}. If you edited "
             f"{patch_rel}, refresh writes the new version next to it as "
             f"{Path(patch_rel).name}.new for you to merge. To keep the current "
             f"arch, remove core.arch from {config_name}."
@@ -540,6 +549,37 @@ def _warn_base_override(path, proj_dir, prov, option, base_value, new_value, pat
         + _patch_hint(option, base_plain, patch_rel, config_name, proj_dir)
         + f" `penguin validate {proj_dir} --explain {option}` lists every "
         "layer that sets it."
+    )
+
+
+def _warn_stale_arch(proj_dir, path, arch):
+    """
+    Warn when core.arch differs from the arch the project's static analyses
+    (static/ArchId.yaml) were run for. lib_inject, shims, kernel modules and
+    the other generated patches are built per arch, so a changed core.arch
+    needs `penguin refresh`.
+    """
+    from penguin import arch_registry
+    archid = Path(proj_dir, "static", "ArchId.yaml")
+    try:
+        with open(archid) as f:
+            analyzed = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError):
+        return
+    if not isinstance(analyzed, str) or not arch_registry.is_known(analyzed):
+        return
+    analyzed = arch_registry.normalize_arch(analyzed)
+    if analyzed == arch:
+        return
+    key = (os.path.abspath(archid), "core.arch", arch, analyzed)
+    if key in _warned_overrides:
+        return
+    _warned_overrides.add(key)
+    logger.warning(
+        f"core.arch is {arch!r}, but the project's static analyses and "
+        f"generated patches (static/, static_patches/: guest libraries, "
+        f"lib_inject, shims, kernel modules) were made for {analyzed!r}. "
+        f"Run `penguin refresh {proj_dir}` to regenerate them for {arch!r}."
     )
 
 
@@ -646,6 +686,18 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
     _arch = config.get("core", {}).get("arch")
     if _arch is not None and arch_registry.is_known(_arch):
         config["core"]["arch"] = arch_registry.normalize_arch(_arch)
+        # The serial device's major/minor depend on the arch. Projects from
+        # `penguin init` leave it to this default so editing core.arch is
+        # enough; older projects set it in static_patches/base.yaml.
+        if isinstance(config.get("static_files"), dict) \
+                and "/igloo/serial" not in config["static_files"]:
+            major, minor = arch_registry.spec(config["core"]["arch"]).serial
+            config["static_files"]["/igloo/serial"] = {
+                "type": "dev", "devtype": "char",
+                "major": major, "minor": minor, "mode": 0o666,
+            }
+            loader_sources["static_files./igloo/serial"] = "loader (serial device for core.arch)"
+        _warn_stale_arch(proj_dir, path, config["core"]["arch"])
 
     # Backwards compat: `timeout` used to be a core-plugin arg (plugins.core.timeout).
     # It is now the top-level core.timeout option. Migrate an old-style value so

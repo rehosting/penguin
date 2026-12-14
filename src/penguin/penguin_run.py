@@ -702,7 +702,7 @@ def run_config(
     if conf["env"]["igloo_init"] == "UNKNOWN_FIX_ME":
         logger.error("No init binary specified in config, and static analysis did not identify any candidates")
         raise RuntimeError(
-            "env.igloo_init in configuration is set to UNKNOWN_FIX_ME. This indicates that we could not find the correct init binary. Please determine the correct init binary and update the config value in static_patches/base.yaml"
+            "env.igloo_init in configuration is set to UNKNOWN_FIX_ME. This indicates that we could not find the correct init binary. Please determine the correct init binary (candidates are in static/InitFinder.yaml) and set env.igloo_init in config.yaml. If static_patches/base.yaml also sets it (projects from an older penguin), run `penguin refresh <project_dir>` or set it in a patch instead; `penguin validate <project_dir> --explain env.igloo_init` shows which file sets it."
         )
 
     archend = conf["core"]["arch"]

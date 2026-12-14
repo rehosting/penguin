@@ -58,10 +58,13 @@ stored at `./projects/stride/config.yaml`.
 The guest architecture is detected from the ELF binaries in the filesystem. If
 detection picks the wrong one, choose it yourself with
 `penguin init --arch ARCH stride.rootfs.tar.gz` (for example `armel`, `mipsel`,
-`aarch64`). For an existing project, set `core.arch` in `config.yaml` and run
-`penguin refresh projects/stride`: refresh uses that arch instead of detecting
-one and regenerates `static_patches/base.yaml` (kernel, serial device and guest
-utilities) to match.
+`aarch64`). `penguin init` writes the arch to `core.arch` in `config.yaml`. To
+change it in an existing project, edit `core.arch` there and run
+`penguin refresh projects/stride`. Some of what init generated is built for one
+arch (guest libraries, `lib_inject`, shims, kernel modules), so the edit alone
+is not enough; penguin warns when `core.arch` differs from the arch in
+`static/ArchId.yaml`. Refresh uses `core.arch` instead of detecting one and
+regenerates `static/` and `static_patches/` to match.
 
 ### Static analysis outputs
 
@@ -106,13 +109,11 @@ highlighting:
 before boot. Of particular note is the `/igloo/init` script that you can edit to control what
 happens in the system before the specified *init* program runs (i.e., that you set in `env.igloo_init`).
 
-`env`: This section stores the kernel boot arguments passed to the system. Of particular note is the `igloo_init` field which is used by penguin to select the *init* program to run during boot. A default is chosen for you and recorded in
-`static_patches/base.yaml`; to change it, set `env.igloo_init` in a patch (see
-[the playbook](playbook.md#how-to-change-init) — editing `config.yaml` directly
-has no effect, because patches are applied over it, and penguin warns about
-it). The candidates are listed in `static/InitFinder.yaml`.
-`penguin validate <project_dir> --explain env.igloo_init` shows which file set
-the value in use.
+`env`: This section stores the kernel boot arguments passed to the system. Of particular note is the `igloo_init` field which is used by penguin to select the *init* program to run during boot. A default is chosen for you and written to
+`config.yaml`; to change it, edit it there (see
+[the playbook](playbook.md#how-to-change-init)). The candidates are listed in
+`static/InitFinder.yaml`. `penguin validate <project_dir> --explain
+env.igloo_init` shows which file set the value in use.
 
 `pseudofiles`: This section specifies pseudofiles in `/dev`, `/sys`, and `/proc` to model in
 the rehosting. Note that you may see yaml variables used where a dictionary is first defined 

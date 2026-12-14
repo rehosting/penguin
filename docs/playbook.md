@@ -44,25 +44,25 @@ Note that this list isn't comprehensive (it's just finding executables that cont
 `start` or `init`), but it will usually find the right binary.
 
 ### How to change init:
-Set `env.igloo_init` **in a patch**, not in `config.yaml`:
+Set `env.igloo_init` in `config.yaml`:
 
 ```yaml
-# patch_init.yaml
 env:
   igloo_init: /your/desired/init
 ```
 
-Then either drop that file into `<project_dir>/patches/` — every `*.yaml` there
-is applied automatically, no `config.yaml` edit needed — or append it to the
-`patches:` list in `config.yaml`.
+`penguin init` writes its pick there, along with `core.arch` and
+`core.kernel`. `penguin refresh` does not change these values; if the
+re-run analysis picks a different init or kernel, it writes `config.yaml.new`
+with the new values for you to merge.
 
-Editing `env.igloo_init` in `config.yaml` **looks like it works and silently
-does nothing**. `penguin init` records the init it picked in
+Projects made by an older penguin record these values in
 `static_patches/base.yaml`, and patches are applied *on top of* `config.yaml`,
-so the generated value wins and the guest goes on dispatching the original
-init. Patches later in the list override earlier ones, which is why a user
-patch has to come after `static_patches/base.yaml`. Penguin logs a warning
-when a patch replaces a value you wrote in `config.yaml`.
+so editing `config.yaml` there has no effect and penguin logs a warning. Either
+run `penguin refresh <project_dir>` after the edit (refresh leaves a value out of
+`base.yaml` when `config.yaml` sets it), or set it in a patch: drop a file into
+`<project_dir>/patches/` (every `*.yaml` there is applied automatically, after
+the generated patches) or append it to the `patches:` list in `config.yaml`.
 
 To see where a value comes from, run
 `penguin validate <project_dir> --explain env.igloo_init`: it lists every

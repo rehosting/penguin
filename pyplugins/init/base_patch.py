@@ -1,6 +1,10 @@
 """
 Generate the base config: arch, kernel, init, serial devices, guest utilities,
 and default plugins.
+
+``penguin init`` moves core.arch, core.kernel and env.igloo_init from this
+patch into config.yaml, and drops the arch-specific /igloo/serial device (the
+loader derives it from core.arch); see ``gen_config.lift_config_values``.
 """
 
 import os

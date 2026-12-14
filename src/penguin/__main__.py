@@ -743,7 +743,9 @@ def refresh(ctx, project_dir, only, jobs, init_plugin_path, enable, disable, upd
     patches: list is updated in place (backup in config.yaml.bak) and
     user-edited patch files are preserved (new content goes to *.yaml.new).
     If config.yaml sets core.arch, that architecture is used instead of
-    detecting one, so the regenerated patches match it.
+    detecting one, so the regenerated patches match it. core.arch,
+    core.kernel and env.igloo_init in config.yaml are never changed: if the
+    analyses now pick a different kernel or init, config.yaml.new holds them.
     """
     _startup_checks(ctx.obj['VERBOSE'])
 
