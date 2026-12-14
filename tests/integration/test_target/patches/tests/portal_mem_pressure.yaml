@@ -5,6 +5,7 @@
 # (rehosting/igloo_driver#113, in the pinned driver since v0.0.113), and
 # adding it to the suite is a separate change. Run it with
 # test.py -t portal_mem_pressure.yaml.
+# CI runs it nightly (.github/workflows/nightly-stress.yaml).
 plugins:
   signal_monitor: {}
   exit_monitor: {}

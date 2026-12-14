@@ -4,6 +4,7 @@
 # Needs 2 vCPUs, so it sets core.smp: 2 and is NOT in base_config.yaml. Run it
 # on its own:
 #   test.py -t osi_churn.yaml
+# CI runs it nightly (.github/workflows/nightly-stress.yaml).
 # On UP kernels the second vCPU is unused and the test still has to pass.
 #
 # What it aims at: igloo_driver's per-task OSI handlers look a task up by pid
