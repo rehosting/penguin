@@ -496,6 +496,60 @@ def _guest_python_interp(config):
 _warned_overrides = set()
 
 
+# Values `penguin init` writes into config.yaml (older projects have them in
+# static_patches/base.yaml). See gen_config.lift_config_values.
+CONFIG_VALUES = ("core.arch", "core.kernel", "env.igloo_init")
+
+
+def _generated_values(proj_dir):
+    """The core.arch/core.kernel/env.igloo_init init or refresh last
+    generated (static/manifest.yaml, BasePatch entry); {} if not recorded."""
+    try:
+        from penguin.init_runner import load_manifest
+    except ImportError:
+        return {}
+    for entry in load_manifest(Path(proj_dir, "static")).values():
+        if isinstance(entry, dict) and entry.get("patch_name") == "base":
+            generated = entry.get("generated")
+            return generated if isinstance(generated, dict) else {}
+    return {}
+
+
+def _read_patch(path):
+    with open(path, "r") as f:
+        return yaml.load(f, Loader=CoreLoader)
+
+
+def _final_arch(raw_config, proj_dir, cache):
+    """
+    The core.arch the merged config will have, and the patch file that sets
+    it (None when it comes from the main config file). Patch files are read
+    in the loader's order; their parsed contents are left in ``cache``.
+    Returns (None, None) when the arch is unset or templated.
+    """
+    core = raw_config.get("core") if isinstance(raw_config, dict) else None
+    core = core if isinstance(core, dict) else {}
+    arch, layer = core.get("arch"), None
+    paths = list(raw_config.get("patches") or [])
+    if core.get("auto_patching", True):
+        paths += sorted(Path(proj_dir).glob("patch_*.yaml"))
+        patches_dir = Path(proj_dir, "patches")
+        if patches_dir.exists():
+            paths += sorted(patches_dir.glob("*.yaml"))
+    for patch in paths:
+        target = Path(proj_dir, patch)
+        try:
+            data = cache[str(target)] = _read_patch(target)
+        except (OSError, yaml.YAMLError):
+            continue
+        value = ((data or {}).get("core") or {}).get("arch") if isinstance(data, dict) else None
+        if value and value != arch:
+            arch, layer = value, str(target)
+    if not isinstance(arch, str) or "{" in arch:
+        return None, None
+    return arch, layer
+
+
 def _patch_hint(option, base_value, patch_rel, config_name, proj_dir):
     """How to fix a config-file value that a patch overrides."""
     hint = (
@@ -507,8 +561,18 @@ def _patch_hint(option, base_value, patch_rel, config_name, proj_dir):
         hint = (
             f"To use the value in {config_name}, run `penguin refresh {proj_dir}`: "
             f"it leaves {option} out of {patch_rel} when {config_name} sets it "
-            f"(projects from a current `penguin init` already do). "
+            f"(projects from a current `penguin init` already do). If you "
+            f"edited {patch_rel}, refresh writes base.yaml.new instead; merge "
+            f"it, or delete {option} from {patch_rel} yourself. "
             f"Or set it in a patch applied after {patch_rel}."
+        )
+    if option == "core.arch" and Path(patch_rel).parts[:1] != ("static_patches",):
+        hint = (
+            f"Set core.arch in {config_name} rather than in a patch, remove it "
+            f"from {patch_rel}, and run `penguin refresh {proj_dir}`: refresh "
+            f"regenerates the per-arch files (guest libraries, lib_inject, "
+            f"shims, kernel modules) for the core.arch in {config_name}, and "
+            f"does not read it from patches."
         )
     if option == "core.arch" and Path(patch_rel).parts[:1] == ("static_patches",):
         hint = (
@@ -535,13 +599,21 @@ def _warn_base_override(path, proj_dir, prov, option, base_value, new_value, pat
     base_plain = _prov.plain(base_value)
     if _prov.is_schema_default(option, base_plain):
         return
+    patch_rel = prov.display(str(patch_name))
+    if option in ("core.kernel", "env.igloo_init") \
+            and Path(patch_rel).parts[:1] != ("static_patches",):
+        # A user patch replacing the value `penguin init` wrote into
+        # config.yaml is the patch doing its job, not a lost edit. (core.arch
+        # still warns: refresh reads it only from config.yaml.)
+        generated = _generated_values(proj_dir).get(option)
+        if generated is not None and str(generated) == str(base_plain):
+            return
     new_plain = _prov.plain(new_value)
     key = (os.path.abspath(path), option, str(patch_name), repr(new_plain))
     if key in _warned_overrides:
         return
     _warned_overrides.add(key)
     config_name = os.path.basename(path)
-    patch_rel = prov.display(str(patch_name))
     logger.warning(
         f"{option}: {config_name} sets {base_plain!r}, but patch {patch_rel} "
         f"overrides it with {new_plain!r}. Patches are applied on top of "
@@ -597,14 +669,28 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
     with open(path, "r") as f:
         config = yaml.load(f, Loader=CoreLoader)
 
+    # The arch the merged config ends up with (config.yaml, or a patch that
+    # overrides it). Every file's {{ arch }} / {{ arch_dir }} / {{ dylib_dir }}
+    # render against it, so base.yaml needs no core.arch of its own.
+    raw_patches = {}
+    final_arch, arch_layer = _final_arch(config, proj_dir, raw_patches)
+
+    def _template_error(e):
+        msg = str(e)
+        if final_arch is None and ("arch" in msg or "dylib_dir" in msg):
+            msg += (f". core.arch is not set: set it in {os.path.basename(path)} "
+                    "(e.g. core: {arch: armel})")
+        logger.error(msg)
+        sys.exit(1)
+
     # Render Jinja2 meta-variables ({{ arch }}, {{ core.* }}, user vars:, and the
     # late-bound {{ kernel_version }}) per-file, before merging. main_ctx is
     # reused so patches resolve against the main config's core/arch/vars.
     try:
-        config, main_ctx = templating.render_config(config, where=os.path.basename(path))
+        config, main_ctx = templating.render_config(
+            config, where=os.path.basename(path), arch=final_arch)
     except templating.TemplateError as e:
-        logger.error(str(e))
-        sys.exit(1)
+        _template_error(e)
 
     # Resolve plugin search path once and use it for first-class promotion of
     # both the main config and every patch layer.
@@ -636,17 +722,18 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
             # patches are loaded relative to the main config file
             patch_relocated = Path(proj_dir, patch)
             if patch_relocated.exists():
-                with open(patch_relocated, "r") as f:
-                    patch_data = yaml.load(f, Loader=CoreLoader)
+                patch_data = raw_patches.pop(str(patch_relocated), None)
+                if patch_data is None:
+                    patch_data = _read_patch(patch_relocated)
                 try:
                     patch_data = templating.substitute(
                         patch_data,
-                        templating.build_context(patch_data, extra=main_ctx),
+                        templating.build_context(patch_data, extra=main_ctx,
+                                                 arch=final_arch),
                         where=os.path.basename(str(patch_relocated)),
                     )
                 except templating.TemplateError as e:
-                    logger.error(str(e))
-                    sys.exit(1)
+                    _template_error(e)
                 patch_data = _promote_first_class_plugins(patch_data, proj_dir, plugin_path)
                 patch_data = structure.Patch(**patch_data)
 
@@ -697,7 +784,9 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
                 "major": major, "minor": minor, "mode": 0o666,
             }
             loader_sources["static_files./igloo/serial"] = "loader (serial device for core.arch)"
-        _warn_stale_arch(proj_dir, path, config["core"]["arch"])
+        if arch_layer is None:
+            # Only an arch from config.yaml: refresh reads it from there.
+            _warn_stale_arch(proj_dir, path, config["core"]["arch"])
 
     # Backwards compat: `timeout` used to be a core-plugin arg (plugins.core.timeout).
     # It is now the top-level core.timeout option. Migrate an old-style value so
