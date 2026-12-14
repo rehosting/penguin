@@ -37,6 +37,7 @@ from pathlib import Path
 
 from . import versions
 from . import structure
+from . import provenance as _prov
 
 
 logger = penguin.getColoredLogger("config")
@@ -490,8 +491,69 @@ def _guest_python_interp(config):
     return "/igloo/utils/python3" if "python3" in tools else None
 
 
-def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=False):
-    """Load penguin config from path"""
+# (config path, option, patch, value) already warned about in this process, so
+# a config loaded more than once per command warns once.
+_warned_overrides = set()
+
+
+def _patch_hint(option, base_value, patch_rel, config_name, proj_dir):
+    """How to fix a config-file value that a patch overrides."""
+    hint = (
+        f"To change it, edit {patch_rel} or set it in a patch applied after it "
+        f"(any patches/*.yaml file is), and remove it from {config_name}."
+    )
+    if option == "core.arch" and Path(patch_rel).parts[:1] == ("static_patches",):
+        hint = (
+            f"To switch the project to {base_value!r}, run `penguin refresh {proj_dir}`: "
+            f"it regenerates static_patches/ (kernel, serial device, guest "
+            f"utilities) for the core.arch in {config_name}. If you edited "
+            f"{patch_rel}, refresh writes the new version next to it as "
+            f"{Path(patch_rel).name}.new for you to merge. To keep the current "
+            f"arch, remove core.arch from {config_name}."
+        )
+    return hint
+
+
+def _warn_base_override(path, proj_dir, prov, option, base_value, new_value, patch_name):
+    """
+    Warn that a patch replaces a value written in the main config file. A
+    config-file value equal to the schema default is not warned about: older
+    projects have every default written out in config.yaml (e.g. root_shell:
+    false, which the generated manual patch turns on), so it was almost never
+    chosen on purpose.
+    """
+    option = _prov.clean_path(option)
+    base_plain = _prov.plain(base_value)
+    if _prov.is_schema_default(option, base_plain):
+        return
+    new_plain = _prov.plain(new_value)
+    key = (os.path.abspath(path), option, str(patch_name), repr(new_plain))
+    if key in _warned_overrides:
+        return
+    _warned_overrides.add(key)
+    config_name = os.path.basename(path)
+    patch_rel = prov.display(str(patch_name))
+    logger.warning(
+        f"{option}: {config_name} sets {base_plain!r}, but patch {patch_rel} "
+        f"overrides it with {new_plain!r}. Patches are applied on top of "
+        f"{config_name}, so the value in {config_name} has no effect. "
+        + _patch_hint(option, base_plain, patch_rel, config_name, proj_dir)
+        + f" `penguin validate {proj_dir} --explain {option}` lists every "
+        "layer that sets it."
+    )
+
+
+def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=False,
+                provenance=None):
+    """
+    Load penguin config from path.
+
+    If ``provenance`` is a :class:`provenance.Provenance`, it is filled with
+    the layer that set each option (see ``penguin validate --effective``).
+    """
+    prov = provenance if provenance is not None else _prov.Provenance()
+    prov.config_path = str(path)
+    prov.proj_dir = str(proj_dir)
     with open(path, "r") as f:
         config = yaml.load(f, Loader=CoreLoader)
 
@@ -555,14 +617,26 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
                     patch=patch_data,
                     patch_name=str(patch_relocated),  # Give it a name to log
                     origin_map=origin_map,           # Pass the state map
-                    verbose=verbose
+                    verbose=verbose,
+                    record=prov.record if provenance is not None else None,
+                    on_base_override=lambda *a: _warn_base_override(
+                        path, proj_dir, prov, *a),
                 )
             else:
                 logger.error(f"patch file {patch} not found, ignoring")
 
+    if provenance is not None and not origin_map:
+        # No patch was applied: everything came from the main config file.
+        for opt, value in _prov.flatten(config.model_dump(exclude_none=True)):
+            prov.record(opt, _prov.BASE_CONFIG, value, "set")
+
     config = config.model_dump()
     # `vars` is load-time metadata only; drop it so it never reaches the run.
     config.pop("vars", None)
+    # Snapshot of the merged file layers. Whatever the loader changes after
+    # this point is recorded as a loader change (see note_loader_changes).
+    merged_layers = deepcopy(config) if provenance is not None else None
+    loader_sources = {}
 
     # Normalize the architecture to its canonical name (e.g. intel64 -> x86_64,
     # arm64 -> aarch64) so all downstream consumers and the realized config use a
@@ -716,6 +790,7 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
                     f"{guest_path} (previously set by a patch or base config)"
                 )
             config["static_files"][guest_path] = entry
+            loader_sources[f"static_files.{guest_path}"] = prov.display(host_path)
 
     startup_script = config["core"].get("startup_script")
     if startup_script:
@@ -730,6 +805,7 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
             "contents": "#!/igloo/utils/sh\n" + startup_script,
             "mode": 0o755,
         }
+        loader_sources[f"static_files.{guest_path}"] = "loader (core.startup_script)"
 
     plugins_dir = os.path.join(proj_dir, "plugins.d")
     if os.path.isdir(plugins_dir):
@@ -760,7 +836,9 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
                     f"'{plugin_name}' (previously set by a patch or base config)"
                 )
             config["plugins"][plugin_name] = args
+            loader_sources[f"plugins.{plugin_name}"] = prov.display(host_path)
 
+    loader_sources["core.kernel"] = "loader (kernel resolved from core.kernel)"
     # Use pre-resolved kernel if provided, otherwise resolve it
     if resolved_kernel:
         config["core"]["kernel"] = resolved_kernel
@@ -793,17 +871,32 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
                 empty_fs_path = os.path.join(proj_dir, "./base/empty_fs.tar.gz")
                 if not os.path.exists(empty_fs_path):
                     construct_empty_fs(empty_fs_path)
+    if provenance is not None:
+        merged_layers.pop("vars", None)
+        prov.note_loader_changes(merged_layers, config, loader_sources)
     return config
 
 
-def dump_config(config, path):
+def dump_config(config, path, omit_defaults=()):
     """
     Write penguin config to path
     TODO: If we have a config that includes patches we should validate *after* patches.
     For now we allow empty arch and kernel with patches filling them in later, but
     validation doesn't check this
+
+    ``omit_defaults`` lists dotted option paths (model fields, e.g.
+    ``core.root_shell``) to leave out of the written file when validation
+    filled them in with their schema default.
     """
     _validate_config(config)
+    for opt in omit_defaults:
+        *parents, leaf = opt.split(".")
+        node = config
+        for part in parents:
+            node = node.get(part) if isinstance(node, dict) else None
+        if isinstance(node, dict) and leaf in node \
+                and _prov.is_schema_default(opt, node[leaf]):
+            del node[leaf]
     # Wrap ints for readable rendering (octal modes, hex addresses) without
     # mutating the caller's config; validation above ran on the originals.
     styled = style_config_for_dump(config)

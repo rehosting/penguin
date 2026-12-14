@@ -109,8 +109,10 @@ happens in the system before the specified *init* program runs (i.e., that you s
 `env`: This section stores the kernel boot arguments passed to the system. Of particular note is the `igloo_init` field which is used by penguin to select the *init* program to run during boot. A default is chosen for you and recorded in
 `static_patches/base.yaml`; to change it, set `env.igloo_init` in a patch (see
 [the playbook](playbook.md#how-to-change-init) — editing `config.yaml` directly
-has no effect, because patches are applied over it). The candidates are listed
-in `static/InitFinder.yaml`.
+has no effect, because patches are applied over it, and penguin warns about
+it). The candidates are listed in `static/InitFinder.yaml`.
+`penguin validate <project_dir> --explain env.igloo_init` shows which file set
+the value in use.
 
 `pseudofiles`: This section specifies pseudofiles in `/dev`, `/sys`, and `/proc` to model in
 the rehosting. Note that you may see yaml variables used where a dictionary is first defined 

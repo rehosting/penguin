@@ -116,8 +116,11 @@ class ConfigBuilder:
             # Generate our base config including our list of patches
             config = self.generate_initial_config(patches, init_plugin_record)
 
-            # Dump it to disk
-            dump_config(config, os.path.join(output_dir, "config.yaml"))
+            # Dump it to disk, leaving out schema defaults that a generated
+            # patch overrides (they would have no effect, and would look like
+            # a setting the user can change there).
+            dump_config(config, os.path.join(output_dir, "config.yaml"),
+                        omit_defaults=overridden_defaults(patches))
 
         finally:
             # Always clean up extracted filesystem
@@ -145,10 +148,11 @@ class ConfigBuilder:
             # Recorded so `penguin refresh` keeps the user's choice instead of
             # re-detecting (ArchId honors core.arch from config.yaml).
             core["arch"] = self.arch
+        # core.root_shell is not written: it is set by the interaction-mode
+        # patches (manual turns it on), so a value here would have no effect.
         return {
             "core": {
                 **core,
-                "root_shell": False,
                 "show_output": False,
                 "strace": False,
                 "ltrace": False,
@@ -166,6 +170,29 @@ class ConfigBuilder:
             "init_plugins": init_plugins or {},
             "nvram": {},
         }
+
+
+def overridden_defaults(patches: dict) -> list:
+    """
+    Option paths that an enabled generated patch sets to something other than
+    the schema default. Writing the default for these into config.yaml would
+    be overridden by the patch (see ``penguin validate --explain``).
+
+    :param patches: ``{patch_name: (patch_dict, enabled)}`` from the runner.
+    """
+    from penguin.penguin_config import provenance
+
+    out = []
+    for data, enabled in patches.values():
+        if not enabled or not isinstance(data, dict):
+            continue
+        for path, value in provenance.flatten(data):
+            default = provenance.schema_default(path)
+            if default is provenance.MISSING:
+                continue
+            if provenance.plain(value) != provenance.plain(default) and path not in out:
+                out.append(path)
+    return out
 
 
 def extract_fs_archive(archive: str | Path, dest: str | Path) -> None:
