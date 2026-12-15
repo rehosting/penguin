@@ -66,10 +66,9 @@ jobs:
           #   - Remove the entry in the PR that fixes the issue (or once the
           #     cell has been green for a while), so the list stays short.
           #   - A quarantined cell's split-out fixtures are quarantined too.
+          #   - The list may be empty; lines that start with `#` are skipped.
           QUARANTINE: |
-            mipsel/4.10       # intermittent 20-minute test_target timeout: rehosting/penguin#TBD
-            loongarch64/6.13  # intermittent anonfs oops: rehosting/penguin#TBD
-            powerpc64/6.13    # hang / lost events until the igloo_driver pin includes rehosting/igloo_driver#113: rehosting/igloo_driver#130
+            # (no cells quarantined)
         run: |
           import json, os
           ARCHES = ["armel", "mipsel", "mipseb", "mips64el", "mips64eb",
