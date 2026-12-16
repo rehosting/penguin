@@ -17,9 +17,9 @@ entry kprobe on do_filp_open scoped to the actor's comm:
   WOULDBLOCK (counted by the portal plugin), not run: READ_PROCARGS for
   another task (pid 1), and OSI_MAPPINGS.
 
-It needs a driver with HYPER_RESP_WOULDBLOCK (igloo_driver#131 and its
-follow-up); with an older one it reports that and fails. Run it by name:
-``test.py -t probe_context_ops.yaml``.
+It needs a driver with HYPER_RESP_WOULDBLOCK (igloo_driver v0.0.123 or
+later); with an older one it reports that and fails. It runs in the default
+suite (base_config.yaml); by name: ``test.py -t probe_context_ops.yaml``.
 """
 
 from os.path import join
