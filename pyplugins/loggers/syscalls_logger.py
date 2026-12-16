@@ -63,8 +63,9 @@ class _ReturnRows:
         self.log_row_info = lg.log_row_info
 
     def log_row(self, info, args, retval, row):
-        if "execve" not in info[0]:
-            self.lg.log_row(info, args, retval, row)
+        if "execve" in info[0]:
+            return True
+        return self.lg.log_row(info, args, retval, row)
 
 
 class PyPandaSysLog(Plugin):
@@ -332,7 +333,9 @@ class PyPandaSysLog(Plugin):
 
     ROW_COLUMNS = ["name", "retno", "retno_repr"] + [c for i in range(6) for c in (f"arg{i}", f"arg{i}_repr")]
 
-    def log_row(self, info, args, retval, row: bytes) -> None:
+    def log_row(self, info, args, retval, row: bytes) -> bool:
+        """Log a guest-built row. Returns False, logging nothing, for a row of
+        the wrong shape; syscalls then hands the event to handle_syscall."""
         if self._tuple_rows is None:
             cols = getattr(self.DB, "row_columns", lambda t: None)(Syscall)
             self._tuple_rows = cols == self.ROW_COLUMNS
@@ -347,12 +350,13 @@ class PyPandaSysLog(Plugin):
                     else:
                         vals += (0, "")
                 self.DB.add_event_row(Syscall, pieces[0], 0, vals)
-                return
+                return True
+            return False
         d = self._row_from_guest(info, args, retval, row)
         if d is None:
-            self.logger.error(f"guest row for {info[0]} has the wrong shape; dropped")
-            return
+            return False
         self.DB.add_event(Syscall, d)
+        return True
 
     def _verify_row(self, syscall, proto, row_data) -> None:
         lay = plugins.syscalls._row_layout
