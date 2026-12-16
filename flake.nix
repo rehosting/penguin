@@ -734,6 +734,7 @@
               ./guest-utils/native/Makefile
               ./guest-utils/native/getrandom_probe.c
               ./.github/workflows/build.yaml
+              ./.github/workflows/nightly-stress.yaml
               ./nix/mk-native-helpers.nix
               # test_run_teardown.py drives the wrapper's `down` against a
               # fake container engine.
