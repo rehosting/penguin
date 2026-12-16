@@ -161,6 +161,7 @@ def _row_syscalls(igloo_ko_isf, rl, name=b"sys_read"):
     s._row_info = {b"sys_read": ("sys_read", 3)}
     s._row_declined_count = 0
     s._row_declined_names = set()
+    s._ev_raw = None
     row = b"p\0fd=0x3\0buf=0x10\0count=0x1\0-0x2"
     # syscall_name: NUL then stale bytes (as an unpadded strncpy leaves it)
     ev = _EV.pack(0x77, 1, name + b"\0\xaa\xbb", _ROW_ADDR, len(row), 3, 0x10, 1, 0, 0, 0, -2)
@@ -184,6 +185,7 @@ def test_row_event_uses_a_good_row(igloo_ko_isf):
     rl = _RL(True)
     s = _row_syscalls(igloo_ko_isf, rl)
     assert s._row_event(0) is True
+    assert s._ev_raw is None           # consumed: nothing passed on
     # the name is keyed up to its NUL, whatever follows it
     assert rl.calls == [(("sys_read", 3), (3, 0x10, 1, 0, 0, 0), -2,
                          b"p\0fd=0x3\0buf=0x10\0count=0x1\0-0x2")]
@@ -195,6 +197,16 @@ def test_row_event_declined_row_falls_back(igloo_ko_isf):
     assert s._row_event(0) is False and s._row_event(0) is False
     assert s._row_declined_count == 2
     assert len(s.logger.msgs) == 1     # warned once per name
+    # the event read is handed to _syscall_event, not read again
+    cpu, addr, raw = s._ev_raw
+    assert (cpu, addr) == (0, _EV_ADDR) and _EV.unpack_from(raw)[0] == 0x77
+
+
+def test_row_event_other_hooks_reuse_the_read(igloo_ko_isf):
+    s = _row_syscalls(igloo_ko_isf, _RL(True))
+    s._row_fast = {0x99: _RL(True)}    # an event for another plugin's hook
+    assert s._row_event(0) is False
+    assert s._ev_raw[:2] == (0, _EV_ADDR)
 
 
 def test_row_event_failing_row_logger_falls_back(igloo_ko_isf):
