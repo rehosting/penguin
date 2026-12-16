@@ -535,6 +535,8 @@ class Syscalls(Plugin):
         self._row_info: Dict[bytes, Any] = {}
         self._row_spec_tries: Dict[bytes, int] = defaultdict(int)
         self._row_layout: Any = None
+        # (cpu, address, bytes) of the event _row_event read and passed on
+        self._ev_raw: Optional[tuple] = None
         # guest rows the row logger declined (sent to the hook function)
         self._row_declined_count = 0
         self._row_declined_names: Set[Any] = set()
@@ -893,6 +895,7 @@ class Syscalls(Plugin):
         prototype lookup. Returns False (nothing done) for anything else,
         which then takes the normal path.
         """
+        self._ev_raw = None
         lay = self._row_layout
         conv = lay["conv"]
         get_reg = self.panda.arch.get_reg
@@ -907,6 +910,9 @@ class Syscalls(Plugin):
             return False
         v = lay["ev"].unpack_from(raw)
         idx = lay["idx"]
+        # An event passed on to the normal path takes this read with it
+        # (_syscall_event), rather than being read again.
+        self._ev_raw = (cpu, arg, raw)
         rl = self._row_fast.get(v[idx["hook"]])
         if rl is None or v[idx["log_row_status"]] != lay["ok"]:
             return False
@@ -930,6 +936,7 @@ class Syscalls(Plugin):
                 self._row_declined(info, "row declined")
         if used is False:
             return False
+        self._ev_raw = None
         portal = plugins.portal
         if portal._pending_interrupts:
             portal._portal_set_interrupt()
@@ -989,8 +996,14 @@ class Syscalls(Plugin):
         """
         arg = self.panda.arch.get_arg(cpu, 1, convention="syscall")
 
-        # 1. Get Event Object (No bytes serialization yet)
-        sce = SyscallEvent(plugins.kffi.read_type_panda(cpu, arg, "syscall_event"))
+        # 1. Get Event Object (No bytes serialization yet), reusing the fast
+        # path's read of this same event when it passed the event on
+        pre, self._ev_raw = self._ev_raw, None
+        if pre is not None and pre[0] == cpu and pre[1] == arg:
+            sce = SyscallEvent(plugins.kffi.ffi.from_buffer(
+                "syscall_event", bytearray(pre[2]), address=arg))
+        else:
+            sce = SyscallEvent(plugins.kffi.read_type_panda(cpu, arg, "syscall_event"))
         hook_ptr = sce.hook.address
         if hook_ptr not in self._hooks:
             return
