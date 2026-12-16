@@ -5,7 +5,7 @@
 
 from penguin import plugins, Plugin
 import json
-from typing import Dict, List, Any, Callable, Optional, Iterator, Union
+from typing import Dict, List, Any, Callable, Optional, Iterator, Set, Union
 from hyper.consts import value_filter_type as vft
 from hyper.consts import igloo_hypercall_constants as iconsts
 from hyper.consts import igloo_base_hypercalls as bconsts
@@ -530,10 +530,14 @@ class Syscalls(Plugin):
         self._row_loggers: Dict[int, Any] = {}
         # hook_ptr -> row logger, for those whose rows take the fast path
         self._row_fast: Dict[int, Any] = {}
-        # raw syscall_event.syscall_name -> row logger's info, once its spec is sent
+        # syscall_event.syscall_name up to its first NUL -> row logger's info,
+        # once its spec is sent
         self._row_info: Dict[bytes, Any] = {}
         self._row_spec_tries: Dict[bytes, int] = defaultdict(int)
         self._row_layout: Any = None
+        # guest rows the row logger declined (sent to the hook function)
+        self._row_declined_count = 0
+        self._row_declined_names: Set[Any] = set()
 
     def _setup_syscall_handler(self, cpu: int) -> None:
         """
@@ -906,26 +910,42 @@ class Syscalls(Plugin):
         rl = self._row_fast.get(v[idx["hook"]])
         if rl is None or v[idx["log_row_status"]] != lay["ok"]:
             return False
-        info = self._row_info.get(v[idx["syscall_name"]])
+        info = self._row_info.get(v[idx["syscall_name"]].split(b"\0", 1)[0])
         if info is None:
             return False
         try:
             row = mem.read_bytes_panda(cpu, v[idx["log_row"]], v[idx["log_row_len"]])
         except ValueError:
             return False
+        a = idx["args"]
+        # A row the logger can't use (it returns False, or raises) goes to the
+        # hook function like any event without a row, rather than being lost.
+        try:
+            used = rl.log_row(info, v[a:a + 6], v[idx["retval"]], row)
+        except Exception as e:
+            used = False
+            self._row_declined(info, f"log_row failed: {e!r}")
+        else:
+            if used is False:
+                self._row_declined(info, "row declined")
+        if used is False:
+            return False
         portal = plugins.portal
         if portal._pending_interrupts:
             portal._portal_set_interrupt()
-        a = idx["args"]
-        try:
-            rl.log_row(info, v[a:a + 6], v[idx["retval"]], row)
-        except Exception as e:
-            self.logger.error(f"log_row handler failed: {e}")
         return True
+
+    def _row_declined(self, info: Any, why: str) -> None:
+        """Count a guest row that went to the host path; warn once per name."""
+        self._row_declined_count += 1
+        key = info[0] if isinstance(info, tuple) and info else repr(info)
+        if key not in self._row_declined_names:
+            self._row_declined_names.add(key)
+            self.logger.warning(f"guest row for {key}: {why}; using the host path")
 
     def _send_row_spec(self, sce: Any, proto: Any, rl: Any) -> Iterator:
         """Send the row logger's spec for this event's syscall name (once)."""
-        name = bytes(sce.syscall_name)
+        name = bytes(sce.syscall_name).split(b"\0", 1)[0]
         if name in self._row_info or self._row_spec_tries[name] >= 2:
             return
         self._row_spec_tries[name] += 1
@@ -1206,8 +1226,10 @@ class Syscalls(Plugin):
             argument (kind a ``syscall_log_kind`` name) or None to render
             nothing in the guest; ``log_row_info(proto)``, kept per syscall
             name; and ``log_row(info, args, retval, row)``, called instead of
-            ``func`` for an event that carries a row. ``func`` still runs for
-            the rest (first event of a name, rows the guest could not build).
+            ``func`` for an event that carries a row; it returns False (or
+            raises) to have ``func`` handle that event instead. ``func`` still
+            runs for the rest (first event of a name, rows the guest could
+            not build).
             Requires ``read_only``.
         log_row_fast : bool
             False sends every event to ``func`` even when it carries a row

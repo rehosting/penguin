@@ -1,4 +1,5 @@
-"""Guest-built rows in the syscalls logger (pyplugins/loggers/syscalls_logger.py).
+"""Guest-built rows in the syscalls logger (pyplugins/loggers/syscalls_logger.py)
+and their fast path in pyplugins/apis/syscalls.py.
 
 With a driver that has ``syscall_hook.log_row``, the guest renders each row's
 strings and the logger only splits and inserts them. These tests cover the
@@ -7,6 +8,7 @@ the same choices ``handle_syscall`` makes) and the decoding of a guest row
 into the same dict ``handle_syscall`` would build. The guest half is checked
 in a guest, against the host path, with ``verify_guest_rows``.
 """
+import struct
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -81,3 +83,122 @@ def test_return_rows_skip_execve(tmp_path):
     rr.log_row(("sys_execve", 3), (0,) * 6, 0, b"")
     rr.log_row(("sys_read", 3), (0,) * 6, 0, b"")
     assert seen == ["sys_read"]
+
+
+class _DB:
+    def __init__(self, cols):
+        self.cols, self.rows = cols, []
+
+    def row_columns(self, cls):
+        return self.cols
+
+    def add_event_row(self, cls, procname, proc_id, vals):
+        self.rows.append((procname, tuple(vals)))
+
+    def add_event(self, cls, d):
+        self.rows.append(d)
+
+
+def test_log_row_declines_a_malformed_row(tmp_path):
+    """A row of the wrong shape is not logged, and log_row says so (False), on
+    both the tuple-row and the dict path, so syscalls can use the host path."""
+    _, lg = _logger(tmp_path)
+    good = b"p\0fd=0x3\0buf=0x10\0count=0x1\0-0x2"
+    for cols in (lg.ROW_COLUMNS, None):
+        lg.DB, lg._tuple_rows = _DB(cols), None
+        assert lg.log_row(("sys_read", 3), (3, 0x10, 1, 0, 0, 0), -2, b"p\0fd=0x3") is False
+        assert lg.DB.rows == []
+        assert lg.log_row(("sys_read", 3), (3, 0x10, 1, 0, 0, 0), -2, good) is True
+        assert len(lg.DB.rows) == 1
+    rr = type(lg).__init__.__globals__["_ReturnRows"](lg)
+    assert rr.log_row(("sys_read", 3), (0,) * 6, 0, b"x") is False
+    assert rr.log_row(("sys_execve", 3), (0,) * 6, 0, b"x") is True
+
+
+# --- syscalls._row_event: a declined or failing row takes the host path ----- #
+
+_EV = struct.Struct("<QI16sQI6Qq")
+_EV_ADDR, _ROW_ADDR = 0x1000, 0x2000
+
+
+class _Mem:
+    def __init__(self, ev, row):
+        self.data = {_EV_ADDR: ev, _ROW_ADDR: row}
+
+    def read_bytes_panda(self, cpu, addr, size):
+        return self.data[addr][:size]
+
+
+class _Portal:
+    _pending_interrupts = set()
+
+
+class _Log:
+    def __init__(self):
+        self.msgs = []
+
+    def warning(self, msg, *a, **k):
+        self.msgs.append(msg)
+
+    error = warning
+
+
+def _row_syscalls(igloo_ko_isf, rl, name=b"sys_read"):
+    from penguin.testing import load_module
+    mod, mgr = load_module(str(REPO_ROOT / "pyplugins" / "apis" / "syscalls.py"), real_isf=igloo_ko_isf)
+    s = mod.Syscalls.__new__(mod.Syscalls)
+    s.logger = _Log()
+    s.panda = SimpleNamespace(arch=SimpleNamespace(
+        get_reg=lambda cpu, reg: 0,
+        get_arg=lambda cpu, n, convention=None: _EV_ADDR,
+        call_conventions={"syscall": ["r0"] * 6}))
+    s._row_layout = {
+        "ev": _EV, "size": _EV.size, "ok": 1, "conv": ["r0"] * 6,
+        "idx": {"hook": 0, "log_row_status": 1, "syscall_name": 2, "log_row": 3,
+                "log_row_len": 4, "args": 5, "retval": 11},
+    }
+    s._row_fast = {0x77: rl}
+    s._row_info = {b"sys_read": ("sys_read", 3)}
+    s._row_declined_count = 0
+    s._row_declined_names = set()
+    row = b"p\0fd=0x3\0buf=0x10\0count=0x1\0-0x2"
+    # syscall_name: NUL then stale bytes (as an unpadded strncpy leaves it)
+    ev = _EV.pack(0x77, 1, name + b"\0\xaa\xbb", _ROW_ADDR, len(row), 3, 0x10, 1, 0, 0, 0, -2)
+    mgr.mem = _Mem(ev, row)
+    mgr.portal = _Portal()
+    return s
+
+
+class _RL:
+    def __init__(self, result):
+        self.result, self.calls = result, []
+
+    def log_row(self, info, args, retval, row):
+        self.calls.append((info, tuple(args), retval, row))
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def test_row_event_uses_a_good_row(igloo_ko_isf):
+    rl = _RL(True)
+    s = _row_syscalls(igloo_ko_isf, rl)
+    assert s._row_event(0) is True
+    # the name is keyed up to its NUL, whatever follows it
+    assert rl.calls == [(("sys_read", 3), (3, 0x10, 1, 0, 0, 0), -2,
+                         b"p\0fd=0x3\0buf=0x10\0count=0x1\0-0x2")]
+    assert s._row_declined_count == 0
+
+
+def test_row_event_declined_row_falls_back(igloo_ko_isf):
+    s = _row_syscalls(igloo_ko_isf, _RL(False))
+    assert s._row_event(0) is False and s._row_event(0) is False
+    assert s._row_declined_count == 2
+    assert len(s.logger.msgs) == 1     # warned once per name
+
+
+def test_row_event_failing_row_logger_falls_back(igloo_ko_isf):
+    s = _row_syscalls(igloo_ko_isf, _RL(RuntimeError("boom")))
+    assert s._row_event(0) is False
+    assert s._row_declined_count == 1
+    assert "boom" in s.logger.msgs[0]
