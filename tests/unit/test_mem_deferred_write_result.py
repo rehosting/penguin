@@ -117,6 +117,7 @@ def _portal(tmp_path, isf, m, monkeypatch):
     p._pending_interrupts = False
     p.regions_size = 4072
     p.bounce_addr = 0                   # no guest bounce buffer
+    p.mask = 0xFFFFFFFFFFFFFFFF          # read by _report_failure
     sent = []
     p._write_portalcmd = lambda cpum, cmd: sent.append((cmd.op, cmd.addr, cmd.data))
     g = type(p).wrap.__globals__
