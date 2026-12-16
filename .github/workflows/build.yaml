@@ -394,7 +394,10 @@ jobs:
         # python test instead of micropython, which pushes slow-emulated arches
         # (powerpc64, loongarch64) past the old 10m budget. Now single-kernel per
         # job (see the matrix), so this is a generous upper bound.
-        run: timeout 20m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }}
+        # armel 4.10 gets 25m: it is the slowest cell (about 12m on an idle
+        # pool), and when several merge-group runs share the runner pool every
+        # cell runs up to about 2x slower, which takes it past 20m.
+        run: timeout ${{ (matrix.arch == 'armel' && matrix.kernel == '4.10') && '25m' || '20m' }} python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }}
 
       # Fixtures that cannot live in the merged suite, run standalone on one
       # combo. `test.py -t` strips every other patches/tests entry, so each of
