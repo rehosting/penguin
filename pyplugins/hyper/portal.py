@@ -73,6 +73,10 @@ _EXPECTED_FAILURE_OPS = (
     "REGISTER_NETDEV", "LOOKUP_NETDEV", "KALLSYMS_LOOKUP",
 )
 
+# Requests whose WRITE_OK / WRITE_FAIL reply is sent into the handler as True /
+# False (every other request answered that way gets None).
+_WRITE_REPLY_OPS = ("WRITE", "SYSCALL_LOG_SPEC")
+
 # Requests whose data is a NUL-terminated name worth showing in the message.
 _NAMED_DATA_OPS = (
     "READ_FILE", "WRITE_FILE", "VFS_OPEN", "REGISTER_NETDEV",
@@ -744,14 +748,16 @@ class Portal(Plugin):
         HYPER_RESP_WRITE_FAIL = hop.HYPER_RESP_WRITE_FAIL
         HYPER_OP_NONE = hop.HYPER_OP_NONE
         HYPER_OP_WRITE = hop.HYPER_OP_WRITE
+        write_reply_ops = _op_values(_WRITE_REPLY_OPS) | {HYPER_OP_WRITE}
         HYPER_RESP_READ_FAIL = hop.HYPER_RESP_READ_FAIL
         HYPER_RESP_WOULDBLOCK = self._resp_wouldblock  # None: older driver
         report_failure = self._report_failure
         report_wouldblock = self._report_wouldblock
-        # Regions whose last command was a HYPER_OP_WRITE. Their next response
-        # is sent into the generator as True (WRITE_OK) or False (WRITE_FAIL),
-        # so mem.write_bytes can tell a refused write from a done one. Other
-        # commands answered with WRITE_OK/FAIL keep receiving None.
+        # Regions whose last command was a HYPER_OP_WRITE (or another of
+        # _WRITE_REPLY_OPS). Their next response is sent into the generator as
+        # True (WRITE_OK) or False (WRITE_FAIL), so mem.write_bytes can tell a
+        # refused write from a done one. Other commands answered with
+        # WRITE_OK/FAIL keep receiving None.
         pending_writes = set()
         # Last request written per region, so a failure can name it. One dict
         # store per request; everything else happens only on failure.
@@ -796,7 +802,7 @@ class Portal(Plugin):
                 write_portalcmd(cpum, cmd)
                 if kind == DEFERRED:
                     inflight[cpu_memregion] = (cmd.addr, cmd.size, item)
-                elif kind == CMD and cmd.op == HYPER_OP_WRITE:
+                elif kind == CMD and cmd.op in write_reply_ops:
                     # The handler's own write: its reply goes back to it.
                     pending_writes.add(cpu_memregion)
                 return ret if kind == LAST else None
@@ -912,7 +918,7 @@ class Portal(Plugin):
                 if not (new_iterator and cmd.op == HYPER_OP_NONE):
                     write_portalcmd(cpum, cmd)
                     last_cmd[cpu_memregion] = cmd
-                if cmd.op == HYPER_OP_WRITE:
+                if cmd.op in write_reply_ops:
                     pending_writes.add(cpu_memregion)
             elif isinstance(cmd, Exception):
                 write_portalcmd(cpum, PortalCmd.none())

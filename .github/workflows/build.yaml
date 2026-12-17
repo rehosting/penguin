@@ -439,10 +439,13 @@ jobs:
         run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t syscall_strfilter_smp.yaml
 
       # Guest-built syscall log rows (syscalls_logger guest_rows, on by
-      # default) against the host's own rendering of the same rows: the
-      # fixture sets verify_guest_rows, and any mismatch fails the step. It
-      # needs a driver that builds rows; with an older one the logger says so
-      # in the file and the step passes with a notice.
+      # default) against the host's own rendering of the same events: the
+      # fixture sets verify_guest_rows (see syscalls_logger._verify_row). The
+      # step fails on any mismatch, on no matches, when more than 10% of
+      # events had no guest row (normally only each syscall name's first
+      # event, about 1%), or when the driver has rows in a layout penguin
+      # can't read ("error:"). It is skipped, with a notice, only for a
+      # driver from before log rows ("unsupported:").
       - name: Isolated fixture -- syscall_rows_verify (x86_64/6.13 only)
         if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'x86_64' && matrix.kernel == '6.13' && !matrix.fixture }}
         run: |
@@ -450,12 +453,16 @@ jobs:
           f=$GITHUB_WORKSPACE/tests/integration/test_target/results/latest/syscall_rows_verify.txt
           [ -f "$f" ] || { echo "::error::no $f"; exit 1; }
           cat "$f"
+          if grep -q '^error' "$f"; then
+            echo "::error::guest syscall log rows are off: $(grep -m1 '^error' "$f")"
+            exit 1
+          fi
           if grep -q '^unsupported' "$f"; then
-            echo "::notice::syscall_rows_verify skipped: the driver in this image does not build guest log rows"
+            echo "::notice::syscall_rows_verify skipped: the driver in this image predates guest log rows"
             exit 0
           fi
-          python3 -c 'import ast, sys; c = ast.literal_eval(open(sys.argv[1]).readline()); print(c); sys.exit(0 if c["mismatch"] == 0 and c["match"] > 0 else 1)' "$f" \
-            || { echo "::error::guest-built syscall rows differ from the host's (see above)"; exit 1; }
+          python3 -c 'import ast, sys; c = ast.literal_eval(open(sys.argv[1]).readline()); n = c["match"] + c["mismatch"] + c["no_row"]; print(c); sys.exit(0 if c["mismatch"] == 0 and c["match"] > 0 and c["no_row"] * 10 <= n else 1)' "$f" \
+            || { echo "::error::guest-built syscall rows differ from the host's, or too few events had one (see above)"; exit 1; }
 
       - name: Test Report
         uses: dorny/test-reporter@v2.1.1
