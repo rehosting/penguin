@@ -47,7 +47,8 @@ Each row (``syscall`` table, with ``event``) holds:
   or at its entry for the syscalls logged on entry (execve, exit, ...). The clock of the kernel log's
   timestamps; guest time, not the host's.
 - ``argN``/``argN_repr``: each argument's value and its rendering, ``name=0x<hex>`` plus, by type:
-  fd (``fd`` and ``*dfd`` arguments) ``(<path>)`` or ``([???])``; string ``("<string>")``; string array
+  fd ``(<path>)`` or ``([???])``; directory fd (``*dfd``, execveat's ``fd``) ``AT_FDCWD`` or ``0x<hex>``,
+  then ``(<path>)`` or ``([???])`` unless its path argument is absolute; string ``("<string>")``; string array
   ``(['<s>', ...])``, at most 20 entries with ``...`` as a last entry when there are more; pointer
   ``(<type>)``; NULL pointers ``[NULL]``.
 - ``retno``/``retno_repr``: the return value, and its errno name, or hex (unsigned below -4095,
@@ -81,6 +82,26 @@ STRV_MAX = 20
 # Return values from -MAX_ERRNO to -1 are errors; anything below is a value
 # (an address, on a 32-bit guest) and is shown unsigned.
 MAX_ERRNO = 4095
+AT_FDCWD = 0xFFFFFF9C       # -100, as a 32-bit int
+
+
+def is_dirfd_arg(protoname: str, argname: str) -> bool:
+    """A directory fd of an *at syscall: dfd, olddfd, newdfd, from_dfd,
+    to_dfd, ...; and execveat's, which is named fd."""
+    return argname.endswith("dfd") or (argname == "fd" and "execveat" in protoname)
+
+
+def dirfd_path_args(protoname: str, names: List[str], types: List[str]) -> dict:
+    """{dirfd index: index of the path it resolves} for each directory fd in
+    a prototype: the first string argument after it (openat's filename,
+    renameat's olddfd -> oldname and newdfd -> newname, symlinkat's newdfd ->
+    newname, ...). A directory fd with no string after it maps to None."""
+    out = {}
+    for i, n in enumerate(names):
+        if is_dirfd_arg(protoname, n):
+            out[i] = next((j for j in range(i + 1, len(names))
+                           if types[j] in ("const char *", "char *")), None)
+    return out
 
 
 def escape_guest_str(b: bytes, quote: str = "") -> str:
@@ -240,6 +261,20 @@ class PyPandaSysLog(Plugin):
                 return f"{argval:#x}([???])"
             return f"{argval:#x}({escape_guest_str(fd_name.encode('latin-1'))})"
 
+        def handle_dirfd(argval, pathval):
+            """A directory fd: AT_FDCWD by name; its path only when the path
+            argument is not absolute (NULL, empty or unreadable included: with
+            AT_EMPTY_PATH the fd is the target). The guest's SYSCALL_LOG_DFD."""
+            name = "AT_FDCWD" if argval & 0xFFFFFFFF == AT_FDCWD else f"{argval:#x}"
+            if pathval:
+                path = yield from self.mem_read_str(pathval)
+                if (path or "")[:1] == "/":
+                    return name
+            fd_name = yield from self.osi_get_fd(argval)
+            if not fd_name:
+                return f"{name}([???])"
+            return f"{name}({escape_guest_str(fd_name.encode('latin-1'))})"
+
         def handle_int(argval):
             return f"{argval:#x}"
 
@@ -266,6 +301,7 @@ class PyPandaSysLog(Plugin):
         # Map handlers to a tuple: (func, is_generator_flag)
         self.handlers = {
             'fd': (handle_fd, True),
+            'dirfd': (handle_dirfd, True),
             'int': (handle_int, False),
             'str': (handle_str, True),
             'str_array': (handle_str_array, True),
@@ -280,7 +316,7 @@ class PyPandaSysLog(Plugin):
         })
 
         self.ROW_KINDS = {
-            handle_fd: "SYSCALL_LOG_FD", handle_int: "SYSCALL_LOG_INT",
+            handle_fd: "SYSCALL_LOG_FD", handle_dirfd: "SYSCALL_LOG_DFD", handle_int: "SYSCALL_LOG_INT",
             handle_str: "SYSCALL_LOG_STR", handle_str_array: "SYSCALL_LOG_STRV",
             handle_ptr: "SYSCALL_LOG_PTR",
         }
@@ -299,8 +335,8 @@ class PyPandaSysLog(Plugin):
         """
         Returns: (handler_func, is_generator, extra_arg)
         """
-        # dfd, olddfd, newdfd, from_dfd, to_dfd: directory fds of the *at
-        # syscalls; AT_FDCWD shows the working directory
+        # directory fds (dfd, olddfd, ...) not paired with a path by
+        # get_syscall_processors: plain fds
         if name == "fd" or name.endswith("dfd"):
             func, is_gen = self.handlers['fd']
             return func, is_gen, None
@@ -403,14 +439,21 @@ class PyPandaSysLog(Plugin):
     @functools.lru_cache(maxsize=256)
     def get_syscall_processors(self, proto):
         """
-        Returns cached list of: (arg_name, handler_func, is_gen, extra_data)
+        Returns cached list of: (arg_name, handler_func, is_gen, extra_data);
+        for a directory fd, extra_data is the index of its path argument
+        (None if it has none) and is_gen is "dirfd".
         """
         processors = []
         protoname = self.cstr(proto.name)
+        names = [self.cstr(proto.names[i]) for i in range(proto.nargs)]
+        types = [self.cstr(proto.types[i]) for i in range(proto.nargs)]
+        dirfds = dirfd_path_args(protoname, names, types)
 
         for i in range(proto.nargs):
-            ctype = self.cstr(proto.types[i])
-            argname = self.cstr(proto.names[i])
+            ctype, argname = types[i], names[i]
+            if i in dirfds:
+                processors.append((argname, self.handlers['dirfd'][0], "dirfd", dirfds[i]))
+                continue
             # Unpack the 3-item tuple from _resolve_handler
             handler, is_gen, extra = self._resolve_handler(ctype, argname)
             processors.append((argname, handler, is_gen, extra))
@@ -423,7 +466,10 @@ class PyPandaSysLog(Plugin):
         """How the guest renders each argument: the same choices handle_syscall makes."""
         _, processors = self.get_syscall_processors(proto)
         spec = []
-        for name, handler, _, extra in processors:
+        for name, handler, is_gen, extra in processors:
+            if is_gen == "dirfd":
+                spec.append(("SYSCALL_LOG_DFD", f"{name}=", "", -1 if extra is None else extra))
+                continue
             suf = f"({extra})" if extra else ""
             spec.append((self.ROW_KINDS.get(handler, "SYSCALL_LOG_UNSUPPORTED"), f"{name}=", suf))
         return spec
@@ -501,6 +547,9 @@ class PyPandaSysLog(Plugin):
         if self.verify_rows:
             with open(join(self.outdir, "syscall_rows_verify.txt"), "w") as f:
                 f.write(f"{self.verify_counts}\n")
+                if not syscalls.log_rows_supported():
+                    # nothing was compared: say so, for CI to skip on
+                    f.write("unsupported: the guest driver does not build log rows\n")
                 f.write("\n".join(self.verify_diffs) + "\n")
 
     def sys_record_enter(self, regs, proto, syscall, *args) -> None:
@@ -556,14 +605,16 @@ class PyPandaSysLog(Plugin):
         self._compat = bool(syscall.compat)
 
         # 3. Process Arguments (Hot Loop)
+        raw_vals = [int(cast("target_ulong", syscall_args[i])) for i in range(len(processors))]
         for i, (name, handler, is_gen, extra) in enumerate(processors):
-            # Casting overhead: assuming target_ulong fits in standard int logic
-            raw_val = int(cast("target_ulong", syscall_args[i]))
+            raw_val = raw_vals[i]
 
             row_data[f"arg{i}"] = raw_val
 
             # Use pre-calculated flags to avoid isinstance() checks
-            if extra:
+            if is_gen == "dirfd":
+                val_str = yield from handler(raw_val, None if extra is None else raw_vals[extra])
+            elif extra:
                 val_str = handler(raw_val, extra)
             elif is_gen:
                 val_str = yield from handler(raw_val)

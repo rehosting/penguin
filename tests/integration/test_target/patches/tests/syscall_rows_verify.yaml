@@ -1,0 +1,30 @@
+# Guest-built syscall log rows (syscalls_logger guest_rows, on by default)
+# checked against the host's own rendering: verify_guest_rows builds every row
+# on the host too and writes the counts to syscall_rows_verify.txt, which CI
+# checks for mismatches. The script adds *at syscalls whose directory fd is
+# rendered by the path argument: relative paths (the fd's path is shown) and
+# absolute ones (it is not).
+plugins:
+  syscalls_logger:
+    verify_guest_rows: true
+  verifier:
+    conditions:
+      syscall_rows_script:
+        type: file_contains
+        file: shared/tests/syscall_rows.sh/stdout
+        string: "SYSCALL_ROWS_DONE"
+
+static_files:
+  /tests/syscall_rows.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      B=/igloo/utils/busybox
+      cd /etc && $B cat passwd > /dev/null
+      $B cat /etc/passwd > /dev/null
+      $B mkdir -p /tmp/rows && cd /tmp/rows
+      $B touch a && $B mv a b && $B ln -s b c && $B readlink c && $B stat c > /dev/null
+      $B mv /tmp/rows/b /tmp/rows/d && $B rm -f c d
+      cd / && $B rmdir /tmp/rows
+      echo SYSCALL_ROWS_DONE

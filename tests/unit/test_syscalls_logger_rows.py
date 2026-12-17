@@ -56,7 +56,7 @@ def test_spec_matches_handler_choice(tmp_path):
     p = _proto("sys_newfstatat", [("int", "dfd"), ("const char *", "filename"),
                                   ("struct stat *", "statbuf"), ("int", "flag")])
     assert lg.log_row_spec(p) == [
-        ("SYSCALL_LOG_FD", "dfd=", ""),
+        ("SYSCALL_LOG_DFD", "dfd=", "", 1),
         ("SYSCALL_LOG_STR", "filename=", ""),
         ("SYSCALL_LOG_PTR", "statbuf=", "(struct stat)"),
         ("SYSCALL_LOG_INT", "flag=", ""),
@@ -72,9 +72,130 @@ def test_spec_matches_handler_choice(tmp_path):
 
 def test_dfd_args_are_fds(tmp_path):
     _, lg = _logger(tmp_path)
-    for n in ("dfd", "olddfd", "newdfd", "from_dfd", "to_dfd", "fd"):
-        assert lg.log_row_spec(_proto("sys_x", [("int", n)]))[0][0] == "SYSCALL_LOG_FD"
+    for n in ("dfd", "olddfd", "newdfd", "from_dfd", "to_dfd"):
+        assert lg.log_row_spec(_proto("sys_x", [("int", n)]))[0] == ("SYSCALL_LOG_DFD", f"{n}=", "", -1)
+    assert lg.log_row_spec(_proto("sys_x", [("int", "fd")]))[0][0] == "SYSCALL_LOG_FD"
     assert lg.log_row_spec(_proto("sys_x", [("int", "fdx")]))[0][0] == "SYSCALL_LOG_INT"
+
+
+_S, _I, _P = "const char *", "int", "struct stat *"
+
+# (name, [(type, argname)], {dirfd index: path index})
+_AT_SYSCALLS = [
+    ("sys_openat", [(_I, "dfd"), (_S, "filename"), (_I, "flags"), (_I, "mode")], {0: 1}),
+    ("sys_openat2", [(_I, "dfd"), (_S, "filename"), ("struct open_how *", "how"), (_I, "usize")], {0: 1}),
+    ("sys_mkdirat", [(_I, "dfd"), (_S, "pathname"), (_I, "mode")], {0: 1}),
+    ("sys_unlinkat", [(_I, "dfd"), (_S, "pathname"), (_I, "flag")], {0: 1}),
+    ("sys_renameat", [(_I, "olddfd"), (_S, "oldname"), (_I, "newdfd"), (_S, "newname")], {0: 1, 2: 3}),
+    ("sys_renameat2", [(_I, "olddfd"), (_S, "oldname"), (_I, "newdfd"), (_S, "newname"),
+                       (_I, "flags")], {0: 1, 2: 3}),
+    ("sys_linkat", [(_I, "olddfd"), (_S, "oldname"), (_I, "newdfd"), (_S, "newname"),
+                    (_I, "flags")], {0: 1, 2: 3}),
+    ("sys_symlinkat", [(_S, "oldname"), (_I, "newdfd"), (_S, "newname")], {1: 2}),
+    ("sys_fchmodat", [(_I, "dfd"), (_S, "filename"), (_I, "mode")], {0: 1}),
+    ("sys_fchmodat2", [(_I, "dfd"), (_S, "filename"), (_I, "mode"), (_I, "flags")], {0: 1}),
+    ("sys_fchownat", [(_I, "dfd"), (_S, "filename"), (_I, "user"), (_I, "group"), (_I, "flag")], {0: 1}),
+    ("sys_faccessat", [(_I, "dfd"), (_S, "filename"), (_I, "mode")], {0: 1}),
+    ("sys_faccessat2", [(_I, "dfd"), (_S, "filename"), (_I, "mode"), (_I, "flags")], {0: 1}),
+    ("sys_newfstatat", [(_I, "dfd"), (_S, "filename"), (_P, "statbuf"), (_I, "flag")], {0: 1}),
+    ("sys_fstatat64", [(_I, "dfd"), (_S, "filename"), ("struct stat64 *", "statbuf"), (_I, "flag")], {0: 1}),
+    ("sys_statx", [(_I, "dfd"), (_S, "filename"), (_I, "flags"), (_I, "mask"),
+                   ("struct statx *", "buffer")], {0: 1}),
+    ("sys_utimensat", [(_I, "dfd"), (_S, "filename"), ("struct __kernel_timespec *", "utimes"),
+                       (_I, "flags")], {0: 1}),
+    ("sys_futimesat", [(_I, "dfd"), (_S, "filename"), ("struct timeval *", "utimes")], {0: 1}),
+    ("sys_readlinkat", [(_I, "dfd"), (_S, "pathname"), ("char *", "buf"), (_I, "bufsiz")], {0: 1}),
+    ("sys_mknodat", [(_I, "dfd"), (_S, "filename"), (_I, "mode"), (_I, "dev")], {0: 1}),
+    ("sys_execveat", [(_I, "fd"), (_S, "filename"), ("const char *const *", "argv"),
+                      ("const char *const *", "envp"), (_I, "flags")], {0: 1}),
+    ("sys_open_tree", [(_I, "dfd"), (_S, "filename"), (_I, "flags")], {0: 1}),
+    ("sys_move_mount", [(_I, "from_dfd"), (_S, "from_pathname"), (_I, "to_dfd"),
+                        (_S, "to_pathname"), (_I, "flags")], {0: 1, 2: 3}),
+    ("sys_name_to_handle_at", [(_I, "dfd"), (_S, "name"), ("struct file_handle *", "handle"),
+                               ("void *", "mnt_id"), (_I, "flag")], {0: 1}),
+    ("sys_fanotify_mark", [(_I, "fanotify_fd"), (_I, "flags"), (_I, "mask"), (_I, "dfd"),
+                           (_S, "pathname")], {3: 4}),
+    ("sys_mount_setattr", [(_I, "dfd"), (_S, "path"), (_I, "flags"),
+                           ("struct mount_attr *", "uattr"), (_I, "usize")], {0: 1}),
+    ("sys_fspick", [(_I, "dfd"), (_S, "path"), (_I, "flags")], {0: 1}),
+    ("sys_setxattrat", [(_I, "dfd"), (_S, "pathname"), (_I, "at_flags"), (_S, "name"),
+                        ("struct xattr_args *", "uargs"), (_I, "usize")], {0: 1}),
+    # an fd with a string after it that is not a dirfd: not paired
+    ("sys_fsetxattr", [(_I, "fd"), (_S, "name"), ("const void *", "value"), (_I, "size"),
+                       (_I, "flags")], {}),
+    ("sys_inotify_add_watch", [(_I, "fd"), (_S, "pathname"), (_I, "mask")], {}),
+]
+
+
+@pytest.mark.parametrize("name, args, pairs", _AT_SYSCALLS, ids=[a[0] for a in _AT_SYSCALLS])
+def test_dirfd_pairs_with_its_path(tmp_path, name, args, pairs):
+    mod = _module()
+    names, types = [n for _, n in args], [t for t, _ in args]
+    assert mod.dirfd_path_args(name, names, types) == pairs
+    _, lg = _logger(tmp_path)
+    spec = lg.log_row_spec(_proto(name, args))
+    for i, (kind, pre, suf, *rest) in enumerate(spec):
+        if i in pairs:
+            assert (kind, rest) == ("SYSCALL_LOG_DFD", [pairs[i]])
+        else:
+            assert kind != "SYSCALL_LOG_DFD" and not rest
+
+
+def _dirfd_logger(tmp_path, strs, fds):
+    _, lg = _logger(tmp_path)
+    lg.mem_read_str = _gen(lambda a: strs.get(a, ""))
+    lg.osi_get_fd = _gen(lambda fd: fds.get(fd & 0xFFFFFFFF))
+    return lg
+
+
+@pytest.mark.parametrize("dfd, path, want", [
+    (0xFFFFFF9C, 0x10, "AT_FDCWD"),                      # absolute: no lookup
+    (0xFFFFFFFFFFFFFF9C, 0x10, "AT_FDCWD"),              # sign-extended on a 64-bit guest
+    (0xFFFFFF9C, 0x20, "AT_FDCWD(/root)"),               # relative: the cwd
+    (0xFFFFFF9C, 0x30, "AT_FDCWD(/root)"),               # empty (AT_EMPTY_PATH)
+    (0xFFFFFF9C, 0, "AT_FDCWD(/root)"),                  # NULL
+    (0xFFFFFF9C, 0x40, "AT_FDCWD(/root)"),               # unreadable
+    (0xFFFFFF9C, None, "AT_FDCWD(/root)"),               # no path argument
+    (3, 0x10, "0x3"),
+    (3, 0x20, "0x3(/etc)"),
+    (3, 0x30, "0x3(/etc)"),
+    (3, 0, "0x3(/etc)"),
+    (5, 0x20, "0x5([???])"),
+    (0xFFFFFFF7, 0x20, "0xfffffff7([???])"),             # a bad fd
+])
+def test_dirfd_rendering(tmp_path, dfd, path, want):
+    lg = _dirfd_logger(tmp_path, {0x10: "/etc/passwd", 0x20: "passwd", 0x30: ""},
+                       {0xFFFFFF9C: "/root", 3: "/etc"})
+    assert _run(lg.handlers["dirfd"][0](dfd, path)) == want
+
+
+def test_dirfd_absolute_path_does_no_lookup(tmp_path):
+    lg = _dirfd_logger(tmp_path, {0x10: "/etc/passwd"}, {})
+    looked = []
+    lg.osi_get_fd = _gen(lambda fd: looked.append(fd))
+    assert _run(lg.handlers["dirfd"][0](3, 0x10)) == "0x3"
+    assert looked == []
+
+
+def test_handle_syscall_renders_dirfd_from_its_path_arg(tmp_path):
+    """handle_syscall passes each dirfd its own path argument: renameat's
+    olddfd gets oldname, newdfd gets newname."""
+    lp, lg = _logger(tmp_path)
+    strs, fds = {0x10: "/abs", 0x20: "rel"}, {0xFFFFFF9C: "/root", 3: "/etc"}
+    lg.mem_read_str = _gen(lambda a: strs.get(a, ""))
+    lg.osi_get_fd = _gen(lambda fd: fds.get(fd & 0xFFFFFFFF))
+    lg.DB = _DB()
+    lg.cast = lambda t, v: v
+    lp.manager.osi = SimpleNamespace(get_args=_gen(lambda: ["mv"]))
+    p = _proto("sys_renameat", [("int", "olddfd"), ("const char *", "oldname"),
+                                ("int", "newdfd"), ("const char *", "newname")])
+    sc = SimpleNamespace(args=[0xFFFFFF9C, 0x10, 3, 0x20, 0, 0], retval=0, tgid=1, pid=1, time_ns=0,
+                         comm=b"mv\0", compat=0)
+    lg.verify_rows = False
+    _run(lg.handle_syscall(None, p, sc))
+    (d,) = lg.DB.rows
+    assert [d[f"arg{i}_repr"] for i in range(4)] == [
+        "olddfd=AT_FDCWD", 'oldname=0x10("/abs")', "newdfd=0x3(/etc)", 'newname=0x20("rel")']
 
 
 def test_guest_row_decodes_like_the_host_row(tmp_path):
