@@ -65,12 +65,35 @@ class _AbiFFI:
 
 
 class _AbiKFFI(_KFFI):
-    """The driver this Penguin pins once M1 lands: requests carry host_abi.
-    (The ISF fixture is the currently pinned release, which predates it.)"""
+    """A driver with the host_abi field, whatever the pinned ISF has."""
 
     def __init__(self, isf_paths):
         super().__init__(isf_paths)
         self.ffi = _AbiFFI(self.ffi)
+
+
+class _NoHostAbiType:
+    """portal_sysfs_create_req as an older driver has it: no host_abi."""
+
+    def __init__(self, real):
+        self.members = dict(getattr(real, "members", None) or {})
+        self.members.pop("host_abi", None)
+
+
+class _OldFFI(_AbiFFI):
+    def get_type(self, name):
+        t = self._ffi.get_type(name)
+        if name == "struct portal_sysfs_create_req":
+            return _NoHostAbiType(t)
+        return t
+
+
+class _OldKFFI(_KFFI):
+    """A driver older than the host_abi field, whatever the pinned ISF has."""
+
+    def __init__(self, isf_paths):
+        super().__init__(isf_paths)
+        self.ffi = _OldFFI(self.ffi)
 
 
 class _Portal:
@@ -450,7 +473,7 @@ def test_requests_carry_host_abi_when_the_driver_has_the_field(tmp_path, portal_
 
 
 def test_old_driver_without_host_abi_is_named_once_and_still_works(tmp_path, portal_isf):
-    lp = _load_ev(tmp_path, portal_isf, kffi_cls=_KFFI)
+    lp = _load_ev(tmp_path, portal_isf, kffi_cls=_OldKFFI)
     batch = [(f"kernel/ok/{n}", _FakeSysFile(f"kernel/ok/{n}"), 0o644) for n in "ab"]
     drive(lp.plugin._register_sysfs(batch), responses=[4, 5, 6, 7])
     kffi = lp.kffi
