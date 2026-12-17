@@ -133,13 +133,13 @@
     "igloo-driver": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-wbsh+Ec8bprjata0AbUqJd3xw326J8Ta5rM4py9ZtrA=",
+        "narHash": "sha256-j7xUVPonHsL0wlnfVCa77Z2y8/7+mVGldqu3u0fpx28=",
         "type": "tarball",
-        "url": "https://github.com/rehosting/igloo_driver/releases/download/v0.0.123/igloo_driver.tar.gz"
+        "url": "https://github.com/rehosting/igloo_driver/releases/download/v0.0.127/igloo_driver.tar.gz"
       },
       "original": {
         "type": "tarball",
-        "url": "https://github.com/rehosting/igloo_driver/releases/download/v0.0.123/igloo_driver.tar.gz"
+        "url": "https://github.com/rehosting/igloo_driver/releases/download/v0.0.127/igloo_driver.tar.gz"
       }
     },
     "igloo_driver": {
@@ -222,16 +222,16 @@
         "nixpkgs-qemu": "nixpkgs-qemu"
       },
       "locked": {
-        "lastModified": 1796747593,
-        "narHash": "sha256-5uZCg84aJZfWI4w73ax1EzeNbk+FA+oQnUsdNnstSUs=",
+        "lastModified": 1797458569,
+        "narHash": "sha256-UOLtqLFfxmT8SJLgDyhiLEdSsBX2pxbSKJCSYtMjpBI=",
         "owner": "rehosting",
         "repo": "linux_builder",
-        "rev": "46f2f2c5806b0fc4120448e521e219876e5e21aa",
+        "rev": "374781072b480a644ae0402d904dc996f602a6ca",
         "type": "github"
       },
       "original": {
         "owner": "rehosting",
-        "ref": "v4.0.4",
+        "ref": "v4.0.5",
         "repo": "linux_builder",
         "type": "github"
       }
