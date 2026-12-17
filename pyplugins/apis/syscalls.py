@@ -845,7 +845,8 @@ class Syscalls(Plugin):
             return None
         status = ffi.get_enum("syscall_log_row_status")
         kinds = ffi.get_enum("syscall_log_kind")
-        if status is None or kinds is None:
+        if (status is None or kinds is None or "SYSCALL_LOG_DFD" not in kinds.constants
+                or "path_arg" not in spec_t.fields):
             return None
         ev0 = ffi.from_buffer("syscall_event", bytearray(ffi.sizeof("syscall_event")))
         name_len = len(bytes(ev0.syscall_name))
@@ -878,7 +879,7 @@ class Syscalls(Plugin):
             "kinds": dict(kinds.constants),
             "spec_size": ffi.sizeof("syscall_log_spec"),
             "spec_off": {n: ffi.offsetof("syscall_log_spec", n)
-                         for n in ("name", "nargs", "kinds", "pre", "suf")},
+                         for n in ("name", "nargs", "kinds", "path_arg", "pre", "suf")},
             "name_len": name_len,
             # char pre[6][N], char suf[6][M], suf last: no padding in either
             "pre_max": (ffi.offsetof("syscall_log_spec", "suf")
@@ -969,11 +970,12 @@ class Syscalls(Plugin):
         if spec is None:
             spec = [("SYSCALL_LOG_UNSUPPORTED", "", "")]
         struct.pack_into(e + "I", buf, off["nargs"], len(spec))
-        for i, (kind, pre, suf) in enumerate(spec[:6]):
+        for i, (kind, pre, suf, *rest) in enumerate(spec[:6]):
             pre_b, suf_b = pre.encode("latin-1"), suf.encode("latin-1")
             if len(pre_b) >= lay["pre_max"] or len(suf_b) >= lay["suf_max"]:
                 kind, pre_b, suf_b = "SYSCALL_LOG_UNSUPPORTED", b"", b""
             struct.pack_into(e + "I", buf, off["kinds"] + 4 * i, kinds[kind])
+            struct.pack_into(e + "i", buf, off["path_arg"] + 4 * i, rest[0] if rest else -1)
             p = off["pre"] + i * lay["pre_max"]
             buf[p:p + len(pre_b)] = pre_b
             p = off["suf"] + i * lay["suf_max"]
@@ -1239,7 +1241,8 @@ class Syscalls(Plugin):
             A row logger: have the guest build this hook's log row (see
             ``log_rows_supported()``; ignored when it is False). It provides
             ``log_row_spec(proto)``, a list of ``(kind, prefix, suffix)`` per
-            argument (kind a ``syscall_log_kind`` name) or None to render
+            argument (kind a ``syscall_log_kind`` name; ``SYSCALL_LOG_DFD``
+            adds a fourth item, its path argument's index or -1) or None to render
             nothing in the guest; ``log_row_info(proto)``, kept per syscall
             name; and ``log_row(info, args, retval, row, ident)``, called
             instead of ``func`` for an event that carries a row (``ident`` is
