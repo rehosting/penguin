@@ -34,7 +34,8 @@ Arguments
 - outdir: Output directory for the SQLite database file.
 - procs: Optional list of process names to filter syscall logging. If not provided, all processes are logged.
 - guest_rows: Have the guest driver build each row's strings (default True, when the driver can).
-- verify_guest_rows: Testing: build every row on the host too and compare (syscall_rows_verify.txt).
+- verify_guest_rows: Testing: build every row on the host too and compare (syscall_rows_verify.txt;
+  see ``_verify_row``).
 
 Rows
 ----
@@ -61,7 +62,8 @@ valid UTF-8 become ``\\xNN``, so each quoted string is a valid Python string lit
 """
 
 import re
-from typing import List, Optional
+import time
+from typing import Dict, List, Optional, Tuple
 from os.path import join
 from pengutils.events import Syscall
 from penguin import plugins, Plugin, PluginArgs
@@ -83,6 +85,11 @@ STRV_MAX = 20
 # (an address, on a 32-bit guest) and is shown unsigned.
 MAX_ERRNO = 4095
 AT_FDCWD = 0xFFFFFF9C       # -100, as a 32-bit int
+# syscalls.LOG_ROW_ALSO_HOOK: log_row took the row; run the hook function too
+ALSO_HOOK = "also_hook"
+# verify_guest_rows: a time_ns may run ahead of the host's clock since the
+# plugin started by this much (guest clock calibration, startup)
+TIME_SLACK_NS = 60 * 10**9
 
 
 def is_dirfd_arg(protoname: str, argname: str) -> bool:
@@ -205,8 +212,6 @@ class PyPandaSysLog(Plugin):
         self.mem_read_str = plugins.mem.read_str
         self.mem_read_int = plugins.mem.read_int
         self.mem_read_ptr = plugins.mem.read_ptr
-        # the current event's syscall_event.compat, for read_strv
-        self._compat = False
         # comm bytes -> escaped, for the guest-row path
         self._comm_cache = {}
         self.osi_get_fd = plugins.osi.get_fd_name
@@ -223,18 +228,19 @@ class PyPandaSysLog(Plugin):
             'execve', 'execveat', 'exit', 'exit_group', 'vfork', 'reboot', 'sigreturn', 'setcontext']
         args = {"procs": procs} if procs else {}
         self.verify_rows = self.get_arg_bool("verify_guest_rows")
-        guest_rows = self.get_arg("guest_rows")
-        self.guest_rows = guest_rows is None or bool(guest_rows) or self.verify_rows
-        self.verify_counts = {"match": 0, "mismatch": 0, "no_row": 0}
-        self.verify_diffs: List[str] = []
+        self.guest_rows = self.get_arg_bool("guest_rows", True) or self.verify_rows
+        self._verify_init()
         self.enable(args)
 
     def enable(self, args={}):
         procs = args.get("procs", None)
         rows, ret_rows = {}, {}
         if self.guest_rows:
-            rows = {"log_row": self, "log_row_fast": not self.verify_rows}
-            ret_rows = {"log_row": _ReturnRows(self), "log_row_fast": not self.verify_rows}
+            # verify_guest_rows keeps the fast path: log_row parses each guest
+            # row as in production, and returns ALSO_HOOK so handle_syscall
+            # builds the same row on the host to compare.
+            rows = {"log_row": self}
+            ret_rows = {"log_row": _ReturnRows(self)}
         for proc in (procs or [None]):
             filt = {"comm_filter": proc} if proc else {}
             cb = syscalls.syscall("on_all_sys_return", read_only=True, **filt, **ret_rows)(
@@ -284,10 +290,11 @@ class PyPandaSysLog(Plugin):
             val = yield from self.mem_read_str(argval)
             return f'{argval:#x}("{escape_guest_str(val.encode("latin-1"), chr(34))}")'
 
-        def handle_str_array(argval):
+        def handle_str_array(argval, compat):
+            """compat: the event's syscall_event.compat (32-bit pointers)."""
             if argval == 0:
                 return "[NULL]"
-            strs, more = yield from self.read_strv(argval, self._compat)
+            strs, more = yield from self.read_strv(argval, compat)
             items = [quote_guest_str(s) for s in strs]
             if more:
                 items.append("...")
@@ -441,7 +448,8 @@ class PyPandaSysLog(Plugin):
         """
         Returns cached list of: (arg_name, handler_func, is_gen, extra_data);
         for a directory fd, extra_data is the index of its path argument
-        (None if it has none) and is_gen is "dirfd".
+        (None if it has none) and is_gen is "dirfd"; for a string array,
+        is_gen is "strv" (the handler takes the event's compat flag).
         """
         processors = []
         protoname = self.cstr(proto.name)
@@ -456,6 +464,8 @@ class PyPandaSysLog(Plugin):
                 continue
             # Unpack the 3-item tuple from _resolve_handler
             handler, is_gen, extra = self._resolve_handler(ctype, argname)
+            if handler is self.handlers['str_array'][0]:
+                is_gen = "strv"
             processors.append((argname, handler, is_gen, extra))
 
         return protoname, processors
@@ -501,54 +511,115 @@ class PyPandaSysLog(Plugin):
                 d[kr] = ""
         return d
 
-    def log_row(self, info, args, retval, row: bytes, ident) -> bool:
+    def log_row(self, info, args, retval, row: bytes, ident):
         """Log a guest-built row. Returns False, logging nothing, for a row of
-        the wrong shape; syscalls then hands the event to handle_syscall."""
+        the wrong shape; syscalls then hands the event to handle_syscall.
+        With verify_guest_rows, keeps the decoded row for handle_syscall to
+        compare and returns ALSO_HOOK."""
+        if self.verify_rows:
+            return self._verify_keep(info, args, retval, row, ident)
         d = self._row_from_guest(info, args, retval, row, ident)
         if d is None:
             return False
         self.DB.add_event(Syscall, d)
         return True
 
-    def _verify_row(self, syscall, proto, row_data) -> None:
-        lay = plugins.syscalls._row_layout
-        if not lay or syscall.log_row_status != lay["ok"]:
-            self.verify_counts["no_row"] += 1
-            return
+    # ---- verify_guest_rows ----
+    #
+    # Each event with a guest row takes the production fast path
+    # (syscalls._row_event: the event and row unpacked straight from guest
+    # memory, then log_row/_row_from_guest), and then handle_syscall, which
+    # builds the row on the host from its own read of the event (kffi) and
+    # its own rendering of every argument and procname. _verify_row compares
+    # the two rows field by field. Independently of the event: tid and comm
+    # against the kernel's (OSI_PROC on the current task); time_ns, which the
+    # host cannot know, must be in the run window and not go backwards within
+    # a thread.
+
+    def _verify_init(self) -> None:
+        self.verify_counts = {"match": 0, "mismatch": 0, "no_row": 0, "osi_checked": 0}
+        self.verify_diffs: List[str] = []
+        # (tid, time_ns) -> row from the guest's row, until handle_syscall runs
+        self._verify_pending: Dict[Tuple[int, int], dict] = {}
+        # tid -> time_ns of its last event
+        self._verify_last_time: Dict[int, int] = {}
+        self._verify_t0 = time.monotonic_ns()
+
+    def _verify_keep(self, info, args, retval, row: bytes, ident):
         try:
-            ptr = syscall.log_row
-            row = plugins.mem.read_bytes_panda(plugins.mem._get_cpu(), getattr(ptr, "address", ptr),
-                                               syscall.log_row_len)
-        except ValueError:
-            self.verify_counts["no_row"] += 1
-            return
-        args = tuple(int(self.cast("target_ulong", syscall.args[i])) for i in range(6))
-        try:
-            mine = self._row_from_guest(self.log_row_info(proto), args, row_data["retno"], row,
-                                        self._ident(syscall))
+            d = self._row_from_guest(info, args, retval, row, ident)
         except UnicodeDecodeError as e:
-            mine = {"row": repr(e)}
-        want = row_data
-        if mine == want:
+            d = {"row": f"not UTF-8: {e}"}
+        if d is None:
+            d = {"row": f"wrong number of pieces for {info!r}: {row!r}"}
+        if len(self._verify_pending) > 4096:
+            # events whose hook function never ran
+            self._verify_pending.clear()
+        self._verify_pending[(int(ident[1]), int(ident[2]))] = d
+        return ALSO_HOOK
+
+    def _verify_time(self, tid: int, t: int) -> Optional[str]:
+        """None if time_ns t is plausible for thread tid, else why not."""
+        last = self._verify_last_time.get(tid)
+        if len(self._verify_last_time) > 65536:
+            self._verify_last_time.clear()
+        self._verify_last_time[tid] = t
+        elapsed = time.monotonic_ns() - self._verify_t0
+        window = elapsed + elapsed // 10 + TIME_SLACK_NS
+        if not 0 < t <= window:
+            return f"outside the run window (0, {window}]"
+        if last is not None and t < last:
+            return f"before this thread's previous event ({last})"
+        return None
+
+    def _verify_row(self, row_data: dict):
+        """Compare the host's row with the guest's (see above). One of
+        match, mismatch (any check failed) or no_row (no guest row, and the
+        independent checks passed) per event."""
+        tid = row_data["tid"]
+        guest = self._verify_pending.pop((tid, row_data["time_ns"]), None)
+        diff = {}
+        why = self._verify_time(tid, row_data["time_ns"])
+        if why:
+            diff["time_ns"] = (row_data["time_ns"], why)
+        proc = yield from plugins.osi.get_proc()
+        if proc is not None:
+            self.verify_counts["osi_checked"] += 1
+            if int(proc.pid) != tid:
+                diff["tid(osi)"] = (tid, int(proc.pid))
+            comm = escape_guest_str(proc.name.encode("latin-1"))
+            if comm != row_data["comm"]:
+                diff["comm(osi)"] = (row_data["comm"], comm)
+        if guest is not None and guest != row_data:
+            diff.update({k: (row_data.get(k), guest.get(k))
+                         for k in set(row_data) | set(guest) if row_data.get(k) != guest.get(k)})
+        if diff:
+            self.verify_counts["mismatch"] += 1
+            if len(self.verify_diffs) < 200:
+                src = "no guest row" if guest is None else "host, guest"
+                self.verify_diffs.append(
+                    f"{row_data['name']} {row_data['procname']!r} ({src}): {dict(sorted(diff.items()))!r}")
+        elif guest is None:
+            self.verify_counts["no_row"] += 1
+        else:
             self.verify_counts["match"] += 1
-            return
-        self.verify_counts["mismatch"] += 1
-        if len(self.verify_diffs) < 200:
-            diff = {k: (want.get(k), (mine or {}).get(k)) for k in want if not mine or want.get(k) != mine.get(k)}
-            self.verify_diffs.append(f"{row_data['name']} {row_data['procname']!r}: {diff!r}")
 
     @staticmethod
     def _ident(syscall):
-        """(tgid, tid, time_ns, comm bytes) of a syscall_event, as the fast
-        path unpacks them."""
+        """(tgid, tid, time_ns, comm bytes) of a syscall_event, read through
+        kffi (the fast path unpacks the same fields with struct)."""
         return (int(syscall.tgid), int(syscall.pid), int(syscall.time_ns), bytes(syscall.comm))
 
     def uninit(self) -> None:
         if self.verify_rows:
             with open(join(self.outdir, "syscall_rows_verify.txt"), "w") as f:
                 f.write(f"{self.verify_counts}\n")
-                if not syscalls.log_rows_supported():
-                    # nothing was compared: say so, for CI to skip on
+                err = getattr(syscalls, "row_layout_error", None)
+                if err:
+                    # the driver has rows but this code can't read them: CI fails
+                    f.write(f"error: guest log rows are off: {err}\n")
+                elif not syscalls.log_rows_supported():
+                    # a driver from before log rows: nothing was compared; CI skips
                     f.write("unsupported: the guest driver does not build log rows\n")
                 f.write("\n".join(self.verify_diffs) + "\n")
 
@@ -602,7 +673,7 @@ class PyPandaSysLog(Plugin):
         row_data["tid"] = tid
         row_data["time_ns"] = time_ns
         row_data["comm"] = self.comm_str(comm)
-        self._compat = bool(syscall.compat)
+        compat = bool(syscall.compat)
 
         # 3. Process Arguments (Hot Loop)
         raw_vals = [int(cast("target_ulong", syscall_args[i])) for i in range(len(processors))]
@@ -614,6 +685,8 @@ class PyPandaSysLog(Plugin):
             # Use pre-calculated flags to avoid isinstance() checks
             if is_gen == "dirfd":
                 val_str = yield from handler(raw_val, None if extra is None else raw_vals[extra])
+            elif is_gen == "strv":
+                val_str = yield from handler(raw_val, compat)
             elif extra:
                 val_str = handler(raw_val, extra)
             elif is_gen:
@@ -642,5 +715,5 @@ class PyPandaSysLog(Plugin):
         else:
             row_data["procname"] = "[none]"
         if self.verify_rows:
-            self._verify_row(syscall, proto, row_data)
+            yield from self._verify_row(row_data)
         self.DB.add_event(Syscall, row_data)

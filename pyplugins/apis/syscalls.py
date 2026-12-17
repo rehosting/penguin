@@ -23,6 +23,16 @@ __all__ = [
 ]
 
 
+# A row logger's log_row() returns this to take the row and still have the
+# hook function run for the same event (to check the row against it).
+LOG_ROW_ALSO_HOOK = "also_hook"
+
+
+class RowLayoutError(Exception):
+    """The driver has guest log rows, but their layout is not what this
+    code reads (a driver/penguin mismatch)."""
+
+
 class SyscallEvent:
     __slots__ = ('_sce', 'name')
 
@@ -535,6 +545,12 @@ class Syscalls(Plugin):
         self._row_info: Dict[bytes, Any] = {}
         self._row_spec_tries: Dict[bytes, int] = defaultdict(int)
         self._row_layout: Any = None
+        # Why rows are off although the driver has them (see
+        # log_rows_supported()); None when they are on or the driver predates
+        # them.
+        self.row_layout_error: Optional[str] = None
+        # names whose spec the guest refused (WRITE_FAIL)
+        self._row_spec_rejected: Set[bytes] = set()
         # (cpu, address, bytes) of the event _row_event read and passed on
         self._ev_raw: Optional[tuple] = None
         # guest rows the row logger declined (sent to the hook function)
@@ -828,26 +844,66 @@ class Syscalls(Plugin):
         True if the guest driver can build log rows (``syscall_hook.log_row``,
         ``HYPER_OP_SYSCALL_LOG_SPEC``). Hooks registered with ``log_row=``
         then get the rows; with an older driver they run as before.
+
+        A driver from before log rows (neither the op nor the
+        ``syscall_log_spec`` type in its ISF) is not an error. One that has
+        them in a layout this code does not read is: rows are off, the
+        reason is logged as an error and kept in ``row_layout_error``.
         """
         if self._row_layout is None:
-            self._row_layout = self._compute_row_layout() or False
+            try:
+                self._row_layout = self._compute_row_layout() or False
+            except RowLayoutError as e:
+                self._row_layout = False
+                self.row_layout_error = str(e)
+                self.logger.error(f"guest syscall log rows are off: {e}")
+            except Exception as e:
+                self._row_layout = False
+                self.row_layout_error = f"computing the row layout failed: {e!r}"
+                self.logger.error(f"guest syscall log rows are off: {self.row_layout_error}")
         return bool(self._row_layout)
 
     def _compute_row_layout(self):
-        if getattr(hop, "HYPER_OP_SYSCALL_LOG_SPEC", None) is None:
-            return None
+        """The fast path's layout; None for a driver from before log rows.
+        Raises RowLayoutError when the driver has them but not in a layout
+        this code reads."""
         ffi = plugins.kffi.ffi
+        has_op = getattr(hop, "HYPER_OP_SYSCALL_LOG_SPEC", None) is not None
+        spec_t = ffi.get_user_type("syscall_log_spec")
+        if not has_op and not spec_t:
+            return None
+        if not (has_op and spec_t):
+            raise RowLayoutError(
+                "the driver ISF has " + ("HYPER_OP_SYSCALL_LOG_SPEC but no struct syscall_log_spec"
+                                         if has_op else "struct syscall_log_spec but no HYPER_OP_SYSCALL_LOG_SPEC"))
         hook_t = ffi.get_user_type("syscall_hook")
         ev_t = ffi.get_user_type("syscall_event")
-        spec_t = ffi.get_user_type("syscall_log_spec")
-        if not (hook_t and ev_t and spec_t and "log_row" in hook_t.fields
-                and all(f in ev_t.fields for f in ("log_row", "tgid", "time_ns", "comm", "compat"))):
-            return None
+        missing = []
+        if not hook_t or "log_row" not in hook_t.fields:
+            missing.append("syscall_hook.log_row")
+        if not ev_t:
+            missing.append("struct syscall_event")
+        else:
+            missing += [f"syscall_event.{f}" for f in
+                        ("log_row", "log_row_len", "log_row_status", "tgid", "time_ns", "comm", "compat")
+                        if f not in ev_t.fields]
+        missing += [f"syscall_log_spec.{f}" for f in ("name", "nargs", "kinds", "path_arg", "pre", "suf")
+                    if f not in spec_t.fields]
         status = ffi.get_enum("syscall_log_row_status")
         kinds = ffi.get_enum("syscall_log_kind")
-        if (status is None or kinds is None or "SYSCALL_LOG_DFD" not in kinds.constants
-                or "path_arg" not in spec_t.fields):
-            return None
+        if status is None:
+            missing.append("enum syscall_log_row_status")
+        else:
+            missing += [n for n in ("SYSCALL_LOG_ROW_OK", "SYSCALL_LOG_ROW_NOSPEC")
+                        if n not in status.constants]
+        if kinds is None:
+            missing.append("enum syscall_log_kind")
+        else:
+            missing += [n for n in ("SYSCALL_LOG_FD", "SYSCALL_LOG_DFD", "SYSCALL_LOG_INT", "SYSCALL_LOG_STR",
+                                    "SYSCALL_LOG_STRV", "SYSCALL_LOG_PTR", "SYSCALL_LOG_UNSUPPORTED")
+                        if n not in kinds.constants]
+        if missing:
+            raise RowLayoutError("the driver ISF lacks " + ", ".join(missing))
         ev0 = ffi.from_buffer("syscall_event", bytearray(ffi.sizeof("syscall_event")))
         name_len = len(bytes(ev0.syscall_name))
         comm_len = len(bytes(ev0.comm))
@@ -863,7 +919,7 @@ class Syscalls(Plugin):
         fmt, at, order = e, 0, []
         for off, n, f in placed:
             if off < at:
-                return None
+                raise RowLayoutError(f"syscall_event.{n} at {off} overlaps the field before it")
             fmt += (f"{off - at}x" if off > at else "") + f
             at = off + struct.calcsize(e + f)
             order.append(n)
@@ -929,6 +985,8 @@ class Syscalls(Plugin):
         a = idx["args"]
         # A row the logger can't use (it returns False, or raises) goes to the
         # hook function like any event without a row, rather than being lost.
+        # LOG_ROW_ALSO_HOOK: the logger took the row and wants the hook
+        # function to run as well (verification); the event read goes with it.
         ident = (v[idx["tgid"]], v[idx["pid"]], v[idx["time_ns"]], v[idx["comm"]])
         try:
             used = rl.log_row(info, v[a:a + 6], v[idx["retval"]], row, ident)
@@ -938,7 +996,7 @@ class Syscalls(Plugin):
         else:
             if used is False:
                 self._row_declined(info, "row declined")
-        if used is False:
+        if used is False or used == LOG_ROW_ALSO_HOOK:
             return False
         self._ev_raw = None
         portal = plugins.portal
@@ -955,7 +1013,9 @@ class Syscalls(Plugin):
             self.logger.warning(f"guest row for {key}: {why}; using the host path")
 
     def _send_row_spec(self, sce: Any, proto: Any, rl: Any) -> Iterator:
-        """Send the row logger's spec for this event's syscall name (once)."""
+        """Send the row logger's spec for this event's syscall name (once;
+        a second time if the first was refused). A name whose spec the guest
+        refuses (WRITE_FAIL) keeps the host path, with a warning."""
         name = bytes(sce.syscall_name).split(b"\0", 1)[0]
         if name in self._row_info or self._row_spec_tries[name] >= 2:
             return
@@ -980,7 +1040,15 @@ class Syscalls(Plugin):
             buf[p:p + len(pre_b)] = pre_b
             p = off["suf"] + i * lay["suf_max"]
             buf[p:p + len(suf_b)] = suf_b
-        yield PortalCmd(hop.HYPER_OP_SYSCALL_LOG_SPEC, size=len(buf), data=bytes(buf))
+        # The portal sends a WRITE_OK/WRITE_FAIL reply to this op as True/False.
+        ok = yield PortalCmd(hop.HYPER_OP_SYSCALL_LOG_SPEC, size=len(buf), data=bytes(buf))
+        if ok is not True:
+            if name not in self._row_spec_rejected:
+                self._row_spec_rejected.add(name)
+                self.logger.warning(
+                    f"the guest refused the log row spec for {name.decode('latin-1')!r}; "
+                    "its rows are built on the host")
+            return
         self._row_info[name] = rl.log_row_info(proto)
 
     def _syscall_event(self, cpu: int, is_enter: Optional[bool] = None) -> Any:
@@ -1247,13 +1315,15 @@ class Syscalls(Plugin):
             name; and ``log_row(info, args, retval, row, ident)``, called
             instead of ``func`` for an event that carries a row (``ident`` is
             the event's ``(tgid, pid, time_ns, comm)``); it returns False (or
-            raises) to have ``func`` handle that event instead. ``func`` still
+            raises) to have ``func`` handle that event instead, or
+            ``LOG_ROW_ALSO_HOOK`` to have ``func`` run for it as well (for
+            checking the row against ``func``'s output). ``func`` still
             runs for the rest (first event of a name, rows the guest could
             not build).
             Requires ``read_only``.
         log_row_fast : bool
             False sends every event to ``func`` even when it carries a row
-            (``sce.log_row``); for checking rows against ``func``'s output.
+            (``sce.log_row``), without calling ``log_row``.
 
         Returns
         -------

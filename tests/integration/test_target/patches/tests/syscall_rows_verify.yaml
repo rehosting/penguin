@@ -1,9 +1,9 @@
 # Guest-built syscall log rows (syscalls_logger guest_rows, on by default)
-# checked against the host's own rendering: verify_guest_rows builds every row
-# on the host too and writes the counts to syscall_rows_verify.txt, which CI
-# checks for mismatches. The script adds *at syscalls whose directory fd is
-# rendered by the path argument: relative paths (the fd's path is shown) and
-# absolute ones (it is not).
+# checked against the host's own rendering: with verify_guest_rows each row
+# takes the production fast path and is also built on the host, and the counts
+# go to syscall_rows_verify.txt, which CI checks (see build.yaml). The script
+# adds *at syscalls whose directory fd is rendered by the path argument:
+# relative paths (the fd's path is shown) and absolute ones (it is not).
 plugins:
   syscalls_logger:
     verify_guest_rows: true

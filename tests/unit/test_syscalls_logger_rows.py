@@ -43,8 +43,9 @@ def _logger(tmp_path):
     lg.errcode_to_explanation = {2: "No such file or directory", 9: "Bad file number"}
     lg.retno_repr = {-c: f"{n}({lg.errcode_to_explanation[c]})" for c, n in lg.errcode_to_errname.items()}
     lg.word_mask = 0xFFFFFFFF
-    lg._compat = False
     lg._comm_cache = {}
+    lg.verify_rows = False
+    lg._verify_init()
     return lp, lg
 
 
@@ -276,6 +277,14 @@ def _gen(fn):
     return g
 
 
+def _ygen(fn):
+    """Like _gen, but yields once first (a portal round trip)."""
+    def g(*a, **k):
+        yield None
+        return fn(*a, **k)
+    return g
+
+
 def _strv_logger(tmp_path, words, ptr_size, nptrs):
     """A logger whose mem has an array of nptrs pointers at 0x100, each to a
     string, 0 after them."""
@@ -293,21 +302,50 @@ def test_strv_marks_truncation(tmp_path):
     lg = _strv_logger(tmp_path, 8, 8, 21)
     strs, more = _run(lg.read_strv(0x100, False))
     assert len(strs) == 20 and more
-    lg._compat = False
-    out = _run(lg.handlers["str_array"][0](0x100))
+    out = _run(lg.handlers["str_array"][0](0x100, False))
     assert out.endswith("'a19', ...])") and out.startswith("0x100(['a0', ")
     lg = _strv_logger(tmp_path, 8, 8, 20)
     strs, more = _run(lg.read_strv(0x100, False))
     assert len(strs) == 20 and not more
-    assert _run(lg.handlers["str_array"][0](0x100)).endswith("'a19'])")
+    assert _run(lg.handlers["str_array"][0](0x100, False)).endswith("'a19'])")
 
 
 def test_strv_compat_reads_32bit_pointers(tmp_path):
     """A compat task on a 64-bit guest: argv holds 32-bit pointers."""
     lg = _strv_logger(tmp_path, 4, 8, 3)
     assert _run(lg.read_strv(0x100, True)) == ([b"a0", b"a1", b"a2"], False)
-    lg._compat = True
-    assert _run(lg.handlers["str_array"][0](0x100)) == "0x100(['a0', 'a1', 'a2'])"
+    assert _run(lg.handlers["str_array"][0](0x100, True)) == "0x100(['a0', 'a1', 'a2'])"
+
+
+def test_handle_syscall_passes_each_events_compat(tmp_path):
+    """compat comes from the event being rendered, not from shared state: a
+    compat event's argv is read as 32-bit pointers, the next event's not,
+    even when the two interleave across yields."""
+    lp, lg = _logger(tmp_path)
+    lg.ptr_size = 8
+    strs = {0x50: "/bin/sh", 0x1000: "a0", 0x1010: "a1"}
+    p32 = {0x100: 0x1000, 0x104: 0x1010}          # the compat event's argv
+    p64 = {0x200: 0x1000, 0x208: 0x1010}          # the 64-bit event's
+    lg.mem_read_int = _ygen(lambda a: p32.get(a, 0))
+    lg.mem_read_ptr = _ygen(lambda a: p64.get(a, 0))
+    lg.mem_read_str = _ygen(lambda a: strs[a])
+    lg.DB = _DB()
+    lg.cast = lambda t, v: v
+    lp.manager.osi = SimpleNamespace(get_args=_gen(lambda: ["sh"]))
+    p = _proto("sys_execve", [("const char *", "filename"), ("const char *const *", "argv"),
+                              ("const char *const *", "envp")])
+
+    def ev(compat, argv, t):
+        return SimpleNamespace(args=[0x50, argv, 0, 0, 0, 0], retval=0, tgid=1, pid=1, time_ns=t,
+                               comm=b"sh\0", compat=compat)
+    a = lg.handle_syscall(None, p, ev(1, 0x100, 1))
+    b = lg.handle_syscall(None, p, ev(0, 0x200, 2))
+    next(a)          # the compat event, suspended reading its filename
+    next(b)          # the 64-bit event starts meanwhile
+    _run(a)
+    _run(b)
+    assert [d["arg1_repr"] for d in lg.DB.rows] == [
+        "argv=0x100(['a0', 'a1'])", "argv=0x200(['a0', 'a1'])"]
 
 
 def test_str_and_fd_args_are_escaped(tmp_path):
@@ -465,3 +503,338 @@ def test_row_event_failing_row_logger_falls_back(igloo_ko_isf):
     assert s._row_event(0) is False
     assert s._row_declined_count == 1
     assert "boom" in s.logger.msgs[0]
+
+
+# --- guest_rows is a bool argument (get_arg_bool) ---------------------------- #
+
+@pytest.mark.parametrize("args, want", [
+    ({}, True), ({"guest_rows": True}, True), ({"guest_rows": "false"}, False),
+    ({"guest_rows": False}, False), ({"guest_rows": "false", "verify_guest_rows": "true"}, True),
+])
+def test_guest_rows_arg(tmp_path, monkeypatch, args, want):
+    lp = load_pyplugin(str(LOGGER), args=args, outdir=tmp_path, call_init=False,
+                       doubles={"mem": SimpleNamespace(read_str=None, read_int=None, read_ptr=None,
+                                                       ptr_size=4)})
+    lg = lp.plugin
+    cls = type(lg)
+    monkeypatch.setattr(cls, "_init_error_codes", lambda self, panda: None)
+    seen = []
+    monkeypatch.setattr(cls, "enable", lambda self, a: seen.append(self.guest_rows))
+    cls.__init__(lg, SimpleNamespace(ffi=SimpleNamespace(cast=None)))
+    assert lg.guest_rows is want and seen == [want]
+
+
+# --- verify_guest_rows: the fast path's row against the host's --------------- #
+
+def _verify_logger(tmp_path, osi_proc=None):
+    lp, lg = _logger(tmp_path)
+    lg.verify_rows = True
+    lg._verify_init()
+    lg._verify_t0 -= 10 * 10**9          # the run started 10 s ago
+    lg.DB = _DB()
+    lg.cast = lambda t, v: v
+    lg.mem_read_str = _gen(lambda a: {0x1000: "hi"}.get(a, ""))
+    lg.osi_get_fd = _gen(lambda fd: "/tmp/x" if fd == 3 else None)
+    proc = osi_proc if osi_proc is not None else SimpleNamespace(pid=42, name="sl_bench")
+    lp.manager.osi = SimpleNamespace(get_args=_gen(lambda: ["sl_bench"]),
+                                     get_proc=_gen(lambda: proc))
+    return lp, lg
+
+
+_READ = _proto("sys_read", [("unsigned int", "fd"), ("char *", "buf"), ("size_t", "count")])
+_READ_ROW = 'sl_bench\0fd=0x3(/tmp/x)\0buf=0x1000("hi")\0count=0x40\0-0x2'.encode()
+
+
+def _sce(time_ns=123456789, comm=b"sl_bench\0\0\0\0\0\0\0\0", tid=42, args=(3, 0x1000, 0x40)):
+    return SimpleNamespace(args=list(args) + [0] * (6 - len(args)), retval=-2, tgid=41, pid=tid,
+                           time_ns=time_ns, comm=comm, compat=0)
+
+
+def _event(lg, row=_READ_ROW, ident=_IDENT, sce=None, args=(3, 0x1000, 0x40, 0, 0, 0)):
+    """One event as syscalls runs it under verify: the fast path's log_row,
+    then (as it returns ALSO_HOOK) handle_syscall."""
+    if row is not None:
+        assert lg.log_row(("sys_read", 3), args, -2, row, ident) == "also_hook"
+        assert lg.DB.rows == [] or len(lg.DB.rows) == lg._n_events
+    _run(lg.handle_syscall(None, _READ, sce or _sce()))
+    lg._n_events = len(lg.DB.rows)
+
+
+def test_verify_takes_the_fast_path_and_matches(tmp_path):
+    _, lg = _verify_logger(tmp_path)
+    lg._n_events = 0
+    _event(lg)
+    assert lg.verify_counts == {"match": 1, "mismatch": 0, "no_row": 0, "osi_checked": 1}
+    assert len(lg.DB.rows) == 1          # logged once, by the host path
+    assert lg._verify_pending == {}
+
+
+def test_verify_compares_every_field_of_the_guest_row(tmp_path):
+    _, lg = _verify_logger(tmp_path)
+    lg._n_events = 0
+    # the fast path decoded tgid, comm and an argument differently from kffi
+    _event(lg, ident=(40, 42, 123456789, b"sl_bencX\0"), args=(3, 0x1001, 0x40, 0, 0, 0))
+    assert lg.verify_counts["mismatch"] == 1
+    (d,) = lg.verify_diffs
+    for k in ("proc_id", "comm", "arg1"):
+        assert f"'{k}'" in d
+    # a guest rendering that differs
+    _event(lg, row=_READ_ROW.replace(b"/tmp/x", b"/tmp/y"), sce=_sce(time_ns=123456790),
+           ident=(41, 42, 123456790, _IDENT[3]))
+    assert lg.verify_counts["mismatch"] == 2 and "arg0_repr" in lg.verify_diffs[1]
+    # a row that is not UTF-8 or has the wrong shape is a mismatch, not a fallback
+    _event(lg, row=b"p\xe9\0a\0b\0c\0-0x2", sce=_sce(time_ns=123456791),
+           ident=(41, 42, 123456791, _IDENT[3]))
+    _event(lg, row=b"p\0a", sce=_sce(time_ns=123456792), ident=(41, 42, 123456792, _IDENT[3]))
+    assert lg.verify_counts["mismatch"] == 4
+    assert "not UTF-8" in lg.verify_diffs[2] and "wrong number of pieces" in lg.verify_diffs[3]
+
+
+def test_verify_counts_events_without_a_guest_row(tmp_path):
+    _, lg = _verify_logger(tmp_path)
+    lg._n_events = 0
+    _event(lg, row=None)
+    assert lg.verify_counts == {"match": 0, "mismatch": 0, "no_row": 1, "osi_checked": 1}
+
+
+def test_verify_checks_tid_and_comm_against_the_kernel(tmp_path):
+    _, lg = _verify_logger(tmp_path, osi_proc=SimpleNamespace(pid=43, name="other"))
+    lg._n_events = 0
+    _event(lg, row=None)
+    assert lg.verify_counts["mismatch"] == 1
+    assert "tid(osi)" in lg.verify_diffs[0] and "comm(osi)" in lg.verify_diffs[0]
+
+
+@pytest.mark.parametrize("times, bad", [
+    ((5, 6, 6), None),
+    ((6, 5), "before this thread's previous event"),
+    ((0,), "outside the run window"),
+    ((10**15,), "outside the run window"),
+])
+def test_verify_sanity_checks_time_ns(tmp_path, times, bad):
+    _, lg = _verify_logger(tmp_path)
+    lg._n_events = 0
+    for t in times:
+        _event(lg, sce=_sce(time_ns=t), ident=(41, 42, t, _IDENT[3]))
+    if bad is None:
+        assert lg.verify_counts["match"] == len(times)
+    else:
+        assert lg.verify_counts["mismatch"] == 1 and bad in lg.verify_diffs[0]
+
+
+def test_verify_time_is_per_thread(tmp_path):
+    _, lg = _verify_logger(tmp_path)
+    assert lg._verify_time(1, 100) is None
+    assert lg._verify_time(2, 50) is None      # another thread may be behind
+    assert lg._verify_time(1, 99) is not None
+
+
+def _uninit(tmp_path, lg, supported, error):
+    lg.outdir = str(tmp_path)
+    g = type(lg).__init__.__globals__
+    old = g["syscalls"]
+    g["syscalls"] = SimpleNamespace(row_layout_error=error, log_rows_supported=lambda: supported)
+    try:
+        lg.uninit()
+    finally:
+        g["syscalls"] = old
+    return (tmp_path / "syscall_rows_verify.txt").read_text().splitlines()
+
+
+def test_verify_file_says_why_rows_are_off(tmp_path):
+    _, lg = _verify_logger(tmp_path)
+    lines = _uninit(tmp_path, lg, True, None)
+    assert ast.literal_eval(lines[0])["match"] == 0
+    assert not [x for x in lines[1:] if x.startswith(("error", "unsupported"))]
+    lines = _uninit(tmp_path, lg, False, None)
+    assert lines[1].startswith("unsupported:")
+    lines = _uninit(tmp_path, lg, False, "the driver ISF lacks syscall_log_spec.path_arg")
+    assert lines[1] == "error: guest log rows are off: the driver ISF lacks syscall_log_spec.path_arg"
+
+
+def test_row_event_also_hook_runs_the_hook_too(igloo_ko_isf):
+    """log_row returning ALSO_HOOK: the event goes on to the hook function
+    with the event read, and is not counted as declined."""
+    rl = _RL("also_hook")
+    s = _row_syscalls(igloo_ko_isf, rl)
+    assert s._row_event(0) is False
+    assert len(rl.calls) == 1
+    assert s._row_declined_count == 0 and s.logger.msgs == []
+    assert s._ev_raw[:2] == (0, _EV_ADDR)
+
+
+# --- the driver's row layout: predates rows, or drifted ---------------------- #
+
+class _FFI:
+    def __init__(self, types, enums):
+        self.types, self.enums = types, enums
+
+    def get_user_type(self, name):
+        f = self.types.get(name)
+        return None if f is None else SimpleNamespace(fields=f)
+
+    def get_enum(self, name):
+        c = self.enums.get(name)
+        return None if c is None else SimpleNamespace(constants=c)
+
+
+_TYPES = {
+    "syscall_hook": ["log_row"],
+    "syscall_event": ["log_row", "log_row_len", "log_row_status", "tgid", "time_ns", "comm", "compat"],
+    "syscall_log_spec": ["name", "nargs", "kinds", "path_arg", "pre", "suf"],
+}
+_ENUMS = {
+    "syscall_log_row_status": {"SYSCALL_LOG_ROW_OK": 1, "SYSCALL_LOG_ROW_NOSPEC": 2},
+    "syscall_log_kind": {k: i for i, k in enumerate(
+        ("SYSCALL_LOG_INT", "SYSCALL_LOG_FD", "SYSCALL_LOG_STR", "SYSCALL_LOG_STRV", "SYSCALL_LOG_PTR",
+         "SYSCALL_LOG_DFD", "SYSCALL_LOG_UNSUPPORTED"))},
+}
+
+
+def _layout_syscalls(igloo_ko_isf, monkeypatch, has_op, types, enums):
+    from penguin.testing import load_module
+    mod, mgr = load_module(str(REPO_ROOT / "pyplugins" / "apis" / "syscalls.py"), real_isf=igloo_ko_isf)
+    monkeypatch.setattr(mod, "hop", SimpleNamespace(HYPER_OP_SYSCALL_LOG_SPEC=0x99) if has_op
+                        else SimpleNamespace())
+    mgr.kffi = SimpleNamespace(ffi=_FFI(types, enums))
+    s = mod.Syscalls.__new__(mod.Syscalls)
+    s.logger = _Log()
+    s._row_layout = None
+    s.row_layout_error = None
+    return s
+
+
+def test_driver_from_before_rows_is_not_an_error(igloo_ko_isf, monkeypatch):
+    s = _layout_syscalls(igloo_ko_isf, monkeypatch, False, {"syscall_event": ["tgid"]}, {})
+    assert s.log_rows_supported() is False
+    assert s.row_layout_error is None and s.logger.msgs == []
+
+
+@pytest.mark.parametrize("has_op, drop, want", [
+    (True, ("syscall_log_spec", "path_arg"), "syscall_log_spec.path_arg"),
+    (True, ("syscall_event", "time_ns"), "syscall_event.time_ns"),
+    (True, ("syscall_hook", "log_row"), "syscall_hook.log_row"),
+    (True, ("syscall_log_kind", "SYSCALL_LOG_DFD"), "SYSCALL_LOG_DFD"),
+    (True, ("syscall_log_row_status", None), "enum syscall_log_row_status"),
+    (False, None, "struct syscall_log_spec but no HYPER_OP_SYSCALL_LOG_SPEC"),
+])
+def test_driver_with_rows_in_another_layout_is_an_error(igloo_ko_isf, monkeypatch, has_op, drop, want):
+    types = {k: list(v) for k, v in _TYPES.items()}
+    enums = {k: dict(v) for k, v in _ENUMS.items()}
+    if drop:
+        where, what = drop
+        if where in types:
+            types[where].remove(what)
+        elif what is None:
+            del enums[where]
+        else:
+            del enums[where][what]
+    s = _layout_syscalls(igloo_ko_isf, monkeypatch, has_op, types, enums)
+    assert s.log_rows_supported() is False
+    assert want in s.row_layout_error
+    assert len(s.logger.msgs) == 1 and want in s.logger.msgs[0]
+
+
+def test_op_without_the_spec_type_is_an_error(igloo_ko_isf, monkeypatch):
+    s = _layout_syscalls(igloo_ko_isf, monkeypatch, True, {}, {})
+    assert s.log_rows_supported() is False
+    assert "HYPER_OP_SYSCALL_LOG_SPEC but no struct syscall_log_spec" in s.row_layout_error
+
+
+def test_layout_exception_is_an_error(igloo_ko_isf, monkeypatch):
+    s = _layout_syscalls(igloo_ko_isf, monkeypatch, True, _TYPES, _ENUMS)
+
+    def boom(*a, **k):
+        raise KeyError("syscall_event")
+    s._compute_row_layout = boom
+    assert s.log_rows_supported() is False
+    assert "KeyError" in s.row_layout_error and s.logger.msgs
+
+
+# --- _send_row_spec: a refused spec leaves that name on the host path -------- #
+
+class _Hop:
+    """hyper.consts.HYPER_OP (immutable) plus the values of a newer driver."""
+    def __init__(self, orig, **extra):
+        self._orig = orig
+        self.__dict__.update(extra)
+
+    def __getattr__(self, name):
+        return getattr(self._orig, name)
+
+
+def _spec_syscalls(igloo_ko_isf, monkeypatch):
+    from collections import defaultdict
+    s = _row_syscalls(igloo_ko_isf, _RL(True))
+    g = type(s)._send_row_spec.__globals__
+    monkeypatch.setitem(g, "hop", _Hop(g["hop"], HYPER_OP_SYSCALL_LOG_SPEC=0x7123))
+    s._row_info = {}
+    s._row_spec_tries = defaultdict(int)
+    s._row_spec_rejected = set()
+    s._row_layout.update({
+        "kinds": _ENUMS["syscall_log_kind"], "spec_size": 64 + 4 + 24 + 24 + 6 * 8 + 6 * 8,
+        "spec_off": {"name": 0, "nargs": 64, "kinds": 68, "path_arg": 92, "pre": 116, "suf": 164},
+        "name_len": 64, "pre_max": 8, "suf_max": 8, "e": "<",
+    })
+    return s
+
+
+class _SpecRL:
+    def log_row_spec(self, proto):
+        return [("SYSCALL_LOG_FD", "fd=", "")]
+
+    def log_row_info(self, proto):
+        return ("sys_read", 1)
+
+
+def _send(s, reply, name=b"sys_read"):
+    g = s._send_row_spec(SimpleNamespace(syscall_name=name + b"\0\0"), None, _SpecRL())
+    try:
+        cmd = next(g)
+    except StopIteration:
+        return None
+    with pytest.raises(StopIteration):
+        g.send(reply)
+    return cmd
+
+
+def test_spec_accepted_is_kept(igloo_ko_isf, monkeypatch):
+    s = _spec_syscalls(igloo_ko_isf, monkeypatch)
+    assert _send(s, True) is not None
+    assert s._row_info == {b"sys_read": ("sys_read", 1)} and s.logger.msgs == []
+
+
+def test_spec_refused_is_not_kept_and_warns_once(igloo_ko_isf, monkeypatch):
+    s = _spec_syscalls(igloo_ko_isf, monkeypatch)
+    assert _send(s, False) is not None
+    assert s._row_info == {}
+    assert len(s.logger.msgs) == 1 and "'sys_read'" in s.logger.msgs[0]
+    assert _send(s, False) is not None           # tried once more
+    assert _send(s, True) is None                # then left to the host path
+    assert s._row_info == {} and len(s.logger.msgs) == 1
+    assert _send(s, False, b"sys_write") is not None
+    assert len(s.logger.msgs) == 2
+
+
+def test_portal_sends_the_spec_reply(tmp_path, igloo_ko_isf, monkeypatch):
+    """The portal hands HYPER_OP_SYSCALL_LOG_SPEC's WRITE_OK / WRITE_FAIL to
+    the handler as True / False, as it does for HYPER_OP_WRITE."""
+    from test_portal_wouldblock import _env, _issue, _answer
+    env = _env(tmp_path, igloo_ko_isf, False)
+    p, mem, arch, hop, PortalCmd = env
+    g = type(p)._report_failure.__globals__
+    monkeypatch.setitem(g, "hop", _Hop(hop, HYPER_OP_SYSCALL_LOG_SPEC=0x7123))
+    for resp, want in ((hop.HYPER_RESP_WRITE_OK, True), (hop.HYPER_RESP_WRITE_FAIL, False)):
+        got = []
+
+        def spec():
+            got.append((yield PortalCmd(0x7123, size=4, data=b"abcd")))
+        _answer(env, _issue(env, spec), resp)
+        assert got == [want]
+    # other ops answered WRITE_OK still get None
+    got = []
+
+    def other():
+        got.append((yield PortalCmd(hop.HYPER_OP_OSI_PROC_EXE)))
+    _answer(env, _issue(env, other), hop.HYPER_RESP_WRITE_OK)
+    assert got == [None]
