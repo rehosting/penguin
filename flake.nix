@@ -78,8 +78,12 @@
   # UBI/UBIFS, jffs2 xattrs, erofs and MAC80211_HWSIM on 6.13, and the IGLOO
   # settings query with random.mode (linux_builder#63; the kernel uses `off`
   # until the host answers the query). Its kernels are in rehosting-tools too.
+  #
+  # v4.0.5 drops CONFIG_CPU_SW_DOMAIN_PAN on 4.10 armel (linux_builder#65), so
+  # host-side reads of user memory taken while the guest is in the kernel
+  # succeed there. No other cell's config changes.
   inputs.linux-builder = {
-    url = "github:rehosting/linux_builder/v4.0.4";
+    url = "github:rehosting/linux_builder/v4.0.5";
   };
   # The nix-built driver, and it MUST move in lockstep with linux-builder above.
   #
@@ -98,9 +102,10 @@
   # enforces that at evaluation time, so a mismatched pair fails `nix build` /
   # `nix flake check` instead of shipping an image whose insmod fails. v0.0.104
   # is the first release built against linux_builder v4.0.4 (46f2f2c); every
-  # earlier one records v4.0.1. The two pins move together.
+  # earlier one records v4.0.1. v0.0.127 is the first built against v4.0.5
+  # (3747810). The two pins move together.
   inputs.igloo-driver = {
-    url = "https://github.com/rehosting/igloo_driver/releases/download/v0.0.123/igloo_driver.tar.gz";
+    url = "https://github.com/rehosting/igloo_driver/releases/download/v0.0.127/igloo_driver.tar.gz";
     flake = false;
   };
   # v0.0.25 is the slimmed penguin-tools: it no longer ships the forked guest
