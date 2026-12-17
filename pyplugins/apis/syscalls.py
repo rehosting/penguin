@@ -841,7 +841,7 @@ class Syscalls(Plugin):
         ev_t = ffi.get_user_type("syscall_event")
         spec_t = ffi.get_user_type("syscall_log_spec")
         if not (hook_t and ev_t and spec_t and "log_row" in hook_t.fields
-                and "log_row" in ev_t.fields):
+                and all(f in ev_t.fields for f in ("log_row", "tgid", "time_ns", "comm", "compat"))):
             return None
         status = ffi.get_enum("syscall_log_row_status")
         kinds = ffi.get_enum("syscall_log_kind")
@@ -849,13 +849,15 @@ class Syscalls(Plugin):
             return None
         ev0 = ffi.from_buffer("syscall_event", bytearray(ffi.sizeof("syscall_event")))
         name_len = len(bytes(ev0.syscall_name))
+        comm_len = len(bytes(ev0.comm))
         e = plugins.mem.endian_format
         ptr = "Q" if plugins.mem.ptr_size == 8 else "I"
         lng = "q" if plugins.mem.ptr_size == 8 else "i"
         # syscall_event fields the fast path reads, in one unpack
         fields = [("args", "6Q"), ("hook", ptr), ("retval", lng),
                   ("syscall_name", f"{name_len}s"), ("log_row", ptr),
-                  ("log_row_len", "I"), ("log_row_status", "I")]
+                  ("log_row_len", "I"), ("log_row_status", "I"),
+                  ("pid", "Q"), ("tgid", "I"), ("time_ns", "Q"), ("comm", f"{comm_len}s")]
         placed = sorted((ffi.offsetof("syscall_event", n), n, f) for n, f in fields)
         fmt, at, order = e, 0, []
         for off, n, f in placed:
@@ -926,8 +928,9 @@ class Syscalls(Plugin):
         a = idx["args"]
         # A row the logger can't use (it returns False, or raises) goes to the
         # hook function like any event without a row, rather than being lost.
+        ident = (v[idx["tgid"]], v[idx["pid"]], v[idx["time_ns"]], v[idx["comm"]])
         try:
-            used = rl.log_row(info, v[a:a + 6], v[idx["retval"]], row)
+            used = rl.log_row(info, v[a:a + 6], v[idx["retval"]], row, ident)
         except Exception as e:
             used = False
             self._row_declined(info, f"log_row failed: {e!r}")
@@ -1238,8 +1241,9 @@ class Syscalls(Plugin):
             ``log_row_spec(proto)``, a list of ``(kind, prefix, suffix)`` per
             argument (kind a ``syscall_log_kind`` name) or None to render
             nothing in the guest; ``log_row_info(proto)``, kept per syscall
-            name; and ``log_row(info, args, retval, row)``, called instead of
-            ``func`` for an event that carries a row; it returns False (or
+            name; and ``log_row(info, args, retval, row, ident)``, called
+            instead of ``func`` for an event that carries a row (``ident`` is
+            the event's ``(tgid, pid, time_ns, comm)``); it returns False (or
             raises) to have ``func`` handle that event instead. ``func`` still
             runs for the rest (first event of a name, rows the guest could
             not build).

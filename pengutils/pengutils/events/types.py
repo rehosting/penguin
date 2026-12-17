@@ -137,6 +137,18 @@ class Syscall(Event):
         Argument values.
     arg0_repr-arg5_repr : Optional[str]
         String representations of arguments.
+    tid : Optional[int]
+        Thread id (the process id is ``proc_id``).
+    time_ns : Optional[int]
+        Guest time, in ns, when the syscall was logged: the guest kernel's
+        ``local_clock()``, the clock of its log timestamps.
+    comm : Optional[str]
+        The kernel's task name (``procname`` is argv[0]).
+
+    ``tid``, ``time_ns`` and ``comm`` are newer than the table: they are NULL
+    in rows from older loggers, and deferred (group ``"ident"``) so that
+    queries still work on a database written before they existed. Load them
+    with ``.options(undefer_group("ident"))`` when you need them for many rows.
     """
     __tablename__ = "syscall"
     id: Mapped[int] = mapped_column(ForeignKey("event.id"), primary_key=True)
@@ -155,6 +167,9 @@ class Syscall(Event):
     arg4_repr: Mapped[Optional[str]]
     arg5: Mapped[Optional[int]]
     arg5_repr: Mapped[Optional[str]]
+    tid: Mapped[Optional[int]] = mapped_column(deferred=True, deferred_group="ident")
+    time_ns: Mapped[Optional[int]] = mapped_column(deferred=True, deferred_group="ident")
+    comm: Mapped[Optional[str]] = mapped_column(deferred=True, deferred_group="ident")
 
     __mapper_args__ = {
         "polymorphic_identity": "syscall",

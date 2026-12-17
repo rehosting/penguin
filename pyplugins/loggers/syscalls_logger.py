@@ -33,6 +33,29 @@ Arguments
 
 - outdir: Output directory for the SQLite database file.
 - procs: Optional list of process names to filter syscall logging. If not provided, all processes are logged.
+- guest_rows: Have the guest driver build each row's strings (default True, when the driver can).
+- verify_guest_rows: Testing: build every row on the host too and compare (syscall_rows_verify.txt).
+
+Rows
+----
+
+Each row (``syscall`` table, with ``event``) holds:
+
+- ``procname``: the process's argv[0] (``[none]`` if it has none); ``comm``: the kernel's task name.
+- ``proc_id``: the process id (tgid); ``tid``: the thread id.
+- ``time_ns``: the guest kernel's ``local_clock()``, in ns, when the hook ran: at the syscall's return,
+  or at its entry for the syscalls logged on entry (execve, exit, ...). The clock of the kernel log's
+  timestamps; guest time, not the host's.
+- ``argN``/``argN_repr``: each argument's value and its rendering, ``name=0x<hex>`` plus, by type:
+  fd (``fd`` and ``*dfd`` arguments) ``(<path>)`` or ``([???])``; string ``("<string>")``; string array
+  ``(['<s>', ...])``, at most 20 entries with ``...`` as a last entry when there are more; pointer
+  ``(<type>)``; NULL pointers ``[NULL]``.
+- ``retno``/``retno_repr``: the return value, and its errno name, or hex (unsigned below -4095,
+  where the value is not an error).
+
+Every guest string (procname, comm, paths, strings, array entries) is escaped the same way
+(``escape_guest_str``): valid UTF-8 is kept, controls and backslash are escaped, and bytes that are not
+valid UTF-8 become ``\\xNN``, so each quoted string is a valid Python string literal.
 
 """
 
@@ -52,6 +75,55 @@ ERRNO_REGEX = re.compile(
 
 syscalls = plugins.syscalls
 
+# argv/envp entries shown before the ", ..." marker (the driver's
+# SYSCALL_LOG_STRV_MAX)
+STRV_MAX = 20
+# Return values from -MAX_ERRNO to -1 are errors; anything below is a value
+# (an address, on a 32-bit guest) and is shown unsigned.
+MAX_ERRNO = 4095
+
+
+def escape_guest_str(b: bytes, quote: str = "") -> str:
+    """
+    Render guest bytes for a row: valid UTF-8 is kept; C0 and C1 controls and
+    DEL become ``\\t``, ``\\n``, ``\\r`` or ``\\xNN``; a backslash is doubled;
+    ``quote`` (if given) gets a backslash; each byte that is not part of valid
+    UTF-8 becomes ``\\xNN``. The result is the body of a valid Python string
+    literal. The guest driver's put_esc() is the same function, so a guest-
+    built row and a host-built one agree byte for byte.
+    """
+    try:
+        s = b.decode("utf-8")
+    except UnicodeDecodeError:
+        s = None
+    if s is not None and s.isprintable() and "\\" not in s and not (quote and quote in s):
+        return s
+    out = []
+    for ch in b.decode("utf-8", "surrogateescape"):
+        o = ord(ch)
+        if ch == "\\" or (quote and ch == quote):
+            out.append("\\" + ch)
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif o < 0x20 or 0x7f <= o <= 0x9f:
+            out.append(f"\\x{o:02x}")
+        elif 0xdc80 <= o <= 0xdcff:      # a byte that is not valid UTF-8
+            out.append(f"\\x{o - 0xdc00:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def quote_guest_str(b: bytes) -> str:
+    """A string array element: escape_guest_str() in the quote Python's repr()
+    would pick ('...' unless the string has ' and no ")."""
+    q = '"' if b"'" in b and b'"' not in b else "'"
+    return q + escape_guest_str(b, q) + q
+
 
 class _ReturnRows:
     """Row logger for the return hook: like all_sys_ret, skips execve*, whose
@@ -62,10 +134,10 @@ class _ReturnRows:
         self.log_row_spec = lg.log_row_spec
         self.log_row_info = lg.log_row_info
 
-    def log_row(self, info, args, retval, row):
+    def log_row(self, info, args, retval, row, ident):
         if "execve" in info[0]:
             return True
-        return self.lg.log_row(info, args, retval, row)
+        return self.lg.log_row(info, args, retval, row, ident)
 
 
 class PyPandaSysLog(Plugin):
@@ -110,10 +182,17 @@ class PyPandaSysLog(Plugin):
         self.ffi = panda.ffi
         self.cast = self.ffi.cast
         self.mem_read_str = plugins.mem.read_str
-        self.mem_read_ptr_list = plugins.mem.read_char_ptrlist
+        self.mem_read_int = plugins.mem.read_int
+        self.mem_read_ptr = plugins.mem.read_ptr
+        # the current event's syscall_event.compat, for read_strv
+        self._compat = False
+        # comm bytes -> escaped, for the guest-row path
+        self._comm_cache = {}
         self.osi_get_fd = plugins.osi.get_fd_name
         self.cbs = []
 
+        self.ptr_size = plugins.mem.ptr_size
+        self.word_mask = (1 << (8 * self.ptr_size)) - 1
         self._init_error_codes(panda)
         self._init_type_handlers()  # Pre-compile type logic
 
@@ -125,7 +204,6 @@ class PyPandaSysLog(Plugin):
         self.verify_rows = self.get_arg_bool("verify_guest_rows")
         guest_rows = self.get_arg("guest_rows")
         self.guest_rows = guest_rows is None or bool(guest_rows) or self.verify_rows
-        self._tuple_rows = None
         self.verify_counts = {"match": 0, "mismatch": 0, "no_row": 0}
         self.verify_diffs: List[str] = []
         self.enable(args)
@@ -158,7 +236,9 @@ class PyPandaSysLog(Plugin):
         # Helper to mark handlers: (function, is_generator)
         def handle_fd(argval):
             fd_name = yield from self.osi_get_fd(argval)
-            return f"{argval:#x}({fd_name or '[???]'})"
+            if not fd_name:
+                return f"{argval:#x}([???])"
+            return f"{argval:#x}({escape_guest_str(fd_name.encode('latin-1'))})"
 
         def handle_int(argval):
             return f"{argval:#x}"
@@ -167,14 +247,16 @@ class PyPandaSysLog(Plugin):
             if argval == 0:
                 return "[NULL]"
             val = yield from self.mem_read_str(argval)
-            return f'{argval:#x}("{val}")'
+            return f'{argval:#x}("{escape_guest_str(val.encode("latin-1"), chr(34))}")'
 
         def handle_str_array(argval):
             if argval == 0:
                 return "[NULL]"
-            str_list = yield from self.mem_read_ptr_list(argval, 20)
-            repr_str = ', '.join(repr(s) for s in str_list)
-            return f"{argval:#x}([{repr_str}])"
+            strs, more = yield from self.read_strv(argval, self._compat)
+            items = [quote_guest_str(s) for s in strs]
+            if more:
+                items.append("...")
+            return f"{argval:#x}([{', '.join(items)}])"
 
         def handle_ptr(argval, type_name="ptr"):
             if argval == 0:
@@ -206,7 +288,8 @@ class PyPandaSysLog(Plugin):
 
         # Pre-allocate the row template to avoid repeated dict growth/filling
         self.row_template = {
-            "name": "", "procname": "?", "retno": 0, "retno_repr": "0",
+            "name": "", "procname": "?", "proc_id": 0, "tid": 0, "time_ns": 0, "comm": "",
+            "retno": 0, "retno_repr": "0",
             "arg0": 0, "arg0_repr": "", "arg1": 0, "arg1_repr": "",
             "arg2": 0, "arg2_repr": "", "arg3": 0, "arg3_repr": "",
             "arg4": 0, "arg4_repr": "", "arg5": 0, "arg5_repr": ""
@@ -216,7 +299,9 @@ class PyPandaSysLog(Plugin):
         """
         Returns: (handler_func, is_generator, extra_arg)
         """
-        if name == "fd":
+        # dfd, olddfd, newdfd, from_dfd, to_dfd: directory fds of the *at
+        # syscalls; AT_FDCWD shows the working directory
+        if name == "fd" or name.endswith("dfd"):
             func, is_gen = self.handlers['fd']
             return func, is_gen, None
 
@@ -276,6 +361,40 @@ class PyPandaSysLog(Plugin):
         self.retno_repr = {-code: f"{name}({self.errcode_to_explanation.get(code, '')})"
                            for code, name in self.errcode_to_errname.items()}
 
+    def read_strv(self, addr, compat):
+        """
+        A NULL-terminated array of string pointers, as the guest reads it:
+        at most STRV_MAX strings, stopping at the first NULL or unreadable
+        slot; 32-bit pointers for a compat task. Returns (list of bytes,
+        more), more being True when slot STRV_MAX is readable and not NULL.
+        """
+        size = 4 if compat else self.ptr_size
+        read = self.mem_read_int if compat else self.mem_read_ptr
+        strs = []
+        for i in range(STRV_MAX + 1):
+            p = yield from read(addr + i * size)
+            if not p:
+                break
+            if i == STRV_MAX:
+                return strs, True
+            val = yield from self.mem_read_str(p)
+            strs.append(val.encode("latin-1"))
+        return strs, False
+
+    def ret_repr(self, retval: int) -> str:
+        """retno_repr for a retval that is not a known errno."""
+        if retval < -MAX_ERRNO:
+            return f"{retval & self.word_mask:#x}"
+        return f"{retval:#x}"
+
+    def comm_str(self, comm: bytes) -> str:
+        c = self._comm_cache.get(comm)
+        if c is None:
+            c = escape_guest_str(comm.split(b"\0", 1)[0])
+            if len(self._comm_cache) < 4096:
+                self._comm_cache[comm] = c
+        return c
+
     def cstr(self, x) -> str:
         if isinstance(x, str):
             return x
@@ -313,12 +432,17 @@ class PyPandaSysLog(Plugin):
         protoname, processors = self.get_syscall_processors(proto)
         return protoname, len(processors)
 
-    def _row_from_guest(self, info, args, retval, row: bytes):
+    def _row_from_guest(self, info, args, retval, row: bytes, ident):
+        """The dict handle_syscall would build, from a guest row and the
+        event's (tgid, tid, time_ns, comm); None if the row has the wrong
+        shape. Raises UnicodeDecodeError if it is not UTF-8."""
         protoname, nargs = info
-        pieces = row.decode("latin-1").split("\0")
+        pieces = row.decode("utf-8").split("\0")
         if len(pieces) != nargs + 2:
             return None
-        d = {"name": protoname, "procname": pieces[0], "retno": retval,
+        tgid, tid, time_ns, comm = ident
+        d = {"name": protoname, "procname": pieces[0], "proc_id": tgid, "tid": tid,
+             "time_ns": time_ns, "comm": self.comm_str(comm), "retno": retval,
              "retno_repr": self.retno_repr.get(retval) or pieces[-1]}
         keys = self.ARG_KEYS
         for i in range(6):
@@ -331,28 +455,10 @@ class PyPandaSysLog(Plugin):
                 d[kr] = ""
         return d
 
-    ROW_COLUMNS = ["name", "retno", "retno_repr"] + [c for i in range(6) for c in (f"arg{i}", f"arg{i}_repr")]
-
-    def log_row(self, info, args, retval, row: bytes) -> bool:
+    def log_row(self, info, args, retval, row: bytes, ident) -> bool:
         """Log a guest-built row. Returns False, logging nothing, for a row of
         the wrong shape; syscalls then hands the event to handle_syscall."""
-        if self._tuple_rows is None:
-            cols = getattr(self.DB, "row_columns", lambda t: None)(Syscall)
-            self._tuple_rows = cols == self.ROW_COLUMNS
-        if self._tuple_rows:
-            protoname, nargs = info
-            pieces = row.decode("latin-1").split("\0")
-            if len(pieces) == nargs + 2:
-                vals = [protoname, retval, self.retno_repr.get(retval) or pieces[-1]]
-                for i in range(6):
-                    if i < nargs:
-                        vals += (args[i], pieces[i + 1])
-                    else:
-                        vals += (0, "")
-                self.DB.add_event_row(Syscall, pieces[0], 0, vals)
-                return True
-            return False
-        d = self._row_from_guest(info, args, retval, row)
+        d = self._row_from_guest(info, args, retval, row, ident)
         if d is None:
             return False
         self.DB.add_event(Syscall, d)
@@ -371,8 +477,12 @@ class PyPandaSysLog(Plugin):
             self.verify_counts["no_row"] += 1
             return
         args = tuple(int(self.cast("target_ulong", syscall.args[i])) for i in range(6))
-        mine = self._row_from_guest(self.log_row_info(proto), args, row_data["retno"], row)
-        want = {k: v for k, v in row_data.items() if k != "proc_id"}
+        try:
+            mine = self._row_from_guest(self.log_row_info(proto), args, row_data["retno"], row,
+                                        self._ident(syscall))
+        except UnicodeDecodeError as e:
+            mine = {"row": repr(e)}
+        want = row_data
         if mine == want:
             self.verify_counts["match"] += 1
             return
@@ -380,6 +490,12 @@ class PyPandaSysLog(Plugin):
         if len(self.verify_diffs) < 200:
             diff = {k: (want.get(k), (mine or {}).get(k)) for k in want if not mine or want.get(k) != mine.get(k)}
             self.verify_diffs.append(f"{row_data['name']} {row_data['procname']!r}: {diff!r}")
+
+    @staticmethod
+    def _ident(syscall):
+        """(tgid, tid, time_ns, comm bytes) of a syscall_event, as the fast
+        path unpacks them."""
+        return (int(syscall.tgid), int(syscall.pid), int(syscall.time_ns), bytes(syscall.comm))
 
     def uninit(self) -> None:
         if self.verify_rows:
@@ -432,6 +548,12 @@ class PyPandaSysLog(Plugin):
         # 2. Fast Template Copy (Faster than creating new dict + filling blanks)
         row_data = self.row_template.copy()
         row_data["name"] = protoname
+        tgid, tid, time_ns, comm = self._ident(syscall)
+        row_data["proc_id"] = tgid
+        row_data["tid"] = tid
+        row_data["time_ns"] = time_ns
+        row_data["comm"] = self.comm_str(comm)
+        self._compat = bool(syscall.compat)
 
         # 3. Process Arguments (Hot Loop)
         for i, (name, handler, is_gen, extra) in enumerate(processors):
@@ -460,12 +582,12 @@ class PyPandaSysLog(Plugin):
             # Using get() on second map is safer and fast
             row_data["retno_repr"] = f"{err_name_map[errnum]}({err_expl_map.get(errnum, '')})"
         else:
-            row_data["retno_repr"] = f"{retval:#x}"
+            row_data["retno_repr"] = self.ret_repr(retval)
 
         # 5. Get Process Info (OSI)
         proc_args = yield from plugins.osi.get_args()
         if proc_args:
-            row_data["procname"] = proc_args[0]
+            row_data["procname"] = escape_guest_str(proc_args[0].encode("latin-1"))
         else:
             row_data["procname"] = "[none]"
         if self.verify_rows:
