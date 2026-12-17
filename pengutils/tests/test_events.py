@@ -58,3 +58,31 @@ def test_syscall_str_formats_hex_args_and_return():
     )
     # Only set args render; ints are shown in hex, with their repr label.
     assert str(sc) == "open(path(0x10), flags(0x1)) = 0(OK)"
+
+
+def test_syscall_identity_columns_roundtrip():
+    from sqlalchemy.orm import undefer_group
+    sess = _session()
+    sess.add(Syscall(procname="/bin/sh", proc_id=40, name="sys_read", retno=0,
+                     tid=41, time_ns=123456789, comm="sh"))
+    sess.commit()
+    sc = sess.query(Syscall).options(undefer_group("ident")).one()
+    assert (sc.proc_id, sc.tid, sc.time_ns, sc.comm) == (40, 41, 123456789, "sh")
+
+
+def test_syscall_query_works_on_a_db_without_identity_columns(tmp_path):
+    """tid, time_ns and comm are deferred, so a plugins.db written before
+    they existed still reads (their values just load as None when asked)."""
+    import sqlite3
+    db = tmp_path / "old.db"
+    engine = create_engine(f"sqlite:///{db}")
+    Base.metadata.create_all(engine)
+    with sqlite3.connect(db) as c:
+        for col in ("tid", "time_ns", "comm"):
+            c.execute(f"ALTER TABLE syscall DROP COLUMN {col}")
+        c.execute("INSERT INTO event (id, type, procname, proc_id) VALUES (1, 'syscall', 'p', 0)")
+        c.execute("INSERT INTO syscall (id, name, retno) VALUES (1, 'sys_read', 3)")
+    with Session(create_engine(f"sqlite:///{db}")) as sess:
+        (sc,) = sess.query(Syscall).filter(Syscall.retno >= 0).all()
+        assert (sc.name, sc.retno, sc.procname) == ("sys_read", 3, "p")
+        assert [type(e) for e in sess.query(Event).all()] == [Syscall]
