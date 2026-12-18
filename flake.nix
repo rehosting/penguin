@@ -104,8 +104,12 @@
   # is the first release built against linux_builder v4.0.4 (46f2f2c); every
   # earlier one records v4.0.1. v0.0.127 is the first built against v4.0.5
   # (3747810). The two pins move together.
+  #
+  # v0.0.128 (also against v4.0.5) adds guest-built syscall log rows
+  # (igloo_driver#132): syscall_event's tgid, time_ns, comm and compat, and
+  # syscall_hook.log_row, which syscalls_logger's guest_rows uses.
   inputs.igloo-driver = {
-    url = "https://github.com/rehosting/igloo_driver/releases/download/v0.0.127/igloo_driver.tar.gz";
+    url = "https://github.com/rehosting/igloo_driver/releases/download/v0.0.128/igloo_driver.tar.gz";
     flake = false;
   };
   # v0.0.25 is the slimmed penguin-tools: it no longer ships the forked guest
