@@ -46,7 +46,13 @@ def _logger(tmp_path):
     lg._comm_cache = {}
     lg.verify_rows = False
     lg._verify_init()
+    lg._init_event_fields(_NEW_EVENT + _OLD_EVENT)
     return lp, lg
+
+
+# syscall_event fields: a driver from before log rows (v0.0.127) has _OLD_EVENT
+_OLD_EVENT = ("args", "pc", "hook", "retval", "pid", "create_time", "argc", "skip_syscall", "syscall_name")
+_NEW_EVENT = ("time_ns", "tgid", "comm", "compat", "log_row", "log_row_len", "log_row_status")
 
 
 _IDENT = (41, 42, 123456789, b"sl_bench\0\0\0\0\0\0\0\0")
@@ -518,6 +524,7 @@ def test_guest_rows_arg(tmp_path, monkeypatch, args, want):
     lg = lp.plugin
     cls = type(lg)
     monkeypatch.setattr(cls, "_init_error_codes", lambda self, panda: None)
+    monkeypatch.setattr(cls, "_init_event_fields", lambda self: None)
     seen = []
     monkeypatch.setattr(cls, "enable", lambda self, a: seen.append(self.guest_rows))
     cls.__init__(lg, SimpleNamespace(ffi=SimpleNamespace(cast=None)))
@@ -838,3 +845,66 @@ def test_portal_sends_the_spec_reply(tmp_path, igloo_ko_isf, monkeypatch):
         got.append((yield PortalCmd(hop.HYPER_OP_OSI_PROC_EXE)))
     _answer(env, _issue(env, other), hop.HYPER_RESP_WRITE_OK)
     assert got == [None]
+
+
+# --- a driver from before log rows: syscall_event without the new fields ---- #
+
+class _OldEvent(SimpleNamespace):
+    """A v0.0.127 syscall_event through kffi: reading a field it lacks
+    raises, as kffi does."""
+
+    def __getattr__(self, name):
+        raise AttributeError(f"'syscall_event' has no attribute '{name}'")
+
+
+def _old_sce(args, pid=7):
+    return _OldEvent(args=list(args) + [0] * (6 - len(args)), retval=-2, pid=pid)
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_old_driver_rows_fall_back(tmp_path, verify):
+    """No tgid, time_ns, comm or compat: proc_id is the thread id, time_ns
+    and comm are NULL, argv is read with native pointers, and verify (which
+    has no guest rows to compare) counts nothing."""
+    lp, lg = _logger(tmp_path)
+    lg._init_event_fields(_OLD_EVENT)
+    assert lg.ident_missing == ["tgid", "time_ns", "comm", "compat"]
+    lg.verify_rows = verify
+    lg.ptr_size = 8
+    strs = {0x50: "/bin/sh", 0x1000: "a0"}
+    lg.mem_read_ptr = _ygen(lambda a: {0x200: 0x1000}.get(a, 0))
+    lg.mem_read_int = _ygen(lambda a: pytest.fail("compat read without compat"))
+    lg.mem_read_str = _ygen(lambda a: strs[a])
+    lg.DB = _DB()
+    lg.cast = lambda t, v: v
+    lp.manager.osi = SimpleNamespace(get_args=_gen(lambda: ["sh"]),
+                                     get_proc=_gen(lambda: pytest.fail("verify on an old driver")))
+    p = _proto("sys_execve", [("const char *", "filename"), ("const char *const *", "argv")])
+    _run(lg.handle_syscall(None, p, _old_sce([0x50, 0x200])))
+    (d,) = lg.DB.rows
+    assert (d["proc_id"], d["tid"], d["time_ns"], d["comm"]) == (7, 7, None, None)
+    assert d["arg1_repr"] == "argv=0x200(['a0'])"
+    assert set(d) == set(lg.row_template)
+    assert lg.verify_counts == {"match": 0, "mismatch": 0, "no_row": 0, "osi_checked": 0}
+
+
+def test_old_driver_some_fields(tmp_path):
+    """Each field falls back on its own: a driver with tgid and comm only."""
+    _, lg = _logger(tmp_path)
+    lg._init_event_fields(_OLD_EVENT + ("tgid", "comm"))
+    assert lg.ident_missing == ["time_ns", "compat"]
+    sc = _OldEvent(pid=7, tgid=5, comm=b"sh\0")
+    assert lg._ident(sc) == (5, 7, None, b"sh\0")
+
+
+def test_event_fields_come_from_the_isf(tmp_path):
+    """Read once from kffi's syscall_event; a new driver reads them all."""
+    lp, lg = _logger(tmp_path)
+    lp.manager.kffi = SimpleNamespace(ffi=SimpleNamespace(
+        get_user_type=lambda n: SimpleNamespace(fields={f: None for f in _OLD_EVENT})))
+    lg._init_event_fields()
+    assert lg.ident_missing == list(_module().IDENT_FIELDS)
+    lg._init_event_fields(_OLD_EVENT + _NEW_EVENT)
+    assert lg.ident_missing == [] and lg._has_compat
+    sc = SimpleNamespace(tgid=5, pid=7, time_ns=9, comm=b"x\0")
+    assert lg._ident(sc) == (5, 7, 9, b"x\0")

@@ -59,6 +59,21 @@ Every guest string (procname, comm, paths, strings, array entries) is escaped th
 (``escape_guest_str``): valid UTF-8 is kept, controls and backslash are escaped, and bytes that are not
 valid UTF-8 become ``\\xNN``, so each quoted string is a valid Python string literal.
 
+Older drivers
+-------------
+
+``tgid``, ``time_ns``, ``comm`` and ``compat`` are ``syscall_event`` fields from the driver that
+also builds rows (igloo_driver#132). With an older driver, which lacks them (checked once, from
+the ISF's ``syscall_event``; see ``_init_event_fields``), each missing one falls back:
+
+- ``tgid``: the thread id (``syscall_event.pid``), so ``proc_id`` equals ``tid``. Exact for a
+  single-threaded process; OSI would give the real one, but at a portal round-trip per event.
+- ``time_ns``: NULL (unknown), as in rows from loggers older than the column.
+- ``comm``: NULL (unknown), for the same reason (OSI again costs a round-trip per event).
+- ``compat``: False: argv/envp read with the native pointer size, as before ``compat`` existed.
+
+Such a driver builds no guest rows either, so ``verify_guest_rows`` compares nothing.
+
 """
 
 import re
@@ -87,6 +102,9 @@ MAX_ERRNO = 4095
 AT_FDCWD = 0xFFFFFF9C       # -100, as a 32-bit int
 # syscalls.LOG_ROW_ALSO_HOOK: log_row took the row; run the hook function too
 ALSO_HOOK = "also_hook"
+# syscall_event fields newer than the first drivers penguin supports (see
+# "Older drivers" above)
+IDENT_FIELDS = ("tgid", "time_ns", "comm", "compat")
 # verify_guest_rows: a time_ns may run ahead of the host's clock since the
 # plugin started by this much (guest clock calibration, startup)
 TIME_SLACK_NS = 60 * 10**9
@@ -221,6 +239,7 @@ class PyPandaSysLog(Plugin):
         self.word_mask = (1 << (8 * self.ptr_size)) - 1
         self._init_error_codes(panda)
         self._init_type_handlers()  # Pre-compile type logic
+        self._init_event_fields()
 
         # Hook registration (Same as original)
         procs = self.get_arg("procs")
@@ -604,8 +623,35 @@ class PyPandaSysLog(Plugin):
         else:
             self.verify_counts["match"] += 1
 
+    def _init_event_fields(self, fields=None) -> None:
+        """Pick how handle_syscall reads tgid, time_ns, comm and compat from
+        a syscall_event: directly when the driver's struct has them, else the
+        fallbacks in "Older drivers" (module docstring). Decided once, from
+        the ISF's syscall_event, so no event pays for the check. fields: the
+        struct's field names (tests); None reads them from kffi."""
+        if fields is None:
+            ev_t = plugins.kffi.ffi.get_user_type("syscall_event")
+            fields = ev_t.fields if ev_t else ()
+        self.ident_missing = [f for f in IDENT_FIELDS if f not in fields]
+        has = {f: f not in self.ident_missing for f in IDENT_FIELDS}
+        self._has_compat = has["compat"]
+        if self.ident_missing:
+            self.logger.info("the guest driver's syscall_event lacks " + ", ".join(self.ident_missing)
+                             + ": rows use fallbacks (proc_id = tid, time_ns/comm NULL)")
+        if not self.ident_missing:
+            self._ident = self._ident_full
+            return
+
+        def ident(syscall):
+            """_ident_full for a driver without some of its fields."""
+            tid = int(syscall.pid)
+            return (int(syscall.tgid) if has["tgid"] else tid, tid,
+                    int(syscall.time_ns) if has["time_ns"] else None,
+                    bytes(syscall.comm) if has["comm"] else None)
+        self._ident = ident
+
     @staticmethod
-    def _ident(syscall):
+    def _ident_full(syscall):
         """(tgid, tid, time_ns, comm bytes) of a syscall_event, read through
         kffi (the fast path unpacks the same fields with struct)."""
         return (int(syscall.tgid), int(syscall.pid), int(syscall.time_ns), bytes(syscall.comm))
@@ -672,8 +718,8 @@ class PyPandaSysLog(Plugin):
         row_data["proc_id"] = tgid
         row_data["tid"] = tid
         row_data["time_ns"] = time_ns
-        row_data["comm"] = self.comm_str(comm)
-        compat = bool(syscall.compat)
+        row_data["comm"] = None if comm is None else self.comm_str(comm)
+        compat = self._has_compat and bool(syscall.compat)
 
         # 3. Process Arguments (Hot Loop)
         raw_vals = [int(cast("target_ulong", syscall_args[i])) for i in range(len(processors))]
@@ -714,6 +760,7 @@ class PyPandaSysLog(Plugin):
             row_data["procname"] = escape_guest_str(proc_args[0].encode("latin-1"))
         else:
             row_data["procname"] = "[none]"
-        if self.verify_rows:
+        if self.verify_rows and not self.ident_missing:
+            # (a driver without these fields builds no rows to compare)
             yield from self._verify_row(row_data)
         self.DB.add_event(Syscall, row_data)
