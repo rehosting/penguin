@@ -11,11 +11,5 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-    - run: pip install pydantic pydantic-partial pyyaml yamlcore
-    - run: python3 src/penguin/penguin_config/gen_docs.py docs > schema_doc.md
-    # Ensure generated schema_doc.md matches the one in the repo at docs/schema_doc.md
-    - run: |
-        if ! diff schema_doc.md docs/schema_doc.md; then
-          echo "Config schema is out of date. Please run 'python3 src/penguin/penguin_config/gen_docs.py docs > docs/schema_doc.md && git add docs/schema_doc.md' and push a commit with the updated schema."
-          exit 1
-        fi
+    # pip install + regenerate docs/schema_doc.md + diff (ci/check-schema.sh).
+    - run: ci/check-schema.sh

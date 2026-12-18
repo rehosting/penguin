@@ -1,0 +1,108 @@
+# CI test data: which guest-test cells run, which isolated fixtures run in
+# which cell, and how long each step may take. Read by ci/matrix.py; nothing
+# here is a GitHub expression. Editing this file changes CI without touching
+# .github/workflows/ (see ci/README.md).
+#
+# NOTE: the run_tests job names come from the matrix values (arch, kernel and,
+# for split cells, fixture). Keep cells to those keys only -- anything else
+# added to a cell would rename every run_tests check.
+
+# Every guest-test cell is (arch, kernel) for arch in `arches` and kernel in
+# `kernels`, minus the kernels an arch does not support (`only_kernels`), in
+# this order, followed by the split fixture cells (`fixtures[*].split`).
+arches: [armel, mipsel, mipseb, mips64el, mips64eb,
+         powerpc64, loongarch64, aarch64, x86_64, riscv64]
+kernels: ["4.10", "6.13"]
+# These only support 6.13 (NONDEFAULT_KERNEL_ARCHES in the runners).
+only_kernels:
+  powerpc64: ["6.13"]
+  loongarch64: ["6.13"]
+  riscv64: ["6.13"]
+
+# QUARANTINE: known-flaky cells. They still run on every PR and in the merge
+# queue, and show their results there, but in run_tests_quarantined, which
+# ci_gate does not need: a quarantined cell can neither fail the gate nor hold
+# it up while it times out.
+#
+# Rules:
+#   - One `"arch/kernel": "<OPEN issue that tracks the flake>"` per entry. An
+#     entry without an issue fails the `changes` job.
+#   - Remove the entry in the PR that fixes the issue (or once the cell has
+#     been green for a while), so the list stays short.
+#   - A quarantined cell's split-out fixtures are quarantined too.
+#   - The map may be empty.
+quarantine: {}
+#  "mipsel/4.10": "https://github.com/rehosting/penguin/issues/NNN"
+
+# Per-step timeouts, enforced by the ci/ scripts with coreutils `timeout`.
+# The workflow's timeout-minutes is only an outer backstop.
+timeouts:
+  basic_target: 10m
+  # test_target main suite. Passing runs took 2.4-9.2 min in the merge queue
+  # over 2026-10..12 (25 runs x 17 cells), the slow end when several queue runs
+  # share the runner nodes. A guest that stops printing is stopped well before
+  # this: test.py's --stall-timeout (180 s of console silence before the suite
+  # finished, crash or not) and --wedge-timeout (120 s after a crash splat)
+  # first write results/latest/stall_diagnostics.txt and name the running test
+  # in the job summary, then stop the run. This timeout is left for a guest
+  # that is slow but still printing.
+  test_target:
+    default: 12m
+    # The slowest cell (about 12m on an idle pool); when several merge-group
+    # runs share the runner pool every cell runs up to about 2x slower.
+    armel/4.10: 25m
+  compose: 8m
+  qmp_hook: 10m
+  frontdoor: 15m
+  resilience: 15m
+  docs_render: 15m
+
+# Fixtures that cannot live in the merged suite, run standalone with
+# `test.py -t <name>.yaml`, which strips every other patches/tests entry, so
+# each gets an isolated config -- the point: they set a plugin arg the merged
+# suite pins to a different value. See rehosting/penguin#940.
+#
+#   cells:  run in the main cell for each listed arch/kernel, after the suite,
+#           in the order listed here. A failure skips the later ones.
+#   split:  run in a cell of its own (matrix key `fixture`), in parallel with
+#           the main cell for that arch/kernel, instead of after it.
+#   warn_report_only: pass --warn-report-only (kernel WARNs are reported in the
+#           job summary and console_scan.xml but do not fail penguin's CI).
+#   Fixtures with neither cells nor split run only where a workflow names them
+#   (nightly-stress).
+fixtures:
+  # netbinds_announce needs announce_debounce_s: 5 while netbinds.yaml and
+  # netbinds_lifecycle.yaml both pin 0 (a nonzero window would swallow
+  # lifecycle's rapid bind/close cycles as pre-announce transients).
+  - name: netbinds_announce
+    timeout: 15m
+    warn_report_only: true
+    cells: [armel/6.13]
+  # random.mode is one scalar per boot and the merged suite pins
+  # `deterministic`, so the `unblock` branch of the penguin#918 patches has no
+  # coverage there. On 4.10 it is a genuinely different return, so it runs on
+  # 4.10; split out because armel/4.10 is the slowest cell and this would run
+  # after its suite.
+  - name: entropy_unblock
+    timeout: 15m
+    warn_report_only: true
+    split: [armel/4.10]
+  # String-filter hook churn on 2 vCPUs (core.smp is one value per boot and the
+  # merged suite runs on 1 vCPU). Same two 6.13 cells the driver CI uses.
+  - name: syscall_strfilter_smp
+    timeout: 15m
+    warn_report_only: true
+    cells: [x86_64/6.13, aarch64/6.13]
+  # Portal sysfs ops racing the kernel removing the netdev they target, on
+  # 2 vCPUs. Needs core.smp: 2, so it can't join the merged suite.
+  - name: sysfs_race_smp
+    timeout: 15m
+    warn_report_only: false
+    cells: [x86_64/6.13, aarch64/6.13]
+  # Nightly-only stress fixtures (nightly-stress.yaml).
+  - name: portal_mem_pressure
+    timeout: 30m
+    warn_report_only: false
+  - name: osi_churn
+    timeout: 30m
+    warn_report_only: false
