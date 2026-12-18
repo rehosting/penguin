@@ -71,6 +71,7 @@ from os.path import join
 
 import yaml
 from pydantic import Field
+from apis.prompt_events import crash_observer
 from penguin import plugins, Plugin, PluginArgs
 
 CRASHES_FILE = "crashes.yaml"
@@ -122,6 +123,7 @@ class Crashes(Plugin):
         for num in self.signames:
             plugins.signal_monitor.register_hook(sig=num)
 
+    @crash_observer
     def on_signal_deliver(self, cpu, event):
         """
         Record a fatal signal delivery. SignalMonitor publishes every hooked

@@ -6,6 +6,7 @@ from typing import Dict, Optional
 from penguin import Plugin, PluginArgs
 from pydantic import Field
 from os.path import join, exists
+import re
 import yaml
 from junit_xml import TestSuite, TestCase
 import threading
@@ -105,7 +106,24 @@ class Verifier(Plugin):
             test_str = test_case["string"]
             with open(f, "r", encoding="latin-1") as f:
                 f_text = f.read()
-                return test_str in f_text
+            # PID 1 can exit while the UART still has buffered output: the
+            # kernel panic then splits the runner's final PASS line. Only
+            # recognize exact runner checks, not arbitrary console searches.
+            if test_case["file"] == "console.log" and test_case["type"] == "file_contains":
+                marker = re.fullmatch(r"/tests/([\w.-]+\.sh) PASS", test_str)
+                if marker:
+                    script = marker[1]
+                    if f"/tests/{script} FAIL" in f_text:
+                        return False
+                    status = join(self.outdir, "shared", "tests", script, "status")
+                    try:
+                        with open(status, "rb") as result:
+                            return result.read(6) == b"PASS\n"
+                    except FileNotFoundError:
+                        pass  # Legacy runner: require the intact console marker.
+                    except OSError:
+                        return False
+            return test_str in f_text
         else:
             self.logger.error(f"Test {name}: No strings to test for")
             return False

@@ -153,6 +153,8 @@ def test_syscalls_decorator_flags_closure_as_not_a_method(igloo_ko_isf):
     mod, mgr = load_module(str(APIS / "syscalls.py"), real_isf=igloo_ko_isf)
     s = mod.Syscalls.__new__(mod.Syscalls)
     s._pending_hooks = []
+    s._registering = {}
+    s._hook_lock = mod.threading.RLock()
     handler = _ClosureMaker().register()
 
     s.syscall("ioctl")(handler)

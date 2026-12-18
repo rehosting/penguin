@@ -124,6 +124,21 @@ def check_cmdline_size(cmdline: str, archend: str, logger) -> None:
         )
 
 
+def _snapshot_fingerprint(meta_path: str, tag: str):
+    # A legacy fingerprint covers the guest image, not whether the host
+    # activated buffered producers. Unknown transports cannot be resumed.
+    metadata = {}
+    if os.path.isfile(meta_path):
+        with open(meta_path) as f:
+            metadata = json.load(f)
+    if metadata.get("log_transport") != "live":
+        raise ValueError(
+            f"Snapshot '{tag}' may contain active buffered log records without "
+            "their host state. Recreate it using core.snapshot.save_at with this "
+            "version before restoring.")
+    return metadata.get("fingerprint")
+
+
 def _write_runtime_metadata(out_dir: str, metadata: dict) -> None:
     paths = []
     requested = os.environ.get("PENGUIN_RUNTIME_METADATA")
@@ -841,6 +856,10 @@ def run_config(
     if telnet_port is None:
         raise OSError("No available port found in the specified range")
 
+    extra_args = shlex.split(conf["core"].get("extra_qemu_args", ""))
+    if any(arg.split("=", 1)[0] in ("-loadvm", "--loadvm") for arg in extra_args):
+        raise ValueError("Use core.snapshot.boot_from instead of -loadvm to verify log transport")
+
     # Resolve snapshot (savevm/loadvm) configuration. Snapshotting is *active*
     # whenever save_at or boot_from is set (no separate enable flag). When active
     # we cannot use QEMU's throwaway `snapshot=on` overlay (its internal
@@ -875,10 +894,7 @@ def run_config(
                     f"snapshot.boot_from='{snapshot_boot_from}' requested but "
                     f"overlay {overlay_path} does not exist; run with "
                     f"snapshot.save_at set first to create it")
-            saved_fp = None
-            if os.path.isfile(meta_path):
-                with open(meta_path) as f:
-                    saved_fp = json.load(f).get("fingerprint")
+            saved_fp = _snapshot_fingerprint(meta_path, snap_tag)
             if saved_fp is None:
                 logger.warning(
                     "Snapshot '%s' has no fingerprint metadata; cannot verify "
@@ -904,7 +920,7 @@ def run_config(
                 "-b", config_image, "-F", "qcow2", overlay_path,
             ])
             with open(meta_path, "w") as f:
-                json.dump({"tag": snap_tag, "fingerprint": fingerprint}, f)
+                json.dump({"tag": snap_tag, "fingerprint": fingerprint, "log_transport": "live"}, f)
             # Persist the exact resolved config this snapshot is being saved
             # with, so a restore can default to it (see the boot_from handling
             # above). Travels with the overlay in qcows/ and is bundled by
@@ -1170,7 +1186,7 @@ def run_config(
         args += ["-accel", "kvm"]
 
     # Add args from config
-    args += shlex.split(conf["core"].get("extra_qemu_args", ""))
+    args += extra_args
 
     # If we have network args
     if network := conf.get("network", None):
@@ -1212,6 +1228,7 @@ def run_config(
         qemu_lib_arch = q_config["arch"] if qemu_mode == "kvm" else arch_registry.base_arch(archend)
         logger.info("Using %s execution mode for %s", execution_mode, qemu_lib_arch)
         panda = KVMQemu.from_installation(qemu_mode, qemu_lib_arch)
+        panda.snapshot_enabled = snapshot_enabled
         args = ["-L", "/usr/local/share/qemu/"] + args
         panda.panda_args = [f"qemu-system-{q_config['arch']}", "-m", conf["core"]["mem"]] + args
 

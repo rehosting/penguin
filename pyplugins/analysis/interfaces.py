@@ -41,6 +41,7 @@ Example
 """
 
 import re
+from apis.exec_events import exec_observer
 from penguin import plugins, Plugin
 from apis.syscalls import ValueFilter
 
@@ -121,6 +122,7 @@ class Interfaces(Plugin):
         self.failing_ioctl(request, iface, rv)
 
     @plugins.subscribe(plugins.Execs, "exec_event")
+    @exec_observer
     def iface_on_exec(self, event):
         argv = event.get('argv', [])
         fname = event.get('procname', None)

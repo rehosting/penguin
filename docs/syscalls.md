@@ -40,6 +40,71 @@ Every syscall generates events that can be intercepted at two points:
 - **Entry (on_enter)**: Before the syscall executes in the kernel
 - **Return (on_return)**: After the syscall completes
 
+### Live hooks or captured observations?
+
+Use `syscall()` to catch a call **before the intercepted execution continues**.
+For example, `plugins.syscalls.syscall("on_sys_open_enter", comm_filter="my_program")`
+registers a live entry hook. This is not a pause of every CPU. Programs may use
+`openat` instead of `open`; register the corresponding hook if needed.
+
+If you only need a snapshot, register an observer instead:
+
+```python
+class FileMonitor(Plugin):
+    def __init__(self):
+        plugins.syscalls.observe("openat", phase="return")(self.on_open)
+        plugins.syscalls.observe("*", timely=False)(self.count)
+        self.totals = {}
+
+    def on_open(self, event):
+        print(event.tid, event.name, event.retval)
+
+    def count(self, event):
+        self.totals[event.name] = self.totals.get(event.name, 0) + 1
+```
+
+Observers default to entry and `timely=True`: request notification immediately
+on capture. `timely=False` permits batching. Neither guarantees a deadline,
+lossless delivery, or that the guest is still at the hook. Use ordinary,
+non-yielding callbacks. Treat numeric argument values as data, **not** as
+addresses to dereference later. `retval` is `None` on entry. The guest's
+record sequence `seq` may be absent on a live capture fallback.
+
+The syscall logger opts into batching by default. Set `plugins.syscalls_logger.timely`
+to `true` for prompt notifications at the cost of more guest exits. This does
+not turn the logger into a breakpoint or change live hook semantics.
+
+When a compatible log ring is active, built-in network bind/release and
+crash observers request prompt notification too. A captured bind contains
+both the address and the binding task; a crash contains no live registers.
+A raw listener (including a signal intervention) keeps its entire stream
+on live callbacks. Register it before startup. Older drivers, VM snapshot
+runs and runs without a configured ring retain the live paths. A zero
+signal PC also falls back to the live register lookup.
+
+**Snapshot limitation:** `core.snapshot.save_at` uses live callbacks so a
+snapshot never depends on a host log ring. A new `--from-snapshot` process
+resumes the guest but does not rebuild the host callback registrations for
+syscall hooks already in guest memory. Those hooks cannot be relied on for
+interception or logging after restore. Syscall and exec events, even the
+entire `plugins.db`, may be absent. Start from a clean boot if you need
+those hooks.
+
+### Recording order and callback order
+
+- **Interception:** a live hook blocks the intercepted execution until the
+  callback finishes. It does not wait indefinitely for records from other CPUs.
+- **Observation:** the host merges buffered records by `seq`, but waits only a
+  bounded time for gaps. Before a live hook, it can deliver visible records
+  while an earlier record from another thread is still unpublished. For
+  example, callbacks may see records 11 and 12 before record 10. `timely=True`
+  requests notification, not a global ordering barrier.
+- **Historical reconstruction:** within one run, sort sequenced rows by `seq`
+  to recover guest recording order, not by database insertion order or timestamp.
+  The sequence is shared across event types and subscriptions, so a gap in the
+  syscall table alone does not prove loss. Sorting cannot restore dropped events
+  or place fallback rows with `seq IS NULL` in that order.
+
 ### Hook Registration
 
 Hooks are registered using the `@syscalls.syscall()` decorator with flexible filtering options:

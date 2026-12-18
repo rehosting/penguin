@@ -11,7 +11,10 @@ the snapshot is taken), then drives two runs:
 
 Usage: python3 snapshot_test.py -i <image> [-a armel] [-k 4.10]
 """
+from contextlib import closing
+import json
 import logging
+import sqlite3
 from pathlib import Path
 import click
 import shutil
@@ -32,8 +35,10 @@ TAG = "boot"
 # Stay-alive init so the guest reaches igloo_init readiness and remains up while
 # the snapshot is captured (the stock empty_fs init exits immediately).
 INIT_SH = """#!/igloo/utils/sh
-/busybox echo "snap-init up"
-while true; do /busybox sleep 1; done
+while true; do
+    /busybox echo "snap-init up"
+    /busybox sleep 1
+done
 """
 
 
@@ -69,6 +74,7 @@ def write_patch(project_path, kernel, snapshot):
     and append it to the project's config patches. Returns the config path."""
     patch = {
         "env": {"igloo_init": "/snap_init.sh"},
+        "plugins": {"syscalls_logger": {}, "exec_logger": {}},
         "core": {"kernel": str(kernel), "timeout": 45, "snapshot": snapshot},
         "static_files": {
             "/snap_init.sh": {"type": "inline_file", "mode": 73, "contents": INIT_SH},
@@ -89,11 +95,28 @@ def write_patch(project_path, kernel, snapshot):
     return str(cfg_path)
 
 
+def assert_live_events(results):
+    db_path = results / "plugins.db"
+    if not db_path.is_file():
+        raise AssertionError(f"no live events database in {results}")
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+        if db.execute("SELECT 1 FROM syscall WHERE seq IS NOT NULL LIMIT 1").fetchone():
+            raise AssertionError("snapshot run unexpectedly used guest log records")
+        if not db.execute("SELECT 1 FROM syscall WHERE name LIKE '%execve%' "
+                          "AND arg0_repr LIKE '%/busybox%' LIMIT 1").fetchone():
+            raise AssertionError("missing live busybox execve syscall")
+        if not db.execute("SELECT 1 FROM exec WHERE argv LIKE '%sleep%' LIMIT 1").fetchone():
+            raise AssertionError("missing init loop sleep exec event")
+
+
 @click.command()
 @click.option("--image", "-i", required=True)
 @click.option("--arch", "-a", default="armel")
 @click.option("--kernel", "-k", default="4.10")
-def main(image, arch, kernel):
+@click.option("--check-live-events", is_flag=True,
+              help="Also require post-restore live events (diagnostic: cross-process "
+                   "restore does not currently rebuild syscall hook registrations).")
+def main(image, arch, kernel, check_live_events):
     if proj_dir.joinpath("projects").exists():
         shutil.rmtree(proj_dir / "projects")
     project = build_project(image, arch)
@@ -112,6 +135,10 @@ def main(image, arch, kernel):
             subprocess.run(["tail", "-n", "60", str(proj_dir / "snap_save.txt")])
             raise AssertionError(f"expected snapshot artifact missing: {p}")
     logger.info(f"OK: overlay={overlay.stat().st_size}B, meta={meta.read_text()}")
+    if json.loads(meta.read_text()).get("log_transport") != "live":
+        raise AssertionError("missing live log transport marker in snapshot metadata")
+    save_results = (project / "results/latest").resolve()
+    assert_live_events(save_results)
     if sidecar.is_file():
         logger.info(f"OK: results sidecar {sidecar.read_text().strip()}")
 
@@ -135,10 +162,15 @@ def main(image, arch, kernel):
     config = write_patch(project, kernel, {"boot_from": TAG})
     penguin(image, "run", config, "--from-snapshot", TAG, log="snap_restore.txt")
     rlog = (proj_dir / "snap_restore.txt").read_text(errors="replace")
-    if "Restoring from snapshot" in rlog or "Booting from snapshot" in rlog:
-        logger.info("OK: restore log line present")
-    else:
-        logger.warning("no explicit restore log line; inspect snap_restore.txt")
+    if f"Booting from snapshot '{TAG}'" not in rlog:
+        raise AssertionError("restore did not boot from the snapshot overlay")
+    restored = (project / "results/latest").resolve()
+    if restored == save_results:
+        raise AssertionError("restore did not produce a fresh results directory")
+    if "snap-init up" not in (restored / "console.log").read_text(errors="replace"):
+        raise AssertionError("restored guest did not execute the init loop")
+    if check_live_events:
+        assert_live_events(restored)
     logger.info("Snapshot save+restore test PASSED")
 
 

@@ -5,13 +5,15 @@
 
 from penguin import plugins, Plugin
 import json
-from typing import Dict, List, Any, Callable, Optional, Iterator, Set, Union
+from typing import NamedTuple, Dict, List, Any, Callable, Optional, Iterator, Set, Union
 from hyper.consts import value_filter_type as vft
 from hyper.consts import igloo_hypercall_constants as iconsts
 from hyper.consts import igloo_base_hypercalls as bconsts
 from hyper.portal import PortalCmd
+from apis.delivery import _DELIVERY, observation_delivery, resolve_delivery, validate_observer
 from wrappers.ptregs_wrap import get_pt_regs_wrapper
 import functools
+import threading
 import struct
 from collections import defaultdict
 from hyper.consts import HYPER_OP as hop
@@ -19,18 +21,62 @@ from hyper.consts import HYPER_OP as hop
 # allows us to not include SyscallPrototype which is internal
 __all__ = [
     "ValueFilter",
-    "Syscalls"
+    "Syscalls",
+    "SyscallSnapshot",
+    "resolve_delivery",
 ]
-
-
-# A row logger's log_row() returns this to take the row and still have the
-# hook function run for the same event (to check the row against it).
-LOG_ROW_ALSO_HOOK = "also_hook"
 
 
 class RowLayoutError(Exception):
     """The driver has guest log rows, but their layout is not what this
     code reads (a driver/penguin mismatch)."""
+
+
+class SyscallSnapshot(NamedTuple):
+    """Captured guest words only; addresses are integers, not live pointers."""
+    name: str
+    phase: str
+    args: tuple[int, ...]
+    retval: Optional[int]
+    tgid: int
+    tid: int
+    time_ns: int
+    seq: Optional[int]
+
+
+class _Observation:
+    structured_rows = True
+
+    def __init__(self, phase, entry=None):
+        self.phase = phase
+        self.entry = entry
+
+    @staticmethod
+    def log_row_spec(proto):
+        # One driver spec per name, even across hooks. Mirror PyPandaSysLog
+        # without importing/activating a logger plugin for observation alone.
+        strings = ("const char *", "char *")
+        spec = []
+        for i, (name, typ) in enumerate(zip(proto.names, proto.types)):
+            if name.endswith("dfd") or (name == "fd" and "execveat" in proto.name):
+                path = next((j for j in range(i + 1, proto.nargs) if proto.types[j] in strings), -1)
+                spec.append(("SYSCALL_LOG_DFD", path))
+            elif name == "fd":
+                spec.append(("SYSCALL_LOG_FD",))
+            elif typ in strings:
+                spec.append(("SYSCALL_LOG_STR",))
+            elif typ == "const char *const *":
+                spec.append(("SYSCALL_LOG_STRV",))
+            elif "*" in typ:
+                spec.append(("SYSCALL_LOG_PTR",))
+            else:
+                spec.append(("SYSCALL_LOG_INT",))
+        return spec
+
+    @staticmethod
+    def log_row_info(proto):
+        # Retain the prototype until a logger needs its own render metadata.
+        return proto
 
 
 class SyscallEvent:
@@ -483,6 +529,10 @@ class Syscalls(Plugin):
     Uses the portal's interrupt mechanism to handle registration and event delivery.
     """
 
+    _last_subscription_id = 0
+    _snapshot_enabled = False
+    _row_cancelled_count = 0
+
     def __init__(self) -> None:
         """
         Initialize the Syscalls plugin.
@@ -532,30 +582,40 @@ class Syscalls(Plugin):
             self._syscall_return_event)
 
         # Add a queue for pending hook registrations
+        # Timer observers may register/unregister concurrently with portal
+        # replies. Never hold this across a yield, callback or interrupt kick.
+        self._hook_lock = threading.RLock()
         self._pending_hooks = []
+        # Includes registrations detached from the queue by an interrupt,
+        # even while a portal command is outstanding.
+        self._registering: Dict[Callable, dict] = {}
         self._syscall_event = plugins.portal.wrap(self._syscall_event)
 
-        # Guest-built log rows (see log_rows_supported()).
-        # hook_ptr -> row logger, for every hook registered with log_row
+        # Guest-captured log records (see log_rows_supported()).
+        # subscription_id -> consumer. Guest addresses are live portal handles only.
         self._row_loggers: Dict[int, Any] = {}
-        # hook_ptr -> row logger, for those whose rows take the fast path
-        self._row_fast: Dict[int, Any] = {}
-        # syscall_event.syscall_name up to its first NUL -> row logger's info,
-        # once its spec is sent
-        self._row_info: Dict[bytes, Any] = {}
+        # syscall_event.syscall_name up to its first NUL -> name_id, once its
+        # spec is sent; name_id -> the row logger's info for that name
+        self._row_name_id: Dict[bytes, int] = {}
+        self._row_info_by_id: Dict[int, Any] = {}
         self._row_spec_tries: Dict[bytes, int] = defaultdict(int)
         self._row_layout: Any = None
-        # Why rows are off although the driver has them (see
-        # log_rows_supported()); None when they are on or the driver predates
-        # them.
         self.row_layout_error: Optional[str] = None
-        # names whose spec the guest refused (WRITE_FAIL)
         self._row_spec_rejected: Set[bytes] = set()
-        # (cpu, address, bytes) of the event _row_event read and passed on
-        self._ev_raw: Optional[tuple] = None
-        # guest rows the row logger declined (sent to the hook function)
+        self._next_row_name_id = 1
+        # VM snapshots restore guest ring pointers/counters but not the host
+        # merge queue, timer, sequence cursor or record consumers. Force all
+        # producers (including exec-only observers) onto live callbacks.
+        self._snapshot_enabled = getattr(self.panda, "snapshot_enabled", False)
+        if self._snapshot_enabled:
+            self.logger.info("VM snapshot run: using live syscall and exec callbacks")
+        # records the row logger declined, or could not be matched
         self._row_declined_count = 0
         self._row_declined_names: Set[Any] = set()
+        # the log ring (log_ring.py): None until a row logger is registered
+        self._ring: Any = None
+        self._ring_cfg: Dict[str, Any] = {"mode": "host"}
+        self._ring_sent = False
 
     def _setup_syscall_handler(self, cpu: int) -> None:
         """
@@ -640,52 +700,50 @@ class Syscalls(Plugin):
         bool
             True if more hooks are pending, False otherwise.
         """
-        # Always ensure we yield at least once so the function returns a proper
-        # generator
-        if not self._pending_hooks:
-            self.logger.debug("No pending syscall hooks to register")
-            # Yield a no-op operation to ensure this is always an iterator
-            return False
+        with self._hook_lock:
+            pending_hooks, self._pending_hooks = self._pending_hooks, []
+        for config, handle in pending_hooks:
+            if config == 'unregister':
+                yield PortalCmd(hop.HYPER_OP_UNREGISTER_SYSCALL_HOOK, addr=handle)
+                continue
+            with self._hook_lock:
+                if handle not in self._registering:
+                    continue  # cancelled before registration started
+            try:
+                ptr = yield from self._register_syscall_hook(config)
+            except BaseException:
+                with self._hook_lock:
+                    self._registering.pop(handle, None)
+                raise
+            with self._hook_lock:
+                # Unregister sees either a cancellable pending registration
+                # or the complete active mapping, never a gap between them.
+                if self._registering.pop(handle, None) is not None:
+                    self._publish_hook(ptr, config, handle)
+                    continue
+            # Finish the guest transaction (including ownership of filter
+            # allocations), but never publish a cancelled callback.
+            yield PortalCmd(hop.HYPER_OP_UNREGISTER_SYSCALL_HOOK, addr=ptr)
 
-        pending_hooks = self._pending_hooks[:]
-        self._pending_hooks = []
-        while pending_hooks:
-            # Take one item from the queue
-            item = pending_hooks.pop(0)
-            # Check if this is an unregister request
-            if isinstance(item, tuple) and item[0] == 'unregister':
-                _, hook_ptr = item
-                yield PortalCmd(hop.HYPER_OP_UNREGISTER_SYSCALL_HOOK, addr=hook_ptr)
-            else:
-                hook_config, handle = item
-                # handle is the wrapper created in the decorator
-                original_func = getattr(handle, '_original_func', handle)
+    def _publish_hook(self, hook_ptr, config, handle):
+        """Install an acknowledged registration under _hook_lock."""
+        original_func = config["callback"]
+        config["handle"] = handle
+        self._hook_info[hook_ptr] = config
+        entry = (config["on_all"], handle, config["is_method"], config["read_only"], original_func)
+        self._hooks[hook_ptr] = entry
+        self._handle_to_hook_ptr[handle] = hook_ptr
+        self._func_to_hook_ptrs[original_func].append(hook_ptr)
+        func_name = getattr(original_func, "__name__", None)
+        if func_name:
+            self._name_to_hook_ptrs[func_name].append(hook_ptr)
 
-                # Register the syscall hook
-                hook_ptr = yield from self._register_syscall_hook(hook_config)
-                on_all = hook_config.get("on_all", False)
-                is_method = hook_config.get("is_method", False)
-                read_only = hook_config.get("read_only", False)
-
-                # Store 5-tuple (on_all, handle, is_method, read_only, original_func)
-                self._hooks[hook_ptr] = (
-                    on_all, handle, is_method, read_only, original_func)
-                rl = hook_config.get("log_row")
-                if rl is not None:
-                    self._row_loggers[hook_ptr] = rl
-                    if hook_config.get("log_row_fast", True):
-                        self._row_fast[hook_ptr] = rl
-
-                # 1. Map specific handle (fun1, fun2) to hook_ptr
-                self._handle_to_hook_ptr[handle] = hook_ptr
-
-                # 2. Map original function to list of hook_ptrs
-                self._func_to_hook_ptrs[original_func].append(hook_ptr)
-
-                # 3. Map name to list of hook_ptrs
-                func_name = getattr(original_func, "__name__", None)
-                if func_name:
-                    self._name_to_hook_ptrs[func_name].append(hook_ptr)
+        # Publish last: one lookup claims a record for this exact generation.
+        rl = config.get("log_row")
+        if rl is not None:
+            if isinstance(rl, _Observation):
+                rl = _Observation(rl.phase, entry)
+            self._row_loggers[config["subscription_id"]] = rl
 
     def _get_proto(self, cpu: int, sce: Any, on_all: bool) -> SyscallPrototype:
         """
@@ -757,7 +815,7 @@ class Syscalls(Plugin):
 
         return proto
 
-    def _resolve_syscall_callback(self, f, is_method, hook_ptr=None):
+    def _resolve_syscall_callback(self, f, is_method, hook_ptr=None, claimed=None):
         """
         Resolve and bind the function or method for a syscall event.
 
@@ -772,6 +830,8 @@ class Syscalls(Plugin):
             Whether it's a method.
         hook_ptr : optional
             Hook pointer.
+        claimed : tuple, optional
+            Exact registration claimed before reading registers.
 
         Returns
         -------
@@ -787,11 +847,14 @@ class Syscalls(Plugin):
                 instance = getattr(plugins, class_name)
                 if instance and hasattr(instance, method_name):
                     bound_method = getattr(instance, method_name)
-                    # Update cache for fast-path next time
-                    if hook_ptr is not None and hook_ptr in self._hooks:
-                        on_all, _, _, read_only, original_func = self._hooks[hook_ptr]
-                        self._hooks[hook_ptr] = (
-                            on_all, bound_method, False, read_only, original_func)
+                    # Reading pt_regs yielded: the address may now belong to
+                    # a different generation, even of the same method.
+                    if claimed is not None:
+                        with self._hook_lock:
+                            if self._hooks.get(hook_ptr) is claimed:
+                                on_all, _, _, read_only, original_func = claimed
+                                self._hooks[hook_ptr] = (
+                                    on_all, bound_method, False, read_only, original_func)
                     return bound_method
                 else:
                     self.logger.error(
@@ -816,8 +879,6 @@ class Syscalls(Plugin):
         -------
         None
         """
-        if self._row_fast and self._row_event(cpu):
-            return
         self._syscall_event(cpu, is_enter=True)
 
     def _syscall_return_event(self, cpu: int) -> None:
@@ -833,8 +894,6 @@ class Syscalls(Plugin):
         -------
         None
         """
-        if self._row_fast and self._row_event(cpu):
-            return
         self._syscall_event(cpu, is_enter=False)
 
     # ---- guest-built log rows ----
@@ -842,14 +901,13 @@ class Syscalls(Plugin):
     def log_rows_supported(self) -> bool:
         """
         True if the guest driver can build log rows (``syscall_hook.log_row``,
-        ``HYPER_OP_SYSCALL_LOG_SPEC``). Hooks registered with ``log_row=``
-        then get the rows; with an older driver they run as before.
-
-        A driver from before log rows (neither the op nor the
-        ``syscall_log_spec`` type in its ISF) is not an error. One that has
-        them in a layout this code does not read is: rows are off, the
-        reason is logged as an error and kept in ``row_layout_error``.
+        ``HYPER_OP_SYSCALL_LOG_SPEC``) for structured consumers. Legacy
+        formatted-row hooks and VM snapshots use their live callback.
+        Incompatible driver layouts are reported in row_layout_error.
         """
+        return not self._snapshot_enabled and self._subscription_ids_supported()
+
+    def _subscription_ids_supported(self) -> bool:
         if self._row_layout is None:
             try:
                 self._row_layout = self._compute_row_layout() or False
@@ -861,7 +919,9 @@ class Syscalls(Plugin):
                 self._row_layout = False
                 self.row_layout_error = f"computing the row layout failed: {e!r}"
                 self.logger.error(f"guest syscall log rows are off: {self.row_layout_error}")
-        return bool(self._row_layout)
+        # Pointer-only records cannot safely outlive unregister. Older guests
+        # must use live callbacks, even when their transport supports batching.
+        return bool(self._row_layout and self._row_layout.get("subscription_id"))
 
     def _compute_row_layout(self):
         """The fast path's layout; None for a driver from before log rows.
@@ -876,18 +936,27 @@ class Syscalls(Plugin):
             raise RowLayoutError(
                 "the driver ISF has " + ("HYPER_OP_SYSCALL_LOG_SPEC but no struct syscall_log_spec"
                                          if has_op else "struct syscall_log_spec but no HYPER_OP_SYSCALL_LOG_SPEC"))
+        # Before structured records the guest sent preformatted strings.
+        # That known ABI still works through the live callback.
+        if (getattr(iconsts, "IGLOO_HYP_LOG_RECORDS", None) is None
+                and "name_id" not in spec_t.fields and {"pre", "suf"}.issubset(spec_t.fields)):
+            return None
         hook_t = ffi.get_user_type("syscall_hook")
         ev_t = ffi.get_user_type("syscall_event")
         missing = []
-        if not hook_t or "log_row" not in hook_t.fields:
-            missing.append("syscall_hook.log_row")
+        if getattr(iconsts, "IGLOO_HYP_LOG_RECORDS", None) is None:
+            missing.append("IGLOO_HYP_LOG_RECORDS")
+        if getattr(iconsts, "IGLOO_HYP_RING_DOORBELL", None) is None:
+            missing.append("IGLOO_HYP_RING_DOORBELL")
+        missing += [f"syscall_hook.{f}" for f in ("log_row", "read_only")
+                    if not hook_t or f not in hook_t.fields]
         if not ev_t:
             missing.append("struct syscall_event")
         else:
             missing += [f"syscall_event.{f}" for f in
                         ("log_row", "log_row_len", "log_row_status", "tgid", "time_ns", "comm", "compat")
                         if f not in ev_t.fields]
-        missing += [f"syscall_log_spec.{f}" for f in ("name", "nargs", "kinds", "path_arg", "pre", "suf")
+        missing += [f"syscall_log_spec.{f}" for f in ("name", "nargs", "kinds", "path_arg", "name_id")
                     if f not in spec_t.fields]
         status = ffi.get_enum("syscall_log_row_status")
         kinds = ffi.get_enum("syscall_log_kind")
@@ -906,150 +975,236 @@ class Syscalls(Plugin):
             raise RowLayoutError("the driver ISF lacks " + ", ".join(missing))
         ev0 = ffi.from_buffer("syscall_event", bytearray(ffi.sizeof("syscall_event")))
         name_len = len(bytes(ev0.syscall_name))
-        comm_len = len(bytes(ev0.comm))
         e = plugins.mem.endian_format
-        ptr = "Q" if plugins.mem.ptr_size == 8 else "I"
-        lng = "q" if plugins.mem.ptr_size == 8 else "i"
-        # syscall_event fields the fast path reads, in one unpack
-        fields = [("args", "6Q"), ("hook", ptr), ("retval", lng),
-                  ("syscall_name", f"{name_len}s"), ("log_row", ptr),
-                  ("log_row_len", "I"), ("log_row_status", "I"),
-                  ("pid", "Q"), ("tgid", "I"), ("time_ns", "Q"), ("comm", f"{comm_len}s")]
-        placed = sorted((ffi.offsetof("syscall_event", n), n, f) for n, f in fields)
-        fmt, at, order = e, 0, []
-        for off, n, f in placed:
-            if off < at:
-                raise RowLayoutError(f"syscall_event.{n} at {off} overlaps the field before it")
-            fmt += (f"{off - at}x" if off > at else "") + f
-            at = off + struct.calcsize(e + f)
-            order.append(n)
-        idx = {}
-        i = 0
-        for n in order:
-            idx[n] = i
-            i += 6 if n == "args" else 1
         return {
-            "ev": struct.Struct(fmt), "idx": idx, "size": ffi.sizeof("syscall_event"),
             "ok": status.constants["SYSCALL_LOG_ROW_OK"],
             "nospec": status.constants["SYSCALL_LOG_ROW_NOSPEC"],
             "kinds": dict(kinds.constants),
             "spec_size": ffi.sizeof("syscall_log_spec"),
             "spec_off": {n: ffi.offsetof("syscall_log_spec", n)
-                         for n in ("name", "nargs", "kinds", "path_arg", "pre", "suf")},
+                         for n in ("name", "nargs", "name_id", "kinds", "path_arg")},
             "name_len": name_len,
-            # char pre[6][N], char suf[6][M], suf last: no padding in either
-            "pre_max": (ffi.offsetof("syscall_log_spec", "suf")
-                        - ffi.offsetof("syscall_log_spec", "pre")) // 6,
-            "suf_max": (ffi.sizeof("syscall_log_spec")
-                        - ffi.offsetof("syscall_log_spec", "suf")) // 6,
             "e": e,
-            "conv": self.panda.arch.call_conventions["syscall"],
+            "ring_op": getattr(hop, "HYPER_OP_LOG_RING_CONFIG", None),
+            "delivery": "delivery" in hook_t.fields,
+            "subscription_id": "subscription_id" in hook_t.fields and "subscription_id" in ev_t.fields,
+            "exec_event": "exec_event" in hook_t.fields and "delivery" in hook_t.fields,
         }
 
-    def _row_event(self, cpu: int) -> bool:
+    # ---- log records and the log ring ----
+
+    def configure_log_ring(self, **cfg) -> None:
         """
-        Fast path for an event whose hook has a guest-built row: decode the
-        event and the row straight from guest kernel memory and hand them to
-        the row logger, without the portal generator, pt_regs or the
-        prototype lookup. Returns False (nothing done) for anything else,
-        which then takes the normal path.
+        How read_only log_row hooks' records reach the host (before the first
+        such hook fires): ``mode`` ``"host"`` (default: the host reads the
+        guest's per-CPU rings), ``"guest"`` (the guest triggers physical
+        drains via synchronous doorbells) or ``"off"`` (one hypercall per record);
+        ``size`` (bytes per CPU), ``doorbell_pct``, ``timer_ms`` (host timer
+        in host mode, guest timer in guest mode), ``test_flags``, ``tick_us``,
+        ``track_seqs`` (tests: keep every seq). ``delivery`` sets the minimum
+        delivery for subsequently registered syscall record hooks, independently
+        of the transport: ring (default), ring+flush or sync.
         """
-        self._ev_raw = None
+        if cfg.get("delivery") is not None:
+            resolve_delivery("syscall", cfg["delivery"])
+        self._ring_cfg.update({k: v for k, v in cfg.items() if v is not None})
+
+    @property
+    def log_ring(self):
+        if self._snapshot_enabled:
+            raise RuntimeError("Buffered log transport is unavailable during VM snapshot runs")
+        if self._ring is None:
+            from apis.log_ring import LogRing, REC_SYSCALL
+            from pengutils.events import LogDrop
+
+            # Resolve the DB now, not during a timer drain or shutdown. Guest
+            # counters cover every record type on the CPU, not a single table.
+            db = plugins.DB
+
+            def on_drops(cpu: int, count: int) -> None:
+                db.add_event(LogDrop, {"procname": "[log ring]", "proc_id": 0, "source": "log_ring",
+                                       "cpu": cpu, "count": count})
+
+            self._ring = LogRing(self.panda, self.logger, plugins.mem.endian_format)
+            self._ring.on_drops = on_drops
+            self._ring.consumers[REC_SYSCALL] = self._on_syscall_records
+            if self._ring_cfg.get("track_seqs"):
+                self._ring.seqs = []
+            plugins.hypercall.hypercall(iconsts.IGLOO_HYP_LOG_RECORDS)(
+                self._ring.on_records_hypercall)
+            plugins.hypercall.hypercall(iconsts.IGLOO_HYP_RING_DOORBELL)(
+                self._on_ring_doorbell)
+        return self._ring
+
+    def _on_ring_doorbell(self, cpu: int) -> None:
+        reason = self.panda.arch.get_arg(cpu, 2, convention="syscall")
+        why = {1: "watermark", 2: "panic", 3: "reboot", 4: "exit", 5: "guest_timer", 6: "flush"}.get(reason, f"r{reason}")
+        self._ring.drain(why)
+
+    def _ring_pre_dispatch(self, cpu, nr) -> None:
+        """Deliver all visible predecessors before an ordinary live handler."""
+        self._ring.drain_live()
+
+    def _send_ring_config(self) -> Iterator:
+        """Enable the ring (once, from the first spec's portal call)."""
+        if self._ring_sent:
+            return
+        self._ring_sent = True
+        from apis.log_ring import MODES, CFG_FMT
         lay = self._row_layout
-        conv = lay["conv"]
-        get_reg = self.panda.arch.get_reg
-        # A nonzero op is the guest's reply on a call already in flight.
-        if get_reg(cpu, conv[4]) != 0:
-            return False
-        arg = self.panda.arch.get_arg(cpu, 1, convention="syscall")
-        mem = plugins.mem
+        cfg = self._ring_cfg
+        mode = MODES[cfg.get("mode", "host")]
+        ring = self.log_ring
+        if lay["ring_op"] is None:
+            mode = 0
+        if mode == 0:
+            return
+        e = lay["e"]
+        fmt = struct.Struct(e + CFG_FMT)
+        data = fmt.pack(mode, int(cfg.get("size", 0)), int(cfg.get("doorbell_pct", 0)),
+                        int(cfg.get("timer_ms", 0)) if mode == MODES["guest"] else int(cfg.get("guest_timer_ms", 0)),
+                        int(cfg.get("test_flags", 0)), int(cfg.get("tick_us", 0)),
+                        0, 0, 0, 0, 0, 0)
+        reply = yield PortalCmd(lay["ring_op"], size=len(data), data=data)
+        if not reply or len(reply) < fmt.size:
+            self.logger.error("log ring: the guest refused the config; one exit per record")
+            return
+        (_m, _s, _d, _t, _f, _u, ncpus, stride, ctl_pa, _ctl_va, size, _p) = fmt.unpack_from(reply)
+        if _m != mode:
+            raise ValueError(f"log ring protocol mismatch: requested mode {mode}, received {_m}")
+        ring.configured(mode, ncpus, stride, ctl_pa, size)
+        self.logger.info(f"log ring: mode {cfg.get('mode')}, {ncpus} CPUs x {size} bytes at {ctl_pa:#x}")
+        plugins.hypercall.add_pre_dispatch(
+            self._ring_pre_dispatch,
+            skip=(iconsts.IGLOO_HYP_RING_DOORBELL, iconsts.IGLOO_HYP_LOG_RECORDS,
+                  iconsts.IGLOO_HYP_SYSCALL_ENTER, iconsts.IGLOO_HYP_SYSCALL_RETURN))
+        ring.start_timer(_t if mode == MODES["guest"] else int(cfg.get("timer_ms", 50)))
+        # Optional prompt streams stay live until the ring is fully mapped.
+        observe = getattr(hop, "HYPER_OP_LOG_RING_OBSERVE", None)
+        if observe is not None:
+            from apis.prompt_events import install_observers
+            yield from install_observers(plugins, ring, observe, PortalCmd)
+
+    def log_ring_final_drain(self) -> None:
+        if self._ring is not None:
+            self._ring.final_drain()
+
+    drain_before_unload = log_ring_final_drain
+
+    def _piggyback_record(self, cpu, sce, config) -> tuple[bool, Optional[int]]:
+        """Return (handled, seq to mark after the live verification callback)."""
+        from apis.log_ring import RING_MODES, parse_records
+        ring = self.log_ring
+        fast = config.get("log_row_fast", True)
+        if not fast and ring.mode not in RING_MODES:
+            return False, None
+        ptr = sce.log_row
         try:
-            raw = mem.read_bytes_panda(cpu, arg, lay["size"])
+            raw = plugins.mem.read_bytes_panda(cpu, getattr(ptr, "address", ptr), sce.log_row_len)
         except ValueError:
-            return False
-        v = lay["ev"].unpack_from(raw)
-        idx = lay["idx"]
-        # An event passed on to the normal path takes this read with it
-        # (_syscall_event), rather than being read again.
-        self._ev_raw = (cpu, arg, raw)
-        rl = self._row_fast.get(v[idx["hook"]])
-        if rl is None or v[idx["log_row_status"]] != lay["ok"]:
-            return False
-        info = self._row_info.get(v[idx["syscall_name"]].split(b"\0", 1)[0])
-        if info is None:
-            return False
-        try:
-            row = mem.read_bytes_panda(cpu, v[idx["log_row"]], v[idx["log_row_len"]])
-        except ValueError:
-            return False
-        a = idx["args"]
-        # A row the logger can't use (it returns False, or raises) goes to the
-        # hook function like any event without a row, rather than being lost.
-        # LOG_ROW_ALSO_HOOK: the logger took the row and wants the hook
-        # function to run as well (verification); the event read goes with it.
-        ident = (v[idx["tgid"]], v[idx["pid"]], v[idx["time_ns"]], v[idx["comm"]])
-        try:
-            used = rl.log_row(info, v[a:a + 6], v[idx["retval"]], row, ident)
-        except Exception as e:
-            used = False
-            self._row_declined(info, f"log_row failed: {e!r}")
-        else:
-            if used is False:
-                self._row_declined(info, "row declined")
-        if used is False or used == LOG_ROW_ALSO_HOOK:
-            return False
-        self._ev_raw = None
-        portal = plugins.portal
-        if portal._pending_interrupts:
-            portal._portal_set_interrupt()
-        return True
+            return False, None  # slow callback; normal merge timeout covers the gap
+        records = parse_records(raw)
+        if len(records) != 1:
+            return False, None
+        seq = records[0].seq
+        host = ring.mode in RING_MODES
+        with ring.lock:
+            if host:
+                ring.before_sync_locked(seq, verifying=not fast)
+            if not fast:
+                return False, seq
+            # note_sync tracks the seq itself; ring.deliver would double count.
+            self._on_syscall_records(records)
+        if host:
+            ring.note_sync(seq)
+        return True, None
+
+    def _on_syscall_records(self, recs) -> None:
+        from apis.log_ring import decode_syscall
+        loggers = self._row_loggers
+        infos = self._row_info_by_id
+        for r in recs:
+            try:
+                hook, ret, name_id, flags, args, blobs = decode_syscall(r)
+                rl = loggers.get(hook)
+                info = infos.get(name_id)
+                if isinstance(rl, _Observation) and info is not None:
+                    phase = "enter" if flags & 1 else "return"  # IGLOO_REC_F_ENTER
+                    nargs = info.nargs if isinstance(info, SyscallPrototype) else len(info[1])
+                    if phase != rl.phase or len(args) != nargs:
+                        raise ValueError(f"expected {rl.phase}/{nargs} args, got {phase}/{len(args)}")
+            except (struct.error, ValueError) as e:
+                if getattr(self, "_ring", None) is not None:
+                    self._ring.stats["syscall_bad"] += 1
+                self._row_declined(None, f"malformed syscall seq {r.seq}: {e}")
+                continue
+            if rl is None and 0 < hook <= self._last_subscription_id:
+                self._row_cancelled_count += 1
+                self._ring.stats["cancelled"] = self._row_cancelled_count
+                self._row_declined(info, f"cancelled record for retired subscription {hook:#x}")
+                continue
+            if rl is None or info is None:
+                self._row_declined(info, f"record for unknown hook {hook:#x} / name {name_id}")
+                continue
+            try:
+                if isinstance(rl, _Observation):
+                    name = info.name if isinstance(info, SyscallPrototype) else info[0]
+                    self._deliver_snapshot(rl.entry, rl.phase, name, args, ret, r.tgid, r.tid, r.time_ns, r.seq)
+                    continue
+                if isinstance(info, SyscallPrototype):
+                    # Observer installed this name first. Build logger metadata
+                    # lazily, including when the logger was enabled later.
+                    infos[name_id] = info = rl.log_row_info(info)
+                if rl.log_record(info, r, ret, flags, args, blobs) is False:
+                    self._row_declined(info, "record declined")
+            except Exception as e:
+                self._row_declined(info, f"log_record failed: {e!r}")
 
     def _row_declined(self, info: Any, why: str) -> None:
-        """Count a guest row that went to the host path; warn once per name."""
+        """Count a record that was not logged; warn once per name."""
         self._row_declined_count += 1
         key = info[0] if isinstance(info, tuple) and info else repr(info)
         if key not in self._row_declined_names:
             self._row_declined_names.add(key)
-            self.logger.warning(f"guest row for {key}: {why}; using the host path")
+            self.logger.warning(f"log record for {key}: {why}")
 
     def _send_row_spec(self, sce: Any, proto: Any, rl: Any) -> Iterator:
-        """Send the row logger's spec for this event's syscall name (once;
-        a second time if the first was refused). A name whose spec the guest
-        refuses (WRITE_FAIL) keeps the host path, with a warning."""
+        """Send the row logger's spec for this event's syscall name (once)."""
         name = bytes(sce.syscall_name).split(b"\0", 1)[0]
-        if name in self._row_info or self._row_spec_tries[name] >= 2:
+        if name in self._row_name_id or self._row_spec_tries[name] >= 2:
             return
         self._row_spec_tries[name] += 1
+        yield from self._send_ring_config()
         lay = self._row_layout
         spec = rl.log_row_spec(proto)
         kinds = lay["kinds"]
         buf = bytearray(lay["spec_size"])
         off = lay["spec_off"]
         e = lay["e"]
+        # Refused specs leave holes; never reuse an in-flight name's ID.
+        name_id = self._next_row_name_id
+        self._next_row_name_id += 1
         buf[off["name"]:off["name"] + len(name)] = name[:lay["name_len"]]
         if spec is None:
-            spec = [("SYSCALL_LOG_UNSUPPORTED", "", "")]
+            spec = [("SYSCALL_LOG_UNSUPPORTED",)]
         struct.pack_into(e + "I", buf, off["nargs"], len(spec))
-        for i, (kind, pre, suf, *rest) in enumerate(spec[:6]):
-            pre_b, suf_b = pre.encode("latin-1"), suf.encode("latin-1")
-            if len(pre_b) >= lay["pre_max"] or len(suf_b) >= lay["suf_max"]:
-                kind, pre_b, suf_b = "SYSCALL_LOG_UNSUPPORTED", b"", b""
+        struct.pack_into(e + "I", buf, off["name_id"], name_id)
+        for i, (kind, *rest) in enumerate(spec[:6]):
             struct.pack_into(e + "I", buf, off["kinds"] + 4 * i, kinds[kind])
             struct.pack_into(e + "i", buf, off["path_arg"] + 4 * i, rest[0] if rest else -1)
-            p = off["pre"] + i * lay["pre_max"]
-            buf[p:p + len(pre_b)] = pre_b
-            p = off["suf"] + i * lay["suf_max"]
-            buf[p:p + len(suf_b)] = suf_b
+        # the info first: a record can arrive as soon as the spec is in
+        self._row_info_by_id[name_id] = rl.log_row_info(proto)
         # The portal sends a WRITE_OK/WRITE_FAIL reply to this op as True/False.
         ok = yield PortalCmd(hop.HYPER_OP_SYSCALL_LOG_SPEC, size=len(buf), data=bytes(buf))
         if ok is not True:
+            del self._row_info_by_id[name_id]
             if name not in self._row_spec_rejected:
                 self._row_spec_rejected.add(name)
                 self.logger.warning(
                     f"the guest refused the log row spec for {name.decode('latin-1')!r}; "
                     "its rows are built on the host")
             return
-        self._row_info[name] = rl.log_row_info(proto)
+        self._row_name_id[name] = name_id
 
     def _syscall_event(self, cpu: int, is_enter: Optional[bool] = None) -> Any:
         """
@@ -1069,76 +1224,93 @@ class Syscalls(Plugin):
         """
         arg = self.panda.arch.get_arg(cpu, 1, convention="syscall")
 
-        # 1. Get Event Object (No bytes serialization yet), reusing the fast
-        # path's read of this same event when it passed the event on
-        pre, self._ev_raw = self._ev_raw, None
-        if pre is not None and pre[0] == cpu and pre[1] == arg:
-            sce = SyscallEvent(plugins.kffi.ffi.from_buffer(
-                "syscall_event", bytearray(pre[2]), address=arg))
-        else:
-            sce = SyscallEvent(plugins.kffi.read_type_panda(cpu, arg, "syscall_event"))
+        # 1. Get Event Object (No bytes serialization yet)
+        sce = SyscallEvent(plugins.kffi.read_type_panda(cpu, arg, "syscall_event"))
+        # Classify here rather than reading the event twice in pre-dispatch.
+        # Piggybacks drain only up to their own sequence in before_sync_locked.
+        status = getattr(sce, "log_row_status", None) if self._row_loggers else None
+        if self._ring is not None and (status is None or status != self._row_layout["ok"]):
+            self._ring.drain_live()
         hook_ptr = sce.hook.address
-        if hook_ptr not in self._hooks:
-            return
+        with self._hook_lock:
+            entry = self._hooks.get(hook_ptr)
+            if entry is None:
+                return
+            config = self._hook_info[hook_ptr]
+            # A live fallback can have been captured before RCU retirement.
+            if "subscription_id" in config and sce.subscription_id != config["subscription_id"]:
+                return
+            on_all, f, is_method, read_only = entry[:4]
+            proto = self._get_proto(cpu, sce, on_all)
 
-        # 2. Unpack Hook Data including read_only flag
-        # _hooks now stores (on_all, handle, is_method, read_only, original_func)
-        entry = self._hooks[hook_ptr]
-        on_all, f, is_method, read_only = entry[0], entry[1], entry[2], entry[3]
-
-        # 1. ZERO-COPY UPGRADE
-        original = None
-        if not read_only:
-            original = bytes(sce)
-
-        # 4. Get Prototype (Optimized with Caching)
-        proto = self._get_proto(cpu, sce, on_all)
-
-        if self._row_loggers:
-            rl = self._row_loggers.get(hook_ptr)
-            if rl is not None and sce.log_row_status == self._row_layout["nospec"]:
+        original = None if read_only else bytes(sce)
+        verify_seq = None
+        if status is not None:
+            rl = config.get("log_row")
+            if rl is not None and status == self._row_layout["nospec"]:
                 yield from self._send_row_spec(sce, proto, rl)
+            elif rl is not None and status == self._row_layout["ok"]:
+                handled, verify_seq = self._piggyback_record(cpu, sce, config)
+                if handled:
+                    return
+                if verify_seq is None:  # unreadable piggyback, live fallback
+                    self._ring.drain_live()
 
-        pt_regs_raw = yield from plugins.kffi.read_type(sce.regs.address, "pt_regs")
-        pt_regs = get_pt_regs_wrapper(self.panda, pt_regs_raw)
-
-        if on_all or proto is None or sce.argc == 0:
-            args = (pt_regs, proto, sce)
-        else:
-            sysargs = [sce.args[i] for i in range(sce.argc)]
-            args = (pt_regs, proto, sce, *sysargs)
-
-        # Fast path: already bound or standard function
-        if not is_method:
-            result = f(*args)
-        else:
-            # Slow path: resolve, bind, cache
-            fn_to_call = self._resolve_syscall_callback(f, is_method, hook_ptr)
-            if fn_to_call:
-                result = fn_to_call(*args)
-            else:
+        # Verification writes the row in the live callback, which can yield.
+        # Do not release a waiting suffix before that callback has finished.
+        try:
+            observer = config.get("observer") if read_only else None
+            if observer is not None:
+                # NOSPEC, unsupported/oversize row, or an older driver. Never
+                # expose the live event or read registers for an observation.
+                values = tuple(sce.args[i] for i in range(min(proto.nargs, 6)))
+                self._deliver_snapshot(entry, observer.phase, proto.name, values, sce.retval,
+                                       getattr(sce, "tgid", sce.pid), sce.pid, getattr(sce, "time_ns", 0), None)
                 return
 
-        if isinstance(result, Iterator):
-            result = yield from result
+            pt_regs_raw = yield from plugins.kffi.read_type(sce.regs.address, "pt_regs")
+            pt_regs = get_pt_regs_wrapper(self.panda, pt_regs_raw)
 
-        # 5. Write Back (Skipped if read_only)
-        if not read_only:
-            new = bytes(sce)
-            if original != new:
-                if getattr(self.panda, "direct_syscall_event_writeback", False):
-                    try:
-                        plugins.mem.write_bytes_panda(
-                            cpu, arg & plugins.mem.addr_mask, new)
-                    except ValueError:
-                        # Direct write failed (e.g. page not resident); fall
-                        # back to the guest-mediated portal write so the
-                        # syscall modification is not silently dropped.
-                        yield from plugins.mem.write_bytes(arg, new)
+            if on_all or proto is None or sce.argc == 0:
+                args = (pt_regs, proto, sce)
+            else:
+                sysargs = [sce.args[i] for i in range(sce.argc)]
+                args = (pt_regs, proto, sce, *sysargs)
+
+            # Fast path: already bound or standard function
+            if not is_method:
+                result = f(*args)
+            else:
+                # Slow path: resolve, bind, cache
+                fn_to_call = self._resolve_syscall_callback(f, is_method, hook_ptr, entry)
+                if fn_to_call:
+                    result = fn_to_call(*args)
                 else:
-                    yield from plugins.mem.write_bytes(arg, new)
+                    return
 
-        return result
+            if isinstance(result, Iterator):
+                result = yield from result
+
+            # 5. Write Back (Skipped if read_only)
+            if not read_only:
+                new = bytes(sce)
+                if original != new:
+                    if getattr(self.panda, "direct_syscall_event_writeback", False):
+                        try:
+                            plugins.mem.write_bytes_panda(
+                                cpu, arg & plugins.mem.addr_mask, new)
+                        except ValueError:
+                            # Direct write failed (e.g. page not resident); fall
+                            # back to the guest-mediated portal write so the
+                            # syscall modification is not silently dropped.
+                            yield from plugins.mem.write_bytes(arg, new)
+                    else:
+                        yield from plugins.mem.write_bytes(arg, new)
+
+            return result
+        finally:
+            if verify_seq is not None:
+                self.log_ring.note_sync(verify_seq)
 
     def _register_syscall_hook(
             self, hook_config: Dict[str, Any]) -> Iterator[int]:
@@ -1249,8 +1421,36 @@ class Syscalls(Plugin):
             "arg_filters": arg_filters_init,
             "retval_filter": (yield from _parse_filter(hook_config.get("retval_filter", None)))
         }
+        if hook_config.get("exec_event"):
+            # Resolve after plugin loading, independently of syscall logging.
+            # Leave the original mutating callback installed for fallback.
+            source = plugins.Execs
+            capable = self.log_rows_supported() and self._row_layout.get("exec_event")
+            mode = source.lock_delivery(bool(capable))
+            if mode != "sync":
+                from apis.log_ring import REC_EXEC
+                self.log_ring.consumers[REC_EXEC] = source.on_records
+                yield from self._send_ring_config()
+                init_data.update(exec_event=True, delivery=_DELIVERY[mode])
+        # A live or exec fallback can be delayed past RCU retirement too.
+        if self._subscription_ids_supported():
+            with self._hook_lock:
+                if self._last_subscription_id >= (1 << 64) - 1:
+                    raise OverflowError("syscall subscription IDs exhausted")
+                self._last_subscription_id += 1
+                init_data["subscription_id"] = hook_config["subscription_id"] = self._last_subscription_id
         if hook_config.get("log_row") is not None:
             init_data["log_row"] = True
+            fast = bool(hook_config.get("read_only")) and hook_config.get("log_row_fast", True)
+            mode = resolve_delivery("syscall", self._ring_cfg.get("delivery"),
+                                    hook_config.get("delivery"), intervention=not fast)
+            if self._row_layout.get("delivery"):
+                init_data["delivery"] = _DELIVERY[mode]
+            elif mode != "ring":
+                # v1 has no per-hook policy. Ask for a synchronous piggyback
+                # instead, without disabling batching for unrelated hooks.
+                fast = False
+            init_data["read_only"] = fast
 
         # 4. Allocate and initialize in one call!
         sch = plugins.kffi.new("struct syscall_hook", init_data)
@@ -1259,8 +1459,43 @@ class Syscalls(Plugin):
         as_bytes = bytes(sch)
         # Send to kernel via portal
         result = yield PortalCmd(hop.HYPER_OP_REGISTER_SYSCALL_HOOK, size=len(as_bytes), data=as_bytes)
-        self._hook_info[result] = hook_config
         return result
+
+    def _deliver_snapshot(self, entry, phase, name, args, ret, tgid, tid, time_ns, seq):
+        _, callback, is_method, _, _ = entry
+        if is_method:
+            callback = self._resolve_syscall_callback(callback, True)
+            if callback is None:
+                return
+        sign = 1 << (self.panda.bits - 1)
+        mask = 2 * sign - 1
+        retval = ((int(ret) & mask) ^ sign) - sign if phase == "return" else None
+        callback(SyscallSnapshot(name, phase, tuple(int(v) & mask for v in args), retval,
+                                 int(tgid), int(tid), int(time_ns), seq))
+
+    def observe(
+        self, name: str, *, timely: bool = True, phase: str = "enter",
+        comm_filter: Optional[str] = None, arg_filters: Optional[List[Any]] = None,
+        pid_filter: Optional[int] = None, retval_filter: Optional[Union[ValueFilter, str, int]] = None,
+        enabled: bool = True, scope_filter: Optional[bool] = None,
+    ) -> Callable:
+        """Call a plain (non-generator) callback with one immutable SyscallSnapshot.
+
+        Use a syscall name or ``*``. Timely requests immediate notification,
+        not a synchronous intervention; False allows batching. Live fallbacks
+        have no sequence number and may precede earlier batched records.
+        """
+        if phase not in ("enter", "return"):
+            raise ValueError("phase must be 'enter' or 'return'")
+        if not isinstance(name, str) or not name or name.startswith("on_"):
+            raise ValueError("expected a syscall name or '*'")
+        return self.syscall(
+            f"on_all_sys_{phase}" if name == "*" else name,
+            on_enter=phase == "enter", on_return=phase == "return", read_only=True,
+            log_row=_Observation(phase), delivery=observation_delivery(timely),
+            comm_filter=comm_filter, arg_filters=arg_filters, pid_filter=pid_filter,
+            retval_filter=retval_filter, enabled=enabled, scope_filter=scope_filter,
+        )
 
     def syscall(
         self,
@@ -1275,7 +1510,9 @@ class Syscalls(Plugin):
         read_only: bool = False,
         scope_filter: Optional[bool] = None,
         log_row: Any = None,
-        log_row_fast: bool = True
+        log_row_fast: bool = True,
+        delivery: Optional[str] = None,
+        _exec_event: bool = False,
     ) -> Callable:
         """
         Decorator for registering syscall callbacks.
@@ -1306,30 +1543,34 @@ class Syscalls(Plugin):
             only). Set False for hooks that must also fire for Penguin's own
             infrastructure (e.g. the portal transport).
         log_row : object, optional
-            A row logger: have the guest build this hook's log row (see
-            ``log_rows_supported()``; ignored when it is False). It provides
-            ``log_row_spec(proto)``, a list of ``(kind, prefix, suffix)`` per
-            argument (kind a ``syscall_log_kind`` name; ``SYSCALL_LOG_DFD``
-            adds a fourth item, its path argument's index or -1) or None to render
-            nothing in the guest; ``log_row_info(proto)``, kept per syscall
-            name; and ``log_row(info, args, retval, row, ident)``, called
-            instead of ``func`` for an event that carries a row (``ident`` is
-            the event's ``(tgid, pid, time_ns, comm)``); it returns False (or
-            raises) to have ``func`` handle that event instead, or
-            ``LOG_ROW_ALSO_HOOK`` to have ``func`` run for it as well (for
-            checking the row against ``func``'s output). ``func`` still
-            runs for the rest (first event of a name, rows the guest could
-            not build).
-            Requires ``read_only``.
+            Optional read-only logging optimization. Legacy loggers supplying
+            ``log_row_spec(proto)`` tuples of ``(kind, prefix, suffix[, path_arg])``
+            and ``log_row(info, args, retval, row, ident)`` require guest-rendered
+            bytes. Structured drivers don't produce those rows, so these hooks
+            always run ``func`` live, just as on an unsupported driver.
+
+            Internal structured consumers explicitly set ``structured_rows = True``.
+            Their specs contain ``(kind,)`` or ``(kind, path_arg)`` and they
+            implement ``log_row_info(proto)`` and ``log_record(info, record,
+            retval, flags, args, blobs)``. Deferred records cannot fall back to
+            a live callback after dispatch.
         log_row_fast : bool
             False sends every event to ``func`` even when it carries a row
-            (``sce.log_row``), without calling ``log_row``.
+            (``sce.log_row``); for checking rows against ``func``'s output.
+        delivery : str, optional
+            Minimum for read-only log records: ``ring`` (default), ``ring+flush``
+            (notify on commit; still subject to ring drops and merge ordering),
+            or ``sync`` (deliver directly before the guest continues). The
+            strongest matching record hook wins on policy-capable drivers.
+            Regular callbacks and verification always stay synchronous.
 
         Returns
         -------
         Callable
             Decorator function.
         """
+        resolve_delivery("syscall", delivery)
+
         def decorator(func):
             # Parse pattern if provided in the hsyscall format
             syscall_name = ""
@@ -1417,6 +1658,7 @@ class Syscalls(Plugin):
                 "arg_filters": arg_filters,  # Now supports complex filtering
                 "enabled": enabled,
                 "callback": func,
+                "exec_event": _exec_event,
                 "decorator": decorator,
                 "pid_filter": pid_filter,
                 "retval_filter": retval_filter,  # Now supports complex filtering
@@ -1426,9 +1668,19 @@ class Syscalls(Plugin):
                 # set False on hooks that must also run for Penguin infrastructure.
                 "scope_filter": scope_filter,
             }
-            if log_row is not None and read_only and self.log_rows_supported():
+            if isinstance(log_row, _Observation):
+                validate_observer(func, "syscall")
+                hook_config["observer"] = log_row
+                if getattr(func, "__self__", None) is not None:
+                    hook_config["is_method"] = False  # already bound
+            # A legacy formatted row is not a structured record: its string
+            # prefixes would be mistaken for path indices in _send_row_spec.
+            if read_only and getattr(log_row, "structured_rows", False) is True and self.log_rows_supported():
                 hook_config["log_row"] = log_row
                 hook_config["log_row_fast"] = log_row_fast
+                hook_config["delivery"] = delivery
+                hook_config["read_only"] = True
+                self.log_ring  # register the record hypercalls now
 
             # Create a unique wrapper handle for this registration
             @functools.wraps(func)
@@ -1439,16 +1691,13 @@ class Syscalls(Plugin):
             wrapper._original_func = func
 
             # Add to pending hooks and queue interrupt
-            self._pending_hooks.append((hook_config, wrapper))
+            with self._hook_lock:
+                self._registering[wrapper] = hook_config
+                self._pending_hooks.append((hook_config, wrapper))
             plugins.portal.queue_interrupt("syscalls")
             return wrapper
 
         return decorator
-
-    def _queue_unregister(self, hook_ptr: int):
-        """Helper to queue unregister command"""
-        self._pending_hooks.append(('unregister', hook_ptr))
-        plugins.portal.queue_interrupt("syscalls")
 
     def _cleanup_hook_maps(self, hook_ptr: int):
         """Clean up local maps for a specific hook pointer"""
@@ -1457,15 +1706,19 @@ class Syscalls(Plugin):
 
         # Unpack tuple (on_all, handle, is_method, read_only, original_func)
         entry = self._hooks[hook_ptr]
-        handle = entry[1]
         original_func = entry[4]
 
-        self._row_loggers.pop(hook_ptr, None)
-        self._row_fast.pop(hook_ptr, None)
+        # Cannot synchronously drain a guest-owned ring or a batch already
+        # being delivered (unregister can run inside its callback). Cancel
+        # unclaimed records; a callback already claimed may finish.
+        config = self._hook_info.pop(hook_ptr)
+        if "subscription_id" in config:
+            self._row_loggers.pop(config["subscription_id"], None)
+        self._hook_proto_cache.pop(hook_ptr, None)
 
         # 1. Remove from handle map
-        if handle in self._handle_to_hook_ptr:
-            del self._handle_to_hook_ptr[handle]
+        # Resolution may have replaced the wrapper in _hooks with a bound method.
+        self._handle_to_hook_ptr.pop(config["handle"], None)
 
         # 2. Remove from func map list
         if original_func in self._func_to_hook_ptrs:
@@ -1486,11 +1739,12 @@ class Syscalls(Plugin):
         del self._hooks[hook_ptr]
 
         # Queue the kernel unregistration
-        self._queue_unregister(hook_ptr)
+        self._pending_hooks.append(('unregister', hook_ptr))
 
     def unregister(self, target: Any) -> None:
         """
-        Unregister syscall hook(s).
+        Unregister syscall hook(s). A callback already claimed may finish;
+        pending records are cancelled and counted when consumed.
 
         Can accept:
         1. A specific handle returned by syscall() (unregisters only that hook).
@@ -1502,7 +1756,25 @@ class Syscalls(Plugin):
         target : callable or str
             The handle, function, or name to unregister.
         """
+        with self._hook_lock:
+            queued = self._unregister_locked(target)
+        if queued:
+            plugins.portal.queue_interrupt("syscalls")
+
+    def _unregister_locked(self, target):
         targets_found = []
+        if callable(target) and target in self._registering:
+            del self._registering[target]
+            return
+
+        cancelled = False
+        if not (callable(target) and target in self._handle_to_hook_ptr):
+            for handle, config in list(self._registering.items()):
+                func = config["callback"]
+                if ((isinstance(target, str) and target == getattr(func, "__name__", None))
+                        or (callable(target) and (target == func or getattr(target, "__func__", None) is func))):
+                    del self._registering[handle]
+                    cancelled = True
 
         # Case 1: Specific Handle (Result of decorator)
         if callable(target) and target in self._handle_to_hook_ptr:
@@ -1520,7 +1792,7 @@ class Syscalls(Plugin):
         elif isinstance(target, str) and target in self._name_to_hook_ptrs:
             targets_found.extend(self._name_to_hook_ptrs[target])
 
-        if not targets_found:
+        if not targets_found and not cancelled:
             self.logger.warning(
                 f"Could not find hook to unregister for {target}")
             return
@@ -1528,3 +1800,4 @@ class Syscalls(Plugin):
         # Unregister all found matches
         for ptr in targets_found:
             self._cleanup_hook_maps(ptr)
+        return bool(targets_found)

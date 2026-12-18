@@ -15,4 +15,14 @@ These APIs are designed to be used as plugins, enabling advanced instrumentation
 
 ---
 """
-from .net import Netdev
+
+__all__ = ["Netdev"]
+
+
+def __getattr__(name):
+    # Importing standalone subscription helpers must not initialize runtime
+    # plugins (net needs the guest's hypercall constants).
+    if name == "Netdev":
+        from .net import Netdev
+        return Netdev
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

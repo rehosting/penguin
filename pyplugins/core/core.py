@@ -44,7 +44,6 @@ import logging
 import os
 import signal
 import threading
-import time
 from penguin import Plugin, yaml, plugins, common
 from penguin.common import EMULATION_STOP, END_REASON_FILE, SIGUSR1_DEPRECATED
 from penguin.defaults import vnc_password
@@ -112,7 +111,6 @@ class Core(Plugin):
         self.outdir = self.get_arg("outdir")
         self._graceful_lock = threading.Lock()
         self._graceful_started = False
-        self._end_reason = None
         self.pending_procname = None
         self.pending_sin_addr = None
 
@@ -290,21 +288,8 @@ class Core(Plugin):
             timeout (int): Timeout in seconds before shutdown.
             shutdown_event (threading.Event): Event to signal early shutdown.
         """
-        wait_time = 0
-        while wait_time < timeout:
-            # Check if the event is set
-            if shutdown_event.is_set():
-                try:
-                    self.logger.warning(
-                        "Shutdown thread: Guest shutdown detected, exiting thread."
-                    )
-                except OSError:
-                    pass  # Can't print but it's not important
-                return
-
-            # Sleep briefly
-            time.sleep(1)
-            wait_time += 1
+        if shutdown_event.wait(timeout):
+            return
 
         try:
             self.logger.warning(
@@ -314,19 +299,12 @@ class Core(Plugin):
             # During shutdown, stdout might be closed!
             pass
 
-        if not (EMULATION_STOP.requested or getattr(plugins, "shutdown_requested_by", None)):
-            # Unless the run was already ending. Read by uninit(), which writes it.
-            self._end_reason = "timeout"
-
-        # Unload all plugins explicitly before ending analysis to ensure our
-        # uninit methods are called. End the run whatever happens in them, and
-        # mark it as run only after they have written their files.
-        try:
-            plugins.unload_all()
-            open(os.path.join(self.outdir, ".ran"), "w").close()
-            time.sleep(1)
-        finally:
-            self.panda.end_analysis()
+        # Only request a stop here. vCPUs can still publish and callbacks can
+        # still hold the ring lock. The main thread drains and unloads after
+        # stopping them; PandaRunner retains its hard backstop for a stuck VM.
+        # Don't wait on pending plugin work if its own stop is still pending.
+        reason = "plugin_request" if getattr(plugins, "shutdown_requested_by", None) else "timeout"
+        EMULATION_STOP.request(reason)
 
     def _start_signal_watcher(self) -> None:
         """
@@ -428,8 +406,6 @@ class Core(Plugin):
         """
         if getattr(self.panda, "_pending_exception", None) is not None:
             return "plugin_error"
-        if self._end_reason:
-            return self._end_reason
         if EMULATION_STOP.reason:
             return EMULATION_STOP.reason.lower()
         if getattr(plugins, "shutdown_requested_by", None):

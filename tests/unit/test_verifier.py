@@ -11,6 +11,8 @@ Driven through `load_pyplugin`; no PANDA and no guest.
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import pytest
+
 from penguin.testing import load_pyplugin
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -262,3 +264,30 @@ def test_concurrent_unload_all_still_gives_the_informed_verdict(tmp_path):
     tests, failures, cases = _suite(tmp_path)
     assert (tests, failures) == (1, 0)
     assert cases == {"health": False}
+
+
+@pytest.mark.parametrize(('status', 'console', 'passed'), [
+    ('PASS\n', '/tests/example.sh PASS', True),
+    ('PASS\n', '/tests/example.[] Kernel panic\nsh PASS', True),
+    ('FAIL\n', '/tests/example.sh FAIL', False),
+    ('FAIL\n', '/tests/example.sh PASS', False),
+    ('PASS\n', '/tests/example.sh FAIL', False),
+    ('PASS\nFAIL\n', '/tests/example.sh PASS', False),
+    ('', '/tests/example.sh PASS', False),
+    (None, '/tests/example.sh PASS', True),
+    (None, '/tests/example.[] Kernel panic\nsh PASS', False),
+    (None, 'exitcode=0x00000000', False),
+])
+def test_runner_completion(tmp_path, status, console, passed):
+    _condition_file(tmp_path, 'console.log', console)
+    if status is not None:
+        directory = tmp_path / 'shared/tests/example.sh'
+        directory.mkdir(parents=True)
+        (directory / 'status').write_text(status)
+    # Condition names need not match script names.
+    lp = _load(tmp_path, conditions={
+        'example+console': {'type': 'file_contains', 'file': 'console.log',
+                            'string': '/tests/example.sh PASS'},
+    })
+    lp.plugin.uninit()
+    assert _suite(tmp_path) == (1, int(not passed), {'example+console': not passed})

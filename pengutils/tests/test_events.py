@@ -61,24 +61,24 @@ def test_syscall_str_formats_hex_args_and_return():
 
 
 def test_syscall_identity_columns_roundtrip():
-    from sqlalchemy.orm import undefer_group
+    from sqlalchemy.orm import undefer, undefer_group
     sess = _session()
     sess.add(Syscall(procname="/bin/sh", proc_id=40, name="sys_read", retno=0,
-                     tid=41, time_ns=123456789, comm="sh"))
+                     tid=41, time_ns=123456789, seq=2**40, comm="sh"))
     sess.commit()
-    sc = sess.query(Syscall).options(undefer_group("ident")).one()
-    assert (sc.proc_id, sc.tid, sc.time_ns, sc.comm) == (40, 41, 123456789, "sh")
+    sc = sess.query(Syscall).options(undefer_group("ident"), undefer(Syscall.seq)).one()
+    assert (sc.proc_id, sc.tid, sc.time_ns, sc.seq, sc.comm) == (40, 41, 123456789, 2**40, "sh")
 
 
 def test_syscall_query_works_on_a_db_without_identity_columns(tmp_path):
-    """tid, time_ns and comm are deferred, so a plugins.db written before
+    """tid, time_ns, seq and comm are deferred, so a plugins.db written before
     they existed still reads (their values just load as None when asked)."""
     import sqlite3
     db = tmp_path / "old.db"
     engine = create_engine(f"sqlite:///{db}")
     Base.metadata.create_all(engine)
     with sqlite3.connect(db) as c:
-        for col in ("tid", "time_ns", "comm"):
+        for col in ("tid", "time_ns", "seq", "comm"):
             c.execute(f"ALTER TABLE syscall DROP COLUMN {col}")
         c.execute("INSERT INTO event (id, type, procname, proc_id) VALUES (1, 'syscall', 'p', 0)")
         c.execute("INSERT INTO syscall (id, name, retno) VALUES (1, 'sys_read', 3)")
@@ -86,3 +86,13 @@ def test_syscall_query_works_on_a_db_without_identity_columns(tmp_path):
         (sc,) = sess.query(Syscall).filter(Syscall.retno >= 0).all()
         assert (sc.name, sc.retno, sc.procname) == ("sys_read", 3, "p")
         assert [type(e) for e in sess.query(Event).all()] == [Syscall]
+
+
+def test_syscall_timestamp_without_seq():
+    from sqlalchemy import text
+    from sqlalchemy.orm import undefer_group
+    sess = _session()
+    sess.execute(text("ALTER TABLE syscall DROP COLUMN seq"))
+    sess.execute(text("INSERT INTO event (id, type, procname, proc_id) VALUES (1, 'syscall', 'p', 0)"))
+    sess.execute(text("INSERT INTO syscall (id, name, time_ns) VALUES (1, 'sys_read', 123)"))
+    assert sess.query(Syscall).options(undefer_group("ident")).one().time_ns == 123
