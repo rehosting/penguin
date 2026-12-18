@@ -9,6 +9,7 @@ registered one, it is free (owner 0) and the payload fits; otherwise the write
 is split like any other.
 """
 import struct
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -126,3 +127,26 @@ def test_other_oversized_commands_are_still_clamped(tmp_path, igloo_ko_isf):
     p._op_write_last = 0x7777
     assert _header_size(p, mem, hop.HYPER_OP_WRITE, 16384, None) == RSIZE
     assert _header_size(p, mem, 0x7777, 16384, b"x" * 16384) == RSIZE
+
+
+def test_outside_vcpu_interrupt_waits_for_live_portal_exit(tmp_path, igloo_ko_isf):
+    p, mem, _ = _load(tmp_path, igloo_ko_isf)
+    p.portal_interrupt = REGION
+    p._interrupt_lock = threading.Lock()
+    p._install_budget_max = 1
+    p._pending_interrupts = set()
+    p._interrupt_handlers = {'syscalls': lambda: iter(['undo'])}
+    p._get_cpu = lambda: object()  # cached single CPU is unsafe off-vCPU
+    p.panda.get_cpu = lambda: None
+    assert p.queue_interrupt('syscalls')
+    assert not mem.mem and p._pending_interrupts == {'syscalls'}
+    # Even a stale CPU on the final drain is not a live exit.
+    p.panda.get_cpu = lambda: object()
+    p.panda._current_ret_ptr = None
+    p._portal_set_interrupt()
+    assert not mem.mem
+    p.panda._current_ret_ptr = object()
+    p._portal_set_interrupt()  # wrap retries pending work before dispatch
+    assert mem.mem[REGION] == struct.pack('<Q', 1)
+    assert list(p._portal_interrupt(p.panda.get_cpu())) == ['undo']
+    assert not p._pending_interrupts and mem.mem[REGION] == bytes(8)

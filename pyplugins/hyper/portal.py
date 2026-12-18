@@ -42,6 +42,7 @@ from hyper.consts import HYPER_OP as hop
 from typing import Union, Callable, Optional, Any
 import struct
 import functools
+import threading
 
 CURRENT_PID_NUM = 0xffffffff
 
@@ -75,7 +76,7 @@ _EXPECTED_FAILURE_OPS = (
 
 # Requests whose WRITE_OK / WRITE_FAIL reply is sent into the handler as True /
 # False (every other request answered that way gets None).
-_WRITE_REPLY_OPS = ("WRITE", "SYSCALL_LOG_SPEC")
+_WRITE_REPLY_OPS = ("WRITE", "SYSCALL_LOG_SPEC", "LOG_RING_OBSERVE")
 
 # Requests whose data is a NUL-terminated name worth showing in the message.
 _NAMED_DATA_OPS = (
@@ -290,6 +291,7 @@ class Portal(Plugin):
         # asking for a refused op logs once.
         self._wouldblock_seen = set()
         # Generic interrupts mechanism
+        self._interrupt_lock = threading.Lock()
         self._interrupt_handlers = {}  # plugin_name -> handler_function
         self._pending_interrupts = set()  # Set of plugin names with pending work
 
@@ -338,9 +340,11 @@ class Portal(Plugin):
         **Yields:** None
         """
         # Process one item from each plugin that has pending interrupts
-        interrupts = self._pending_interrupts.copy()
-        self._pending_interrupts.clear()
+        # Clear first: a concurrent enqueue either joins this window or sets
+        # the flag for the next one. Never hold a lock during guest I/O.
         self._portal_clear_interrupt()
+        with self._interrupt_lock:
+            interrupts, self._pending_interrupts = self._pending_interrupts, set()
         # Refill the per-window install budget. Install handlers decrement it
         # via take_install_budget() and re-queue their remainder if it runs out.
         self._install_budget = self._install_budget_max
@@ -401,12 +405,11 @@ class Portal(Plugin):
                 f"No interrupt handler registered for {plugin_name}")
             return False
 
-        # Add plugin to pending set
-        if plugin_name not in self._pending_interrupts:
-            # Trigger an interrupt to process the item
-            self._portal_set_interrupt()
-
-        self._pending_interrupts.add(plugin_name)
+        with self._interrupt_lock:
+            if plugin_name in self._pending_interrupts:
+                return True
+            self._pending_interrupts.add(plugin_name)
+        self._portal_set_interrupt()
         return True
 
     def _cleanup_all_interrupts(self) -> None:
@@ -428,10 +431,17 @@ class Portal(Plugin):
         **Returns:** None
         """
         if self.portal_interrupt:
+            # Timer/final observers can queue work outside a vCPU exit. Do
+            # not use the single-CPU cache here: QEMU's callback CPU can be
+            # NULL, or stale after the return pointer has been cleared. The
+            # wrapper retries pending interrupts on the next portal exit.
+            cpu = self.panda.get_cpu()
+            if not cpu or not getattr(self.panda, "_current_ret_ptr", True):
+                return
             buf = struct.pack(f"{self.endian_format}Q", value)
             try:
                 plugins.mem.write_bytes_panda(
-                    self._get_cpu(), self.portal_interrupt, buf)
+                    cpu, self.portal_interrupt, buf)
             except ValueError as e:
                 # Failures are fine, we get them on the next portal interrupt
                 # as long as we've queued an interrupt

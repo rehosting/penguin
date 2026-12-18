@@ -21,6 +21,7 @@ Simply add this plugin by name to your config.
 The plugin extracts relevant fields and stores them in the database using the ``Exec`` event type.
 """
 
+from apis.exec_events import exec_observer
 from penguin import plugins, Plugin
 from pengutils.events import Exec
 
@@ -46,6 +47,7 @@ class ExecLog(Plugin):
         # Subscribe to exec_event published by execs plugin
         plugins.subscribe(plugins.Execs, "exec_event", self.on_exec_event)
 
+    @exec_observer
     def on_exec_event(self, event) -> None:
         """
         Callback for handling `exec_event` events.

@@ -1011,6 +1011,8 @@ class IGLOOPluginManager:
         self._work_lock = threading.Lock()
         # Guards the once-only uninit in unload().
         self._uninit_lock = threading.Lock()
+        self._drain_lock = threading.Lock()
+        self._drained = False
         self._pending_work: List[PendingWork] = []
         self._shutdown_thread: Optional[threading.Thread] = None
         #: Name of the plugin whose :meth:`request_shutdown` ends the run, if any.
@@ -1311,9 +1313,8 @@ class IGLOOPluginManager:
                 f"Unload expects a name of a loaded pyplugin or a Plugin instance. Got {pluginclass} with plugin list: {self.plugins}")
 
         # Call uninit method if it's present, at most once per plugin. A run
-        # reaches unload_all() from several places (the timeout thread or
-        # SIGUSR1 handler, PANDA's pre-shutdown callback, and the run loop's
-        # finally), and plugin uninit() is not written to run twice. Because
+        # reaches unload_all() from both the pre-shutdown callback and the
+        # run loop's finally. Plugin uninit() is not written to run twice. Because
         # only the first call counts, unload_all() orders plugins that read
         # other plugins' final output (unload_last) after everything else.
         #
@@ -1363,6 +1364,23 @@ class IGLOOPluginManager:
         by_load = sorted(self.plugins.values(), key=lambda p: p.load_time, reverse=True)
         ordered = ([p for p in by_load if not getattr(type(p), "unload_last", False)]
                    + [p for p in by_load if getattr(type(p), "unload_last", False)])
+        # Only the first caller drains, before any subscriber uninit. The run
+        # loop's finally can be *after* qemu_cleanup, when guest memory is no
+        # longer accessible. A concurrent or reentrant caller during a drain
+        # leaves teardown to the owner rather than waiting inside a callback.
+        if not self._drain_lock.acquire(blocking=False):
+            return
+        try:
+            if not self._drained:
+                for plugin in ordered:
+                    if callable(getattr(type(plugin), "drain_before_unload", None)):
+                        try:
+                            plugin.drain_before_unload()
+                        except Exception as e:
+                            self.logger.exception(f"{type(plugin).__name__} final drain failed: {e!r}")
+                self._drained = True
+        finally:
+            self._drain_lock.release()
         for plugin in ordered:
             try:
                 self.unload(plugin)
@@ -1448,15 +1466,7 @@ class IGLOOPluginManager:
         """
         if callback is None:
             def decorator(cb):
-                if plugin not in self.plugin_cbs:
-                    raise Exception(
-                        f"Attempt to subscribe to unregistered plugin: {plugin}")
-                elif event not in self.plugin_cbs[plugin]:
-                    raise Exception(
-                        f"Attempt to subscribe to unregistered event: {event} for plugin {plugin}")
-                self.plugin_cbs[plugin][event].append(cb)
-                if (plugin, event) in self.registered_cbs:
-                    self.registered_cbs[(plugin, event)](event, cb)
+                self.subscribe(plugin, event, cb)
                 return cb
             return decorator
 
@@ -1466,6 +1476,10 @@ class IGLOOPluginManager:
         elif event not in self.plugin_cbs[plugin]:
             raise Exception(
                 f"Attempt to subscribe to unregistered event: {event} for plugin {plugin}")
+        # Publishers with a negotiated guest transport may have to reject
+        # incompatible late subscriptions *before* modifying the callback list.
+        if callable(getattr(type(plugin), "validate_subscription", None)):
+            plugin.validate_subscription(event, callback)
         self.plugin_cbs[plugin][event].append(callback)
 
         if (plugin, event) in self.registered_cbs:

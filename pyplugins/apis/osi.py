@@ -101,6 +101,22 @@ def _bad_pid(pid: Optional[int]) -> bool:
     return pid is not None and not 0 <= pid <= 0xFFFFFFFF
 
 
+def decode_proc(proc_bytes: bytes, kffi, *, snapshot=False) -> Wrapper:
+    """Wrap a local OSI_PROC payload without consulting guest memory."""
+    if snapshot:
+        # handle_op_osi_proc appends strnlen(comm, TASK_COMM_LEN) bytes
+        # directly after the fixed struct, excluding the terminating NUL.
+        size = kffi.sizeof("osi_proc")
+        if not size <= len(proc_bytes) <= size + 16:
+            raise ValueError("invalid exec process length")
+    pb = kffi.from_buffer("osi_proc", proc_bytes)
+    if snapshot and pb.name_offset != size:
+        raise ValueError("invalid exec process name offset")
+    wrap = Wrapper(pb)
+    wrap.name = proc_bytes[pb.name_offset:].decode("latin-1")
+    return wrap
+
+
 class OSI(Plugin):
     """
     OSI Plugin
@@ -334,10 +350,7 @@ class OSI(Plugin):
             return None
         proc_bytes = yield PortalCmd(hop.HYPER_OP_OSI_PROC, 0, 0, pid)
         if proc_bytes:
-            pb = kffi.from_buffer("osi_proc", proc_bytes)
-            wrap = Wrapper(pb)
-            wrap.name = proc_bytes[pb.name_offset:].decode("latin-1")
-            return wrap
+            return decode_proc(proc_bytes, kffi)
 
     def get_proc_exe(self, pid: Optional[int] = None) -> Generator[Any, None, Optional[str]]:
         """

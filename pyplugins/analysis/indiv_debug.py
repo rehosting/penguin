@@ -41,6 +41,12 @@ class IndivDebug(Plugin):
         self.guesthopper_running = False
         self.uds_path = self.get_arg("uds_path")
         if self.guesthopper_enabled:
+            # Declare the need for live current before hooks are installed.
+            # Guesthopper readiness still gates intervention at exec entry.
+            core = self.conf["core"]
+            if core.get("gdbserver") or any(isinstance(core.get(k), list) and core[k]
+                                            for k in ("strace", "ltrace")):
+                plugins.subscribe(plugins.Execs, "exec_event", self._on_execve_common)
             plugins.portalcall.portalcall(INDIV_DEBUG_PORTALCALL_MAGIC)(self._initialize_debug)
         else:
             self.logger.debug("IndivDebug: guest_cmd is disabled")
@@ -50,7 +56,6 @@ class IndivDebug(Plugin):
 
     def _initialize_debug(self):
         if self.guesthopper_enabled:
-            plugins.subscribe(plugins.Execs, "exec_event", self._on_execve_common)
             self.guesthopper_running = True
             return 0
         else:
@@ -58,7 +63,7 @@ class IndivDebug(Plugin):
             return 1
 
     def _on_execve_common(self, event):
-        if event["retval"] < 0:
+        if not self.guesthopper_running or event["retval"] < 0:
             # exec failed, so nothing to debug
             return
 

@@ -328,3 +328,14 @@ def test_read_dispatcher_forwards_required(tmp_path, igloo_ko_isf,
     m = _load(tmp_path, igloo_ko_isf)
     assert _drive(m.read(0x1000, **kwargs), [None]) == default
     assert _drive(m.read(0x1000, required=True, **kwargs), [None]) is None
+
+
+@pytest.mark.parametrize('payload, expected', [
+    (None, []), (b'', []), (b'\0', ['']),
+    (b'\0a\0\0b\xff\0\0', ['', 'a', '', 'bÿ', '']),
+    (b'A=B\0\0C=D\0', ['A=B', '', 'C=D']),
+    (b'x\0unfinished', ['x']),
+])
+def test_read_ptr_array_uses_payload_length(tmp_path, igloo_ko_isf, payload, expected):
+    m = _load(tmp_path, igloo_ko_isf)
+    assert _drive(m.read_ptr_array(0x1000), [payload]) == expected

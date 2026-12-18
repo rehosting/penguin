@@ -1,5 +1,7 @@
 import time
 from os import path
+from apis.exec_events import exec_observer
+from apis.prompt_events import socket_observer
 from penguin import getColoredLogger, plugins, Plugin
 
 
@@ -39,6 +41,7 @@ class Health(Plugin):
         # Use the Execs plugin interface for exec events
         plugins.subscribe(plugins.Execs, "exec_event", self.health_exec_event)
 
+    @exec_observer
     def health_exec_event(self, event):
         if self.exiting:
             return
@@ -52,9 +55,18 @@ class Health(Plugin):
             self.procs_args.add(unique_name)
             self.increment_event("nexecs_args")
 
+    def on_socket_record(self, event):
+        # Same key as the legacy port:pid string (network-order port as a
+        # native guest integer). A release does not undo a health event.
+        if not event.release:
+            port = int.from_bytes(event.port.to_bytes(2, "big"), self.panda.endianness)
+            self.health_on_bind(None, event.family == 4, f"{port}:{event.tid}")
+
+    @socket_observer
     def on_ipv4_bind(self, cpu, port, is_steam):
         self.health_on_bind(cpu, True, port)
 
+    @socket_observer
     def on_ipv6_bind(self, cpu, port, is_steam):
         self.health_on_bind(cpu, False, port)
 

@@ -104,9 +104,18 @@ class Events(Plugin):
         # MAGIC -> [fn1, fn2, fn3,...]
         self.callbacks = {}
         self._portalcall_handlers = set()
+        self._prompt_handlers = {nr: [] for nr, (name, _) in EVENTS.items()
+                                 if name.startswith(('igloo_ipv4_', 'igloo_ipv6_'))}
 
         for event_num, (name, args) in EVENTS.items():
             plugins.register(self, name, register_notify=self.register_notify)
+
+    _prompt_stream = "bind"
+    _prompt_locked = ()
+
+    def validate_subscription(self, event, callback):
+        if event in self._prompt_locked:
+            raise RuntimeError(f"{event} delivery already installed; subscribe before startup")
 
     def _setup_hypercall_handler(self, magic, arg_types):
         """
@@ -148,6 +157,9 @@ class Events(Plugin):
                 else:
                     raise ValueError(f"Unknown argument type {arg}")
             plugins.publish(self, self.callbacks[magic], *args)
+
+        if magic in self._prompt_handlers:
+            self._prompt_handlers[magic].append(generic_hypercall)
 
     def _setup_portalcall_handler(self, magic, arg_types):
         if magic in self._portalcall_handlers:

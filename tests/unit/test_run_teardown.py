@@ -474,26 +474,35 @@ def test_core_holds_a_stop_until_qemu_is_up(initialised_core):
     assert t.ended == [True]
 
 
-def test_core_timeout_ends_the_run_even_if_unloading_raises(initialised_core, tmp_path, monkeypatch):
-    # Review: the timeout path ran unload_all() and end_analysis() with no
-    # try/finally, and wrote .ran before unloading.
+@pytest.mark.parametrize("started", [False, True])
+def test_core_timeout_only_requests_stop(initialised_core, tmp_path, started):
     import threading
     t = initialised_core
-
-    def unload_all():
-        raise RuntimeError("uninit failed")
-    monkeypatch.setattr(type(t.core).graceful_shutdown.__globals__["plugins"], "unload_all", unload_all)
-    with pytest.raises(RuntimeError):
-        t.core.shutdown_after_timeout(0, threading.Event())
+    if started:
+        t.stop.machine_up(t.core.panda.end_analysis)
+    t.core.shutdown_after_timeout(0, threading.Event())
+    assert t.ended == ([True] if started else [])
+    if not started:
+        t.stop.machine_up(t.core.panda.end_analysis)
     assert t.ended == [True]
+    assert t.unloads == []
     assert not (tmp_path / ".ran").exists()
+
+
+def test_core_cancelled_timeout_does_not_request_stop(initialised_core):
+    import threading
+    t = initialised_core
+    event = threading.Event()
+    event.set()
+    t.core.shutdown_after_timeout(0, event)
+    assert not t.stop.requested and t.unloads == []
 
 
 def test_core_records_a_timeout_as_the_end_reason(initialised_core, tmp_path):
     import threading
     t = initialised_core
     t.core.shutdown_after_timeout(0, threading.Event())
-    t.core.uninit()   # unload_all is recorded, not performed
+    t.core.uninit()   # main-thread shutdown
     assert (tmp_path / ".end_reason").read_text() == "timeout\n"
 
 
@@ -903,3 +912,16 @@ def test_gateway_survives_the_graceful_stop(tmp_path):
         assert _alive_after_sigusr1(proc)
     finally:
         _terminate_gateway(proc)
+
+
+@pytest.mark.parametrize("metadata", [None, '{}', '{"log_transport":"ring"}'])
+def test_restore_rejects_unverified_log_transport(tmp_path, metadata):
+    from penguin.penguin_run import _snapshot_fingerprint
+
+    path = tmp_path / "snapshot_boot.meta.json"
+    if metadata is not None:
+        path.write_text(metadata)
+    with pytest.raises(ValueError, match="core.snapshot.save_at"):
+        _snapshot_fingerprint(str(path), "boot")
+    path.write_text('{"log_transport":"live", "fingerprint":"abc"}')
+    assert _snapshot_fingerprint(str(path), "boot") == "abc"

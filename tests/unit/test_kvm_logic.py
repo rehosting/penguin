@@ -148,6 +148,85 @@ class TestKVMQemu(unittest.TestCase):
         return lib
 
     @patch.object(cffi.FFI, "dlopen")
+    def test_snapshot_requires_live_transport_run(self, mock_dlopen):
+        lib = mock_dlopen.return_value = self._fake_lib()
+        qemu = KVMQemu(str(self.lib_path), "x86_64", header_path=str(self.header_path))
+        for method in (qemu.save_snapshot, qemu.load_snapshot, qemu.schedule_snapshot):
+            with self.assertRaisesRegex(RuntimeError, "core.snapshot.save_at"):
+                method("boot")
+        lib.penguin_schedule_snapshot.assert_not_called()
+        qemu.snapshot_enabled = True
+        self.assertTrue(qemu.schedule_snapshot("boot"))
+        lib.penguin_schedule_snapshot.assert_called_once()
+
+    @patch.object(cffi.FFI, "dlopen")
+    @patch("penguin.common.EMULATION_STOP")
+    def test_startup_first_callback_can_precede_init_return(self, stop, mock_dlopen):
+        stop.requested = False
+        lib = mock_dlopen.return_value = self._fake_lib()
+        qemu = KVMQemu(str(self.lib_path), "x86_64", header_path=str(self.header_path))
+        lib.qemu_main = qemu.ffi.NULL
+        qemu.bind_hypercall_plugin(FakeHypercallPlugin())
+
+        def dispatch(nr):
+            return qemu._callback(qemu.ffi.NULL, nr, 0, 0, 0, 0, 0, 0, qemu.ffi.NULL)
+
+        lib.qemu_init.side_effect = lambda *_: dispatch(0x123)
+        lib.qemu_main_loop.side_effect = lambda: dispatch(0x456)
+        with self.assertLogs("pyplugins.qemu_compat", level="INFO") as logs:
+            qemu.run()
+        output = "\n".join(logs.output)
+        self.assertEqual(output.count("First guest hypercall callback"), 1)
+        self.assertLess(output.index("nr=0x123"), output.index("init returned"))
+        self.assertLess(output.index("init returned"), output.index("starting main loop from"))
+        self.assertEqual(qemu._current_nr, 0x456)
+
+    @patch.object(cffi.FFI, "dlopen")
+    @patch("penguin.common.EMULATION_STOP")
+    def test_timeout_without_callback_reports_process_time(self, stop, mock_dlopen):
+        stop.requested = False
+        lib = mock_dlopen.return_value = self._fake_lib()
+        qemu = KVMQemu(str(self.lib_path), "x86_64", header_path=str(self.header_path))
+        lib.qemu_main = qemu.ffi.NULL
+        lib.qemu_main_loop.side_effect = lambda: setattr(stop, "reason", "timeout") or 0
+        with self.assertLogs("pyplugins.qemu_compat", level="WARNING") as logs:
+            qemu.run()
+        self.assertIn("Timeout without a guest hypercall callback", logs.output[0])
+        self.assertIn("process CPU", logs.output[0])
+        lib.qemu_cleanup.assert_called_once_with(0)
+
+    @patch.object(cffi.FFI, "dlopen")
+    def test_shutdown_barrier(self, mock_dlopen):
+        for mode in ("kvm", "system"):
+            with self.subTest(mode=mode), patch("penguin.common.EMULATION_STOP"):
+                lib = mock_dlopen.return_value = self._fake_lib()
+                qemu = KVMQemu(str(self.lib_path), "x86_64", mode=mode, header_path=str(self.header_path))
+                lib.qemu_main = qemu.ffi.NULL
+                order = []
+                lib.qemu_main_loop.side_effect = lambda: order.append("loop") or 0
+                lib.pause_all_vcpus.side_effect = lambda: order.append("pause")
+                lib.qemu_cleanup.side_effect = lambda status: order.append("cleanup")
+
+                @qemu.cb_pre_shutdown
+                def pre_shutdown():
+                    order.append("drain")
+                    raise RuntimeError("subscriber failure")
+
+                with self.assertRaisesRegex(RuntimeError, "subscriber failure"):
+                    qemu.run()
+                self.assertEqual(order, ["loop", "pause", "drain", "cleanup"])
+                lib.qemu_cleanup.assert_called_once_with(0)
+
+    @patch.object(cffi.FFI, "dlopen")
+    def test_missing_shutdown_barrier_rejected_before_init(self, mock_dlopen):
+        lib = mock_dlopen.return_value = self._fake_lib()
+        del lib.pause_all_vcpus
+        qemu = KVMQemu(str(self.lib_path), "x86_64", header_path=str(self.header_path))
+        with self.assertRaisesRegex(RuntimeError, "pause_all_vcpus"):
+            qemu.run()
+        lib.qemu_init.assert_not_called()
+
+    @patch.object(cffi.FFI, "dlopen")
     def test_initialization(self, mock_dlopen):
         mock_lib = self._fake_lib()
         mock_dlopen.return_value = mock_lib

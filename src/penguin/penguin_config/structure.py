@@ -167,6 +167,11 @@ class Snapshot(PartialModelMixin, BaseModel):
     snapshot can be saved and later restored. Saving a snapshot at a chosen point
     lets a later run boot directly from that state instead of re-booting the
     firmware.
+
+    Snapshot runs use live syscall and exec callbacks because guest RAM does
+    not include the host log queue. Snapshots without the live-transport
+    marker in their metadata cannot safely resume; recreate them with
+    ``save_at`` on this version before using ``boot_from``.
     """
 
     model_config = ConfigDict(title="Snapshot configuration", extra="forbid")
