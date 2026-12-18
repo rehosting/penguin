@@ -43,6 +43,15 @@ from typing import Optional, List, Union, Any, Generator
 from dwarffi import Ptr
 
 
+def decode_ptr_array(buf: bytes) -> List[str]:
+    """Decode the portal payload, also embedded in guest exec snapshots."""
+    if not buf:
+        return []
+    # header.size counts bytes, including one NUL per string. The terminating
+    # NULL pointer emits nothing. Only discard the suffix after the last NUL.
+    return buf.decode('latin-1').split('\0')[:-1]
+
+
 class Mem(Plugin):
     """
     Mem Plugin
@@ -1341,21 +1350,7 @@ class Mem(Plugin):
             addr = addr.address
 
         buf = yield PortalCmd(hop.HYPER_OP_READ_PTR_ARRAY, addr, 0)
-        if not buf:
-            return []
-        # The buffer is a sequence of null-terminated strings
-        result = []
-        offset = 0
-        while offset < len(buf):
-            end = buf.find(b'\0', offset)
-            if end == -1:
-                break
-            s = buf[offset:end].decode('latin-1', errors='replace')
-            if s == '':
-                break
-            result.append(s)
-            offset = end + 1
-        return result
+        return decode_ptr_array(buf)
 
     def copy_buf_guest(self, data: bytes) -> Generator[Any, Any, int]:
         """

@@ -77,7 +77,15 @@ class SignalMonitor(Plugin):
         # Register the hypercall handler for signal delivery events
         plugins.hypercall.hypercall(iconsts.IGLOO_HYP_SIGNAL_DELIVER)(
             self._on_signal_deliver)
+        self._prompt_handlers = {iconsts.IGLOO_HYP_SIGNAL_DELIVER: [self._on_signal_deliver]}
         plugins.register(self, "signal_deliver")
+
+    _prompt_stream = "crash"
+    _prompt_locked = ()
+
+    def validate_subscription(self, event, callback):
+        if event in self._prompt_locked:
+            raise RuntimeError(f"{event} delivery already installed; subscribe before startup")
 
     def _signal_interrupt_handler(self):
         """

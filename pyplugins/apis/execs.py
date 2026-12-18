@@ -24,12 +24,26 @@ Publishes ``exec_event`` with a dictionary containing execution details:
         'proc': Wrapper,              # Process info wrapper for the process being exec'd
         'argv': list[str],            # Argument vector for the new program
         'envp': dict[str, str],       # Environment for the new program
-        'raw_args': tuple,            # Raw syscall arguments to the handler
+        'raw_args': tuple,            # Live syscall arguments (sync only)
         'parent': Wrapper or None,    # Process info wrapper for the parent process
-        'retval': int,                # Return value of the syscall (negative on failure)
+        'retval': int,                # Always zero at syscall entry
     }
 
-Both execve and execveat syscalls are tracked and normalized into this unified event format.
+Both execve and execveat fire at entry, including failed attempts. Unmarked
+subscribers force synchronous delivery. Register live subscribers before
+startup: late subscriptions cannot strengthen an installed delivery policy.
+Snapshot-only subscribers can opt into deferred notification::
+
+    from apis.exec_events import exec_observer
+
+    @plugins.subscribe(plugins.Execs, "exec_event")
+    @exec_observer
+    def on_exec(self, event):
+        self.commands.append(event.argv)
+
+Use ``@exec_observer(timely=True)`` to request prompt notification without
+blocking the guest. Neither form may yield, access live state or rely on
+``raw_args``. The strongest request wins across subscribers.
 
 Overall Purpose
 ---------------
@@ -38,7 +52,12 @@ The Execs plugin provides a flexible, extensible interface for tracking process 
 in the guest, enabling downstream plugins to implement their own analysis or response logic.
 """
 
+import struct
 from typing import List, Dict, Any, Generator, Optional
+from apis.delivery import resolve_delivery, validate_observer
+from apis.exec_events import exec_observer as exec_observer  # noqa: F401 - public re-export
+from apis.mem import decode_ptr_array
+from apis.osi import decode_proc
 from penguin import plugins, Plugin
 from wrappers.generic import Wrapper
 from wrappers.ptregs_wrap import PtRegsWrapper
@@ -60,9 +79,9 @@ class Execs(Plugin):
         proc (Wrapper): Process info wrapper for the process being exec'd
         argv (List[str]): Argument vector for the new program
         envp (Dict[str, str]): Environment for the new program
-        raw_args (tuple): Raw syscall arguments to the handler
+        raw_args (tuple): Live syscall arguments (sync only)
         parent (Wrapper or None): Process info wrapper for the parent process
-        retval (int): Return value of the syscall (negative on failure)
+        retval (int): Always zero at syscall entry
     """
 
     def __init__(self) -> None:
@@ -71,7 +90,60 @@ class Execs(Plugin):
 
         Registers the plugin and sets up syscall hooks.
         """
+        self._requested = resolve_delivery("exec")
+        self._locked = None
         plugins.register(self, "exec_event")
+
+    def validate_subscription(self, event, callback):
+        # Unmarked consumers (including processes, whose create_time cache
+        # must precede signal/exit) retain the full live portal contract.
+        delivery = getattr(callback, "_exec_delivery", "sync")
+        if delivery != "sync":
+            # An outer decorator may have copied the marker onto a new callback.
+            validate_observer(callback, "exec")
+        mode = resolve_delivery("exec", self._locked or self._requested, delivery)
+        if self._locked and mode != self._locked:
+            raise RuntimeError("exec_event delivery already installed; subscribe before startup")
+        self._requested = mode
+
+    def lock_delivery(self, capable):
+        if self._locked is None:
+            self._locked = self._requested if capable else "sync"
+            self.logger.info(f"exec_event delivery: {self._locked}")
+        return self._locked
+
+    def on_records(self, records):
+        """Decode only captured bytes; even the OSI objects are local copies."""
+        for record in records:
+            try:
+                event = self._decode_entry(record.body)
+            except Exception:
+                plugins.syscalls.log_ring.stats["exec_bad"] += 1
+                self.logger.exception(f"exec_event seq {record.seq} decode failed")
+                continue
+            try:
+                plugins.publish(self, "exec_event", event)
+            except Exception:
+                self.logger.exception(f"exec_event seq {record.seq} publish failed")
+
+    def _decode_entry(self, body):
+        sizes = struct.unpack_from("<5H", body)
+        end = 10 + sum(sizes)
+        if not 0 <= len(body) - end < 8 or any(body[end:]):
+            raise ValueError("invalid exec record length or padding")
+        fields = []
+        at = 10
+        for size in sizes:
+            fields.append(bytes(body[at:at + size]))
+            at += size
+        filename, argv, envp, proc, parent = fields
+
+        if any(raw and not raw.endswith(b"\0") for raw in (argv, envp)):
+            raise ValueError("unterminated exec vector")
+        return Wrapper(dict(procname=filename.decode("latin-1"), argv=decode_ptr_array(argv),
+                            envp=self._parse_envp(decode_ptr_array(envp)),
+                            proc=decode_proc(proc, plugins.kffi, snapshot=True),
+                            parent=decode_proc(parent, plugins.kffi, snapshot=True), retval=0))
 
     def _parse_envp(self, envp_list: List[str]) -> Dict[str, str]:
         """
@@ -227,7 +299,7 @@ class Execs(Plugin):
         else:
             self.logger.warning("Execs: Could not retrieve current process info for exec event")
 
-    @plugins.syscalls.syscall("on_sys_execve_enter")
+    @plugins.syscalls.syscall("on_sys_execve_enter", _exec_event=True)
     def on_execve(self, regs: PtRegsWrapper, proto: Any, syscall: int,
                   fname_ptr: int, argv_ptr: int, envp_ptr: int) -> Generator[Any, None, None]:
         """
@@ -239,7 +311,7 @@ class Execs(Plugin):
         """
         yield from self._handle_exec_event(regs, proto, syscall, fname_ptr, argv_ptr, envp_ptr)
 
-    @plugins.syscalls.syscall("on_sys_execveat_enter")
+    @plugins.syscalls.syscall("on_sys_execveat_enter", _exec_event=True)
     def on_execveat(self, regs: PtRegsWrapper, proto: Any, syscall: int, dirfd: int,
                     fname_ptr: int, argv_ptr: int, envp_ptr: int, flags: int) -> Generator[Any, None, None]:
         """

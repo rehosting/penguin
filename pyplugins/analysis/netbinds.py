@@ -131,6 +131,7 @@ import time
 from os.path import join
 
 from pydantic import Field
+from apis.prompt_events import socket_observer
 from penguin import plugins, Plugin, PluginArgs
 
 BINDS_FILE = "netbinds.csv"
@@ -230,6 +231,19 @@ class NetBinds(Plugin):
         self.pending_procname = None
         self.pending_sinaddr = None
 
+    def on_socket_record(self, event):
+        # A captured bind is self-contained. Never use pending legacy setup
+        # state or dereference the original IPv6 address on a drain thread.
+        sock_type = "tcp" if event.stream else "udp"
+        if event.release:
+            self.record_close(event.family, sock_type, event.ip, event.port)
+        else:
+            now = time.time()
+            ip = f"[{event.ip}]" if event.family == 6 else event.ip
+            self.record_open(now, now - self.start_time, event.comm, event.family,
+                             sock_type, ip, event.port, event.tid, event.tgid)
+
+    @socket_observer
     def on_ipv4_setup(self, cpu, procname, sin_addr) -> None:
         """
         Handle IPv4 socket setup event, record pending bind state.
@@ -244,6 +258,7 @@ class NetBinds(Plugin):
         self.pending_procname = procname
         self.pending_sinaddr = int.to_bytes(sin_addr, 4, "little")
 
+    @socket_observer
     def on_ipv6_setup(self, cpu, procname, sinaddr_addr) -> None:
         """
         Handle IPv6 socket setup event, record pending bind state.
@@ -258,6 +273,7 @@ class NetBinds(Plugin):
         self.pending_procname = procname
         self.pending_sinaddr = plugins.mem.read_bytes_panda(cpu, sinaddr_addr, 16)
 
+    @socket_observer
     def on_ipv4_bind(self, cpu, port, is_steam) -> None:
         """
         Handle IPv4 bind event, trigger on_bind and clear pending state.
@@ -273,6 +289,7 @@ class NetBinds(Plugin):
         self.pending_procname = None
         self.pending_sinaddr = None
 
+    @socket_observer
     def on_ipv6_bind(self, cpu, port, is_steam) -> None:
         """
         Handle IPv6 bind event, trigger on_bind and clear pending state.
@@ -288,6 +305,7 @@ class NetBinds(Plugin):
         self.pending_procname = None
         self.pending_sinaddr = None
 
+    @socket_observer
     def on_ipv4_release(self, cpu, ip_port, is_stream) -> None:
         """
         Handle IPv4 socket release event, record a (debounced) close.
@@ -302,6 +320,7 @@ class NetBinds(Plugin):
         if int(port) != 0:
             self.record_close(4, sock_type, ip, int(port))
 
+    @socket_observer
     def on_ipv6_release(self, cpu, ip_port, is_stream) -> None:
         """
         Handle IPv6 socket release event, record a (debounced) close.

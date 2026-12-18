@@ -32,6 +32,7 @@ All mount attempts are logged to `mounts.csv` in the specified output directory.
 from os.path import join as pjoin
 from typing import List
 from pydantic import Field
+from apis.exec_events import exec_observer
 from penguin import plugins, Plugin, PluginArgs
 
 mount_log = "mounts.csv"
@@ -147,6 +148,7 @@ class MountTracker(Plugin):
             # Always pretend it was a success?
             syscall.retval = 0
 
+    @exec_observer
     def find_mount(self, event: dict) -> None:
         """
         Detects `/bin/mount` invocations from exec events and logs them.

@@ -142,6 +142,8 @@ class Syscall(Event):
     time_ns : Optional[int]
         Guest time, in ns, when the syscall was logged: the guest kernel's
         ``local_clock()``, the clock of its log timestamps.
+    seq : Optional[int]
+        Global guest log record sequence number, NULL for host-only rows.
     comm : Optional[str]
         The kernel's task name (``procname`` is argv[0]).
 
@@ -149,6 +151,8 @@ class Syscall(Event):
     in rows from older loggers, and deferred (group ``"ident"``) so that
     queries still work on a database written before they existed. Load them
     with ``.options(undefer_group("ident"))`` when you need them for many rows.
+    ``seq`` is deferred separately so reading timestamps still works on databases
+    that predate sequence numbers. Load it with ``undefer(Syscall.seq)``.
     """
     __tablename__ = "syscall"
     id: Mapped[int] = mapped_column(ForeignKey("event.id"), primary_key=True)
@@ -169,6 +173,7 @@ class Syscall(Event):
     arg5_repr: Mapped[Optional[str]]
     tid: Mapped[Optional[int]] = mapped_column(deferred=True, deferred_group="ident")
     time_ns: Mapped[Optional[int]] = mapped_column(deferred=True, deferred_group="ident")
+    seq: Mapped[Optional[int]] = mapped_column(deferred=True)
     comm: Mapped[Optional[str]] = mapped_column(deferred=True, deferred_group="ident")
 
     __mapper_args__ = {
@@ -318,3 +323,33 @@ class ProcExit(Event):
 
     def __str__(self):
         return f"ProcExit: pid={self.pid} code={self.code} ({self.reason})"
+
+
+class LogDrop(Event):
+    """
+    LogDrop Event
+    =============
+    Records dropped by a full guest ring. The shared counter does not identify
+    which event types, subscriptions or database rows were affected.
+
+    Attributes
+    ----------
+    source : str
+        ``"log_ring"`` for aggregate losses across all ring consumers.
+    cpu : int
+        The guest CPU whose ring was full.
+    count : int
+        Records dropped since the last LogDrop for this CPU.
+    """
+    __tablename__ = "log_drop"
+    id: Mapped[int] = mapped_column(ForeignKey("event.id"), primary_key=True)
+    source: Mapped[str]
+    cpu: Mapped[int]
+    count: Mapped[int]
+
+    __mapper_args__ = {
+        "polymorphic_identity": "log_drop",
+    }
+
+    def __str__(self):
+        return f"LogDrop: {self.count} {self.source} records on cpu {self.cpu}"

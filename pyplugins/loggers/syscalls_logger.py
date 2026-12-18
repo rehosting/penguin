@@ -33,9 +33,20 @@ Arguments
 
 - outdir: Output directory for the SQLite database file.
 - procs: Optional list of process names to filter syscall logging. If not provided, all processes are logged.
-- guest_rows: Have the guest driver build each row's strings (default True, when the driver can).
-- verify_guest_rows: Testing: build every row on the host too and compare (syscall_rows_verify.txt;
-  see ``_verify_row``).
+- guest_rows: Have the guest driver capture each row (default True, when the driver can).
+- verify_guest_rows: Testing: build every row on the host too and compare (syscall_rows_verify.txt).
+- timely: Notify the host immediately for each captured syscall row instead of batching
+  notifications (default False). Applies only to this logger's hooks. Verification and
+  live callbacks remain synchronous.
+- ring: ``host`` (default) drains on host exits and a host timer; ``guest`` uses guest
+  notifications and a guest timer. In both modes the host reads and acknowledges the
+  per-CPU rings. ``off`` sends one exit per row.
+- ring_size, ring_doorbell_pct, ring_timer_ms, ring_guest_timer_ms: ring tuning (see
+  ``Syscalls.configure_log_ring``).
+- ring_test_flags, ring_tick_us, ring_stats, ring_seqs: Testing (ring counters in log_ring.json,
+  emitted rows in syscall_seq.tsv and filtered records in syscall_filtered.tsv
+  (seq, tid, syscall name, reason; tab-separated, no header).
+- ring_latency: Collect per-record timing in memory and write ring_latency.tsv at shutdown.
 
 Rows
 ----
@@ -44,6 +55,7 @@ Each row (``syscall`` table, with ``event``) holds:
 
 - ``procname``: the process's argv[0] (``[none]`` if it has none); ``comm``: the kernel's task name.
 - ``proc_id``: the process id (tgid); ``tid``: the thread id.
+- ``seq``: Global guest record sequence number, NULL for rows without a guest record.
 - ``time_ns``: the guest kernel's ``local_clock()``, in ns, when the hook ran: at the syscall's return,
   or at its entry for the syscalls logged on entry (execve, exit, ...). The clock of the kernel log's
   timestamps; guest time, not the host's.
@@ -78,7 +90,7 @@ Such a driver builds no guest rows either, so ``verify_guest_rows`` compares not
 
 import re
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 from os.path import join
 from pengutils.events import Syscall
 from penguin import plugins, Plugin, PluginArgs
@@ -100,8 +112,6 @@ STRV_MAX = 20
 # (an address, on a 32-bit guest) and is shown unsigned.
 MAX_ERRNO = 4095
 AT_FDCWD = 0xFFFFFF9C       # -100, as a 32-bit int
-# syscalls.LOG_ROW_ALSO_HOOK: log_row took the row; run the hook function too
-ALSO_HOOK = "also_hook"
 # syscall_event fields newer than the first drivers penguin supports (see
 # "Older drivers" above)
 IDENT_FIELDS = ("tgid", "time_ns", "comm", "compat")
@@ -171,19 +181,28 @@ def quote_guest_str(b: bytes) -> str:
     return q + escape_guest_str(b, q) + q
 
 
+# record blob kinds (igloo_driver enum igloo_rec_blob)
+B_PROCNAME, B_PROCNAME_NONE, B_COMM, B_STR, B_FD, B_FD_NONE, B_DFD_SKIP, B_STRV_ELEM, B_STRV_MORE = range(1, 10)
+B_ARG_TASK = 0xFF
+
+
 class _ReturnRows:
     """Row logger for the return hook: like all_sys_ret, skips execve*, whose
     rows come from the enter hook."""
+
+    structured_rows = True
 
     def __init__(self, lg):
         self.lg = lg
         self.log_row_spec = lg.log_row_spec
         self.log_row_info = lg.log_row_info
 
-    def log_row(self, info, args, retval, row, ident):
+    def log_record(self, info, rec, ret, flags, args, blobs):
         if "execve" in info[0]:
+            if self.lg.ring_seqs:
+                self.lg._trace_filtered_return(rec, info[0])
             return True
-        return self.lg.log_row(info, args, retval, row, ident)
+        return self.lg.log_record(info, rec, ret, flags, args, blobs)
 
 
 class PyPandaSysLog(Plugin):
@@ -193,20 +212,34 @@ class PyPandaSysLog(Plugin):
     Hooks into system call return and execve/execveat entry events and records them as `Syscall` events.
     """
 
+    structured_rows = True
+
     class Args(PluginArgs):
         procs: Optional[List[str]] = Field(
             default=None, description="Process names to filter syscall logging to. If unset, all processes are logged."
         )
         guest_rows: bool = Field(
             default=True,
-            description="Have the guest driver build each row's strings (one portal exit per "
-                        "syscall) when it can; the host only inserts them.",
+            description="Have the guest driver capture structured records for the host to render.",
         )
         verify_guest_rows: bool = Field(
             default=False,
             description="Testing: build every row on the host as well and compare it with the "
                         "guest's (results in syscall_rows_verify.txt). Slower than either.",
         )
+        timely: bool = Field(
+            default=False, description="Notify the host immediately for each captured syscall row."
+        )
+        ring: str = Field(default="host", description="host, guest or off (see the module docs)")
+        ring_size: int = Field(default=0, description="log ring bytes per CPU (0: the driver's 64 KiB)")
+        ring_doorbell_pct: int = Field(default=0, description="ring fill that rings the doorbell (0: 75; >100: never)")
+        ring_timer_ms: int = Field(default=50, description="drain period: host timer (host mode) or guest timer (guest mode); 0: none")
+        ring_guest_timer_ms: int = Field(default=0, description="host mode: also a guest timer that rings the doorbell")
+        ring_test_flags: int = Field(default=0, description="testing: igloo_ring_test flags")
+        ring_tick_us: int = Field(default=0, description="testing: TICK period")
+        ring_stats: bool = Field(default=False, description="testing: ring counters in log_ring.json")
+        ring_latency: bool = Field(default=False, description="testing: per-record timings in ring_latency.tsv")
+        ring_seqs: bool = Field(default=False, description="testing: syscall_seq.tsv and syscall_filtered.tsv")
 
     def __init__(self, panda) -> None:
         """
@@ -249,17 +282,31 @@ class PyPandaSysLog(Plugin):
         self.verify_rows = self.get_arg_bool("verify_guest_rows")
         self.guest_rows = self.get_arg_bool("guest_rows", True) or self.verify_rows
         self._verify_init()
+        self.ring_latency = self.get_arg_bool("ring_latency")
+        self.ring_seqs = self.get_arg_bool("ring_seqs")
+        self.ring_stats = self.get_arg_bool("ring_stats") or self.ring_seqs
+        self.seq_rows: List[str] = []
+        self.filtered_rows: List[str] = []
+        if self.guest_rows:
+            syscalls.configure_log_ring(
+                mode=self.get_arg("ring") or "host", size=self.get_arg("ring_size"),
+                doorbell_pct=self.get_arg("ring_doorbell_pct"),
+                timer_ms=self.get_arg("ring_timer_ms"), guest_timer_ms=self.get_arg("ring_guest_timer_ms"),
+                test_flags=self.get_arg("ring_test_flags"), tick_us=self.get_arg("ring_tick_us"),
+                track_seqs=self.ring_seqs)
         self.enable(args)
+        if self.guest_rows and self.ring_latency and syscalls.log_rows_supported():
+            syscalls.log_ring.lat = []
 
     def enable(self, args={}):
         procs = args.get("procs", None)
         rows, ret_rows = {}, {}
         if self.guest_rows:
-            # verify_guest_rows keeps the fast path: log_row parses each guest
-            # row as in production, and returns ALSO_HOOK so handle_syscall
-            # builds the same row on the host to compare.
-            rows = {"log_row": self}
-            ret_rows = {"log_row": _ReturnRows(self)}
+            from apis.delivery import observation_delivery
+
+            rows = {"log_row": self, "log_row_fast": not self.verify_rows,
+                    "delivery": observation_delivery(self.get_arg_bool("timely"))}
+            ret_rows = {**rows, "log_row": _ReturnRows(self)}
         for proc in (procs or [None]):
             filt = {"comm_filter": proc} if proc else {}
             cb = syscalls.syscall("on_all_sys_return", read_only=True, **filt, **ret_rows)(
@@ -350,7 +397,7 @@ class PyPandaSysLog(Plugin):
 
         # Pre-allocate the row template to avoid repeated dict growth/filling
         self.row_template = {
-            "name": "", "procname": "?", "proc_id": 0, "tid": 0, "time_ns": 0, "comm": "",
+            "name": "", "procname": "?", "proc_id": 0, "tid": 0, "time_ns": 0, "seq": None, "comm": "",
             "retno": 0, "retno_repr": "0",
             "arg0": 0, "arg0_repr": "", "arg1": 0, "arg1_repr": "",
             "arg2": 0, "arg2_repr": "", "arg3": 0, "arg3_repr": "",
@@ -489,93 +536,122 @@ class PyPandaSysLog(Plugin):
 
         return protoname, processors
 
-    # ---- guest-built rows (syscalls.syscall(log_row=self)) ----
+    # ---- guest-captured rows (syscalls.syscall(log_row=self)) ----
 
     def log_row_spec(self, proto):
-        """How the guest renders each argument: the same choices handle_syscall makes."""
+        """What the guest captures for each argument: the same choices handle_syscall makes."""
         _, processors = self.get_syscall_processors(proto)
         spec = []
         for name, handler, is_gen, extra in processors:
             if is_gen == "dirfd":
-                spec.append(("SYSCALL_LOG_DFD", f"{name}=", "", -1 if extra is None else extra))
+                spec.append(("SYSCALL_LOG_DFD", -1 if extra is None else extra))
                 continue
-            suf = f"({extra})" if extra else ""
-            spec.append((self.ROW_KINDS.get(handler, "SYSCALL_LOG_UNSUPPORTED"), f"{name}=", suf))
+            spec.append((self.ROW_KINDS.get(handler, "SYSCALL_LOG_UNSUPPORTED"),))
         return spec
 
     def log_row_info(self, proto):
-        protoname, processors = self.get_syscall_processors(proto)
-        return protoname, len(processors)
+        return self.get_syscall_processors(proto)
 
-    def _row_from_guest(self, info, args, retval, row: bytes, ident):
-        """The dict handle_syscall would build, from a guest row and the
-        event's (tgid, tid, time_ns, comm); None if the row has the wrong
-        shape. Raises UnicodeDecodeError if it is not UTF-8."""
-        protoname, nargs = info
-        pieces = row.decode("utf-8").split("\0")
-        if len(pieces) != nargs + 2:
-            return None
-        tgid, tid, time_ns, comm = ident
-        d = {"name": protoname, "procname": pieces[0], "proc_id": tgid, "tid": tid,
-             "time_ns": time_ns, "comm": self.comm_str(comm), "retno": retval,
-             "retno_repr": self.retno_repr.get(retval) or pieces[-1]}
-        keys = self.ARG_KEYS
-        for i in range(6):
-            k, kr = keys[i]
-            if i < nargs:
-                d[k] = args[i]
-                d[kr] = pieces[i + 1]
+    def render_record(self, info, rec, ret, flags, args, blobs):
+        """The dict handle_syscall would build, from a log record."""
+        protoname, processors = info
+        mask = self.word_mask
+        procname = "[none]"
+        comm = b""
+        by_arg = {}
+        for arg, kind, data in blobs:
+            if arg == B_ARG_TASK:
+                if kind == B_PROCNAME:
+                    procname = escape_guest_str(data)
+                elif kind == B_COMM:
+                    comm = data
             else:
-                d[k] = 0
-                d[kr] = ""
+                by_arg.setdefault(arg, []).append((kind, data))
+        d = self.row_template.copy()
+        d["name"] = protoname
+        d["procname"] = procname
+        d["proc_id"] = rec.tgid
+        d["tid"] = rec.tid
+        d["time_ns"] = rec.time_ns
+        d["seq"] = rec.seq
+        d["comm"] = self.comm_str(comm)
+        kinds = self.ROW_KINDS
+        keys = self.ARG_KEYS
+        for i, (name, handler, is_gen, extra) in enumerate(processors):
+            v = args[i] & mask
+            k, kr = keys[i]
+            d[k] = v
+            bl = by_arg.get(i)
+            if is_gen == "dirfd":
+                nm = "AT_FDCWD" if v & 0xFFFFFFFF == AT_FDCWD else f"{v:#x}"
+                bk, data = bl[0] if bl else (B_FD_NONE, b"")
+                if bk == B_DFD_SKIP:
+                    val = nm
+                elif bk == B_FD:
+                    val = f"{nm}({escape_guest_str(data)})"
+                else:
+                    val = f"{nm}([???])"
+            else:
+                kind = kinds.get(handler)
+                if kind == "SYSCALL_LOG_FD":
+                    if bl and bl[0][0] == B_FD:
+                        val = f"{v:#x}({escape_guest_str(bl[0][1])})"
+                    else:
+                        val = f"{v:#x}([???])"
+                elif kind == "SYSCALL_LOG_STR":
+                    if v == 0:
+                        val = "[NULL]"
+                    else:
+                        data = bl[0][1] if bl else b""
+                        val = f'{v:#x}("{escape_guest_str(data, chr(34))}")'
+                elif kind == "SYSCALL_LOG_STRV":
+                    if v == 0:
+                        val = "[NULL]"
+                    else:
+                        items = [quote_guest_str(data) for bk, data in (bl or ()) if bk == B_STRV_ELEM]
+                        if bl and bl[-1][0] == B_STRV_MORE:
+                            items.append("...")
+                        val = f"{v:#x}([{', '.join(items)}])"
+                elif extra:
+                    val = handler(v, extra)
+                else:
+                    val = handler(v)
+            d[kr] = f"{name}={val}"
+        d["retno"] = ret
+        d["retno_repr"] = self.retno_repr.get(ret) or self.ret_repr(ret)
         return d
 
-    def log_row(self, info, args, retval, row: bytes, ident):
-        """Log a guest-built row. Returns False, logging nothing, for a row of
-        the wrong shape; syscalls then hands the event to handle_syscall.
-        With verify_guest_rows, keeps the decoded row for handle_syscall to
-        compare and returns ALSO_HOOK."""
-        if self.verify_rows:
-            return self._verify_keep(info, args, retval, row, ident)
-        d = self._row_from_guest(info, args, retval, row, ident)
-        if d is None:
-            return False
+    def log_record(self, info, rec, ret, flags, args, blobs) -> bool:
+        """Log a guest-captured row."""
+        d = self.render_record(info, rec, ret, flags, args, blobs)
         self.DB.add_event(Syscall, d)
+        if self.ring_seqs:
+            self.seq_rows.append(f"{rec.seq}\t{rec.tid}\t{d['name']}\t{d['procname']}\t"
+                                 + "\t".join(d[kr] for _, kr in self.ARG_KEYS[:len(info[1])])
+                                 + f"\t{d['retno_repr']}")
         return True
 
-    # ---- verify_guest_rows ----
-    #
-    # Each event with a guest row takes the production fast path
-    # (syscalls._row_event: the event and row unpacked straight from guest
-    # memory, then log_row/_row_from_guest), and then handle_syscall, which
-    # builds the row on the host from its own read of the event (kffi) and
-    # its own rendering of every argument and procname. _verify_row compares
-    # the two rows field by field. Independently of the event: tid and comm
-    # against the kernel's (OSI_PROC on the current task); time_ns, which the
-    # host cannot know, must be in the run window and not go backwards within
-    # a thread.
+    def _trace_filtered_return(self, rec, name):
+        self.filtered_rows.append(f"{rec.seq}\t{rec.tid}\t{name}\texecve_return\n")
+
+    @staticmethod
+    def _piggyback_bytes(syscall):
+        lay = plugins.syscalls._row_layout
+        if not lay or syscall.log_row_status != lay["ok"]:
+            return None
+        try:
+            ptr = syscall.log_row
+            return plugins.mem.read_bytes_panda(plugins.mem._get_cpu(), getattr(ptr, "address", ptr),
+                                                syscall.log_row_len)
+        except ValueError:
+            return None
 
     def _verify_init(self) -> None:
         self.verify_counts = {"match": 0, "mismatch": 0, "no_row": 0, "osi_checked": 0}
         self.verify_diffs: List[str] = []
-        # (tid, time_ns) -> row from the guest's row, until handle_syscall runs
-        self._verify_pending: Dict[Tuple[int, int], dict] = {}
         # tid -> time_ns of its last event
         self._verify_last_time: Dict[int, int] = {}
         self._verify_t0 = time.monotonic_ns()
-
-    def _verify_keep(self, info, args, retval, row: bytes, ident):
-        try:
-            d = self._row_from_guest(info, args, retval, row, ident)
-        except UnicodeDecodeError as e:
-            d = {"row": f"not UTF-8: {e}"}
-        if d is None:
-            d = {"row": f"wrong number of pieces for {info!r}: {row!r}"}
-        if len(self._verify_pending) > 4096:
-            # events whose hook function never ran
-            self._verify_pending.clear()
-        self._verify_pending[(int(ident[1]), int(ident[2]))] = d
-        return ALSO_HOOK
 
     def _verify_time(self, tid: int, t: int) -> Optional[str]:
         """None if time_ns t is plausible for thread tid, else why not."""
@@ -591,14 +667,29 @@ class PyPandaSysLog(Plugin):
             return f"before this thread's previous event ({last})"
         return None
 
-    def _verify_row(self, row_data: dict):
-        """Compare the host's row with the guest's (see above). One of
-        match, mismatch (any check failed) or no_row (no guest row, and the
-        independent checks passed) per event."""
+    def _verify_row(self, syscall, row_data):
+        """Verify a synchronous piggyback via the production decoder and
+        renderer, independently checking the live event's identity and time
+        even when there was no guest record."""
+        raw = self._piggyback_bytes(syscall)
+        guest = None
+        if raw is not None:
+            try:
+                from apis.log_ring import parse_records, decode_syscall
+                rec, = parse_records(raw)
+                row_data["seq"] = rec.seq  # only the record carries this
+                hook, ret, name_id, flags, args, blobs = decode_syscall(rec)
+                if hook != int(syscall.subscription_id):
+                    raise ValueError(f"unexpected subscription {hook}")
+                info = plugins.syscalls._row_info_by_id[name_id]
+                if not isinstance(info, tuple):  # observer installed the spec first
+                    info = self.log_row_info(info)
+                guest = self.render_record(info, rec, ret, flags, args, blobs)
+            except Exception as e:
+                guest = {"row": repr(e)}
         tid = row_data["tid"]
-        guest = self._verify_pending.pop((tid, row_data["time_ns"]), None)
         diff = {}
-        why = self._verify_time(tid, row_data["time_ns"])
+        why = self._verify_time(tid, row_data["time_ns"]) if row_data["time_ns"] is not None else None
         if why:
             diff["time_ns"] = (row_data["time_ns"], why)
         proc = yield from plugins.osi.get_proc()
@@ -607,7 +698,7 @@ class PyPandaSysLog(Plugin):
             if int(proc.pid) != tid:
                 diff["tid(osi)"] = (tid, int(proc.pid))
             comm = escape_guest_str(proc.name.encode("latin-1"))
-            if comm != row_data["comm"]:
+            if row_data["comm"] is not None and comm != row_data["comm"]:
                 diff["comm(osi)"] = (row_data["comm"], comm)
         if guest is not None and guest != row_data:
             diff.update({k: (row_data.get(k), guest.get(k))
@@ -653,10 +744,23 @@ class PyPandaSysLog(Plugin):
     @staticmethod
     def _ident_full(syscall):
         """(tgid, tid, time_ns, comm bytes) of a syscall_event, read through
-        kffi (the fast path unpacks the same fields with struct)."""
+        kffi (the structured record carries the same fields)."""
         return (int(syscall.tgid), int(syscall.pid), int(syscall.time_ns), bytes(syscall.comm))
 
     def uninit(self) -> None:
+        if self.guest_rows and syscalls.log_rows_supported():
+            # Only global shutdown drains the shared ring, before any uninit().
+            ring = syscalls.log_ring
+            if self.ring_latency:
+                ring.write_latency(join(self.outdir, "ring_latency.tsv"))
+            if self.ring_stats:
+                ring.stats["declined"] = syscalls._row_declined_count
+                ring.write_summary(join(self.outdir, "log_ring.json"))
+            if self.ring_seqs:
+                with open(join(self.outdir, "syscall_seq.tsv"), "w") as f:
+                    f.write("\n".join(self.seq_rows) + "\n")
+                with open(join(self.outdir, "syscall_filtered.tsv"), "w") as f:
+                    f.writelines(self.filtered_rows)
         if self.verify_rows:
             with open(join(self.outdir, "syscall_rows_verify.txt"), "w") as f:
                 f.write(f"{self.verify_counts}\n")
@@ -685,8 +789,16 @@ class PyPandaSysLog(Plugin):
 
         **Returns:** None
         """
-        if "execve" not in self.cstr(proto.name):
+        name = self.cstr(proto.name)
+        if "execve" not in name:
             yield from self.handle_syscall(regs, proto, syscall)
+        elif self.ring_seqs and self.guest_rows and syscalls.log_rows_supported():
+            # Verification delivers a piggyback record here instead of to _ReturnRows.
+            raw = self._piggyback_bytes(syscall)
+            if raw is not None:
+                from apis.log_ring import parse_records
+                for rec in parse_records(raw):
+                    self._trace_filtered_return(rec, name)
 
     def handle_syscall(self, regs, proto, syscall) -> None:
         """
@@ -762,5 +874,5 @@ class PyPandaSysLog(Plugin):
             row_data["procname"] = "[none]"
         if self.verify_rows and not self.ident_missing:
             # (a driver without these fields builds no rows to compare)
-            yield from self._verify_row(row_data)
+            yield from self._verify_row(syscall, row_data)
         self.DB.add_event(Syscall, row_data)

@@ -7,12 +7,12 @@ for f in /tests/*; do
   echo "Running test $TEST_NAME"
   STDERR=$TEST_RESULTS_DIR/stderr
   STDOUT=$TEST_RESULTS_DIR/stdout
-
   if $f > $STDOUT 2> $STDERR; then
-    echo "$f PASS"
+    result=PASS
   else
-    echo "$f FAIL"
+    result=FAIL
   fi
+  echo "$result" > "$TEST_RESULTS_DIR/status" && echo "$f $result"
 done
 # console_scan.py fails the run on unexpected kernel taint flags (W, D, B, L,
 # ...), which the kernel sets even when a report's text never reaches the

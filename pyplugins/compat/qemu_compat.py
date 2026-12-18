@@ -3,6 +3,7 @@ import os
 import re
 import shlex
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -562,6 +563,7 @@ class QemuCompat:
             if declaration not in cdef_source:
                 cdef_source += f"\n{declaration}\n"
         for symbol, declaration in (
+            ("pause_all_vcpus", "void pause_all_vcpus(void);"),
             (
                 "penguin_read_guest_reg",
                 "int penguin_read_guest_reg(CPUState *cs, int regnum, "
@@ -634,9 +636,12 @@ class QemuCompat:
         self._load_env_cdef()
 
         self._callback = None
+        self._awaiting_hypercall = False
+        self._startup_lock = threading.Lock()
         self._after_guest_init_callback = None
         self._bound_hypercall_plugin = None
         self._pending_exception = None
+        self.snapshot_enabled = False  # set by penguin_run before loading plugins
         self.arch = QemuArch(self)
         self._thread_state = threading.local()
         self._pre_shutdown_cb = None
@@ -828,11 +833,21 @@ class QemuCompat:
         )
 
     def _dispatch_hypercall(self, cs, nr, a0, a1, a2, a3, a4, a5, ret_ptr, opaque=None):
-        self._current_nr = nr
-        self._current_args = [a0, a1, a2, a3, a4, a5]
-        self._current_cpu = cs
-        self._current_ret_ptr = ret_ptr
-        self._current_retval = 0
+        # vCPUs may race even before qemu_init returns. Only take the lock
+        # and read the clock at startup, never on steady-state dispatch.
+        if self._awaiting_hypercall:
+            with self._startup_lock:
+                first = self._awaiting_hypercall
+                self._awaiting_hypercall = False
+            if first:
+                logger.info("First guest hypercall callback nr=%#x at %.3fs since QEMU init began",
+                            nr, time.monotonic() - self._init_started)
+        state = self._callback_state()
+        state.nr = nr
+        state.args = [a0, a1, a2, a3, a4, a5]
+        state.cpu = cs
+        state.ret_ptr = ret_ptr
+        state.retval = 0
 
         try:
             plugin = self.hypercall_plugin
@@ -1239,6 +1254,12 @@ class QemuCompat:
             raise ValueError(f"Memory write failed at {addr:#x}")
         return len(view)
 
+    def _require_snapshot_run(self):
+        if not self.snapshot_enabled:
+            raise RuntimeError(
+                "VM snapshots cannot capture or rewind active log transport; "
+                "configure core.snapshot.save_at=manual before starting the run")
+
     def save_snapshot(self, name: str) -> bool:
         """Save an internal VM snapshot named ``name`` (savevm).
 
@@ -1250,6 +1271,7 @@ class QemuCompat:
         snapshot's own main-loop pumping; the BQL is taken here if needed.
         Returns True on success.
         """
+        self._require_snapshot_run()
         fn = self._lib_symbol("penguin_save_snapshot")
         if fn is None:
             logger.warning(
@@ -1269,6 +1291,7 @@ class QemuCompat:
         device + RAM state, and restores the prior runstate. Same calling-context
         rules as :meth:`save_snapshot`. Returns True on success.
         """
+        self._require_snapshot_run()
         fn = self._lib_symbol("penguin_load_snapshot")
         if fn is None:
             logger.warning(
@@ -1291,6 +1314,7 @@ class QemuCompat:
         callbacks. Returns True if the request was successfully scheduled (not
         whether the snapshot itself succeeded — that is logged to QEMU stderr).
         """
+        self._require_snapshot_run()
         fn = self._lib_symbol("penguin_schedule_snapshot")
         if fn is None:
             logger.warning(
@@ -1308,7 +1332,7 @@ class QemuCompat:
             logger.warning("QEMU library does not expose qemu_system_shutdown_request; end_analysis requested but cannot force shutdown")
 
     def run(self):
-        logger.info("QEMU starting main loop from %s", self.lib_path)
+        logger.info("QEMU initializing from %s", self.lib_path)
         logger.debug("QEMU argv: %s", shlex.join(self.panda_args))
 
         argv_storage = [
@@ -1320,7 +1344,17 @@ class QemuCompat:
             argv[idx] = arg
         argv[len(argv_storage)] = self.ffi.NULL
 
+        # Reject incompatible libraries before starting any vCPUs, not when
+        # shutdown has already begun and the guest may still be writing.
+        pause_all_vcpus = self._lib_symbol("pause_all_vcpus")
+        if pause_all_vcpus is None:
+            raise RuntimeError("QEMU library lacks pause_all_vcpus; cannot safely drain plugins")
+
+        self._init_started = time.monotonic()
+        cpu_started = time.process_time()
+        self._awaiting_hypercall = True
         self.lib.qemu_init(len(self.panda_args), argv)
+        logger.info("QEMU init returned after %.3fs", time.monotonic() - self._init_started)
         # QEMU is up. A stop asked for while plugins were loading ends the run
         # now; later ones end it at once (see penguin.common.EmulationStop).
         # qemu_init also installed QEMU's own SIGTERM/SIGINT/SIGHUP handler,
@@ -1351,8 +1385,20 @@ class QemuCompat:
             replay_locked = True
         self.lib.bql_lock_impl(b"pyplugins/qemu_compat.py", 0)
         try:
+            logger.info("QEMU starting main loop from %s", self.lib_path)
             ret = self.lib.qemu_main_loop()
             try:
+                # qemu_main_loop can return before vm_shutdown in cleanup.
+                # On this main thread we still hold replay + BQL. QEMU drops
+                # them as needed while waiting for TCG/KVM vCPUs, and CFFI
+                # releases the GIL so in-flight callbacks can finish.
+                pause_all_vcpus()
+                if self._awaiting_hypercall and EMULATION_STOP.reason == "timeout":
+                    logger.warning(
+                        "Timeout without a guest hypercall callback: %.3fs wall, "
+                        "%.3fs process CPU since QEMU init began",
+                        time.monotonic() - self._init_started, time.process_time() - cpu_started,
+                    )
                 if self._pre_shutdown_cb:
                     self._pre_shutdown_cb()
             finally:

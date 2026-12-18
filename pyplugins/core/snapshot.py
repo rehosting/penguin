@@ -29,6 +29,12 @@ main-loop bottom half), so it is safe to request from a vCPU-thread callback.
 
 Other plugins that hold host-side state (e.g. the VPN bridge) reconcile by
 subscribing to this plugin's ``on_snapshot`` / ``on_restore`` events.
+
+Snapshot runs use live callbacks so the guest does not freeze a buffered log
+transport. This does not checkpoint host callbacks: a fresh ``boot_from`` run
+does not rebuild the mapping from guest syscall hook pointers to callbacks
+installed before the snapshot. Do not rely on syscall or exec logs from
+those hooks after a cross-process restore.
 """
 
 import json
@@ -96,6 +102,9 @@ class Snapshot(Plugin):
         """
         if not self.boot_from:
             return
+        self.logger.warning(
+            "Cross-process restore does not rebuild pre-snapshot syscall hooks; "
+            "syscall and exec logs may be missing after restore")
         self._restore_host_state(self.boot_from)
         self._dispatch_lifecycle("on_restore", self.boot_from)
         plugins.publish(self, "on_restore", self.boot_from)
@@ -129,6 +138,9 @@ class Snapshot(Plugin):
         :param symbol: required when ``when='symbol'``.
         :return: True if the capture was scheduled/armed.
         """
+        if not self.enabled:
+            self.logger.error("Configure core.snapshot.save_at=manual before starting the run")
+            return False
         tag = tag or self.tag
         if when == "now":
             return self._do_save_now(tag)
@@ -144,6 +156,9 @@ class Snapshot(Plugin):
 
     def request_restore(self, tag=None) -> bool:
         """Schedule a loadvm of ``tag`` into the running guest."""
+        if not self.enabled:
+            self.logger.error("Configure core.snapshot.save_at=manual before starting the run")
+            return False
         tag = tag or self.tag
         self.logger.info("Scheduling snapshot restore '%s'", tag)
         ok = self.panda.schedule_snapshot(tag, load=True)
