@@ -20,8 +20,10 @@ def api(igloo_ko_isf, monkeypatch):
     obj._pending_hooks = []
     obj._registering = {}
     obj._exec_routes = {}
+    obj._row_loggers = {}
+    obj._unregister_subs = {}
     obj._hook_lock = threading.RLock()
-    obj._ring = Mock(lock=threading.RLock(), mode=2)
+    obj._ring = Mock(lock=threading.RLock(), mode=2, held=[], next_seq=1)
     plugins = Mock()
     plugins.kffi.new.return_value = b'hook'
     monkeypatch.setattr(mod, 'plugins', plugins)

@@ -82,5 +82,8 @@ class ExecLog(Plugin):
                               "envp": envp_str,
                               "euid": euid,
                               "egid": egid,
+                              # captured snapshots only (NULL from live callbacks)
+                              "seq": data.get("seq"),
+                              "time_ns": data.get("time_ns"),
                           }
                           )

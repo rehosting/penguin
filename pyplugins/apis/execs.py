@@ -116,9 +116,11 @@ class Execs(Plugin):
         """Decode only captured bytes; even the OSI objects are local copies."""
         for record in records:
             try:
-                event = self._decode_entry(record.body)
+                event = self._decode_entry(record.body, record.seq, record.time_ns)
             except Exception:
-                plugins.syscalls.log_ring.stats["exec_bad"] += 1
+                ring = plugins.syscalls.log_ring
+                ring.stats["exec_bad"] += 1
+                ring.loss("malformed", -1, 1)
                 self.logger.exception(f"exec_event seq {record.seq} decode failed")
                 continue
             try:
@@ -126,7 +128,9 @@ class Execs(Plugin):
             except Exception:
                 self.logger.exception(f"exec_event seq {record.seq} publish failed")
 
-    def _decode_entry(self, body):
+    def _decode_entry(self, body, seq=None, time_ns=None):
+        """A captured exec snapshot, with its record's seq and guest time
+        (``local_clock()``, as on syscall rows)."""
         # u64 subscription_id (routed by Syscalls), then the five lengths
         sizes = struct.unpack_from("<5H", body, 8)
         end = 18 + sum(sizes)
@@ -144,7 +148,8 @@ class Execs(Plugin):
         return Wrapper(dict(procname=filename.decode("latin-1"), argv=decode_ptr_array(argv),
                             envp=self._parse_envp(decode_ptr_array(envp)),
                             proc=decode_proc(proc, plugins.kffi, snapshot=True),
-                            parent=decode_proc(parent, plugins.kffi, snapshot=True), retval=0))
+                            parent=decode_proc(parent, plugins.kffi, snapshot=True), retval=0,
+                            seq=seq, time_ns=time_ns))
 
     def _parse_envp(self, envp_list: List[str]) -> Dict[str, str]:
         """

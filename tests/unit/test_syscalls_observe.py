@@ -233,16 +233,21 @@ def test_unregister_in_batch_and_reuse_address(observer, ring_module):
     install(obj)
     old = record(enter=True)
     obj._on_syscall_records(old + old)
-    assert len(before) == 1 and obj._row_cancelled_count == 1
-    assert not obj._row_loggers and not obj._hook_proto_cache and not obj._hook_info
+    # Both were captured before the guest unregistered: the live callback
+    # stops at once, captured records are still delivered.
+    assert len(before) == 2 and obj._row_cancelled_count == 0
+    assert obj._row_loggers and not obj._hook_proto_cache and not obj._hook_info
     assert not obj._handle_to_hook_ptr and obj._pending_hooks == [('unregister', 0x77)]
     list(obj._syscall_interrupt_handler())
+    # After the guest's reply: drained, then retired.
+    obj._ring.drain.assert_called_with("unregister")
+    assert not obj._row_loggers
     obj.observe('read', phase='return')(after.append)
     install(obj)  # allocator returned the same kernel address
     assert mod.plugins.kffi.new.call_args.args[1]['subscription_id'] == (1 << 40) + 2
     obj._on_syscall_records(old + record())
-    assert len(before) == len(after) == 1 and after[0].phase == 'return'
-    assert obj._row_declined_count == obj._row_cancelled_count == obj._ring.stats['cancelled'] == 2
+    assert len(before) == 2 and len(after) == 1 and after[0].phase == 'return'
+    assert obj._row_declined_count == obj._row_cancelled_count == obj._ring.stats['cancelled'] == 1
     # A delayed live fallback captured under RCU must not hit the new handle either.
     mod.plugins.kffi.read_type_panda.return_value = SimpleNamespace(
         hook=SimpleNamespace(address=0x77), syscall_name=b'sys_read', subscription_id=(1 << 40) + 1, log_row_status=2)
@@ -287,8 +292,10 @@ def test_unregister_outstanding_and_detached_batch(observer):
     obj.unregister('append')
     undo = gen.send(0x77)
     assert undo.op == mod.hop.HYPER_OP_UNREGISTER_SYSCALL_HOOK and undo.addr == 0x77
-    assert not obj._hooks and not obj._hook_info and not obj._row_loggers
-    assert list(gen) == [] and not obj._registering
+    assert not obj._hooks and not obj._hook_info
+    # Its consumer stays until the guest's reply, then the rings are drained.
+    assert obj._row_loggers
+    assert list(gen) == [] and not obj._registering and not obj._row_loggers
     assert mod.plugins.kffi.new.call_count == 1
 
 
@@ -405,8 +412,11 @@ def test_unregister_during_registration_publication(observer, monkeypatch):
     with ThreadPoolExecutor(max_workers=1) as pool:
         install(obj)
         future.result(timeout=5)
-    assert not obj._registering and not obj._hooks and not obj._row_loggers
+    assert not obj._registering and not obj._hooks
     assert obj._pending_hooks == [('unregister', 0x77)]
+    # Retired after the guest's reply to the unregister.
+    list(obj._syscall_interrupt_handler())
+    assert not obj._row_loggers
 
 
 def test_yielded_method_cannot_cache_over_new_registration(observer, monkeypatch):

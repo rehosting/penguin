@@ -219,6 +219,15 @@ class Exec(Event):
         Effective user ID.
     egid : int
         Effective group ID.
+    time_ns : Optional[int]
+        Guest time, in ns, of a captured exec snapshot (the guest kernel's
+        ``local_clock()``, as for :class:`Syscall`); NULL from live callbacks.
+    seq : Optional[int]
+        Global guest log record sequence number of a captured exec snapshot;
+        NULL from live callbacks.
+
+    ``time_ns`` and ``seq`` are newer than the table and deferred, so queries
+    still work on a database written before they existed.
     """
     __tablename__ = "exec"
     id: Mapped[int] = mapped_column(ForeignKey("event.id"), primary_key=True)
@@ -228,6 +237,8 @@ class Exec(Event):
     envp: Mapped[str]
     euid: Mapped[int]
     egid: Mapped[int]
+    time_ns: Mapped[Optional[int]] = mapped_column(deferred=True)
+    seq: Mapped[Optional[int]] = mapped_column(deferred=True)
 
     __mapper_args__ = {
         "polymorphic_identity": "exec",
@@ -329,27 +340,40 @@ class LogDrop(Event):
     """
     LogDrop Event
     =============
-    Records dropped by a full guest ring. The shared counter does not identify
-    which event types, subscriptions or database rows were affected.
+    Guest log records that were lost, in the guest or on the host. Counters
+    do not identify which event types, subscriptions or database rows were
+    affected.
 
     Attributes
     ----------
     source : str
         ``"log_ring"`` for aggregate losses across all ring consumers.
     cpu : int
-        The guest CPU whose ring was full.
+        The guest CPU whose ring lost them, or -1 (not tied to a ring).
     count : int
-        Records dropped since the last LogDrop for this CPU.
+        How many were lost, in the unit of ``reason``.
+    reason : str
+        ``"ring_full"``: records the guest dropped on a full ring, since the
+        last LogDrop for this CPU. Host-side losses: ``"unparsable_bytes"``
+        (bytes skipped in a ring), ``"stale"`` (records of a previous lap
+        skipped), ``"read_failed"`` (direct record batches that could not be
+        read), ``"malformed"``, ``"unknown"`` (no consumer for the record's
+        subscription), ``"cancelled"`` (a retired subscription's records),
+        ``"unclaimed"`` (a record type without consumer), ``"ring_corrupt"``
+        (rings stopped because their control entry changed) and
+        ``"ring_unavailable"`` (count 0: the guest could not allocate rings,
+        so every record costs an exit).
     """
     __tablename__ = "log_drop"
     id: Mapped[int] = mapped_column(ForeignKey("event.id"), primary_key=True)
     source: Mapped[str]
     cpu: Mapped[int]
     count: Mapped[int]
+    reason: Mapped[str]
 
     __mapper_args__ = {
         "polymorphic_identity": "log_drop",
     }
 
     def __str__(self):
-        return f"LogDrop: {self.count} {self.source} records on cpu {self.cpu}"
+        return f"LogDrop: {self.count} {self.source} {self.reason} on cpu {self.cpu}"

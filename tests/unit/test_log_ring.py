@@ -177,7 +177,7 @@ def test_unrelated_drop_cannot_release_uncommitted_prefix(m):
 
 def test_drop_only_exit_u32_wrap_and_independent_gap_expiry(m):
     r = m.r
-    r.on_drops = Mock()
+    r.on_loss = Mock()
     r.drop_reported[0] = MASK
     r.drop_reported[1] = 0x7FFFFFFF
     m.publish(0, record(3), MASK)
@@ -194,7 +194,8 @@ def test_drop_only_exit_u32_wrap_and_independent_gap_expiry(m):
     assert m.received == [3, 6]
     assert r.stats["dropped"] == 3
     assert r.stats["gaps_skipped"] == 2 and r.stats["gap_seqs_skipped"] == 4
-    assert [c.args for c in r.on_drops.call_args_list] == [(0, 1), (1, 1), (0, 1)]
+    assert [c.args for c in r.on_loss.call_args_list] == [("ring_full", 0, 1), ("ring_full", 1, 1),
+                                                          ("ring_full", 0, 1)]
     m.publish(0, record(8), 1)
     r.drain("exit")
     assert m.received == [3, 6]

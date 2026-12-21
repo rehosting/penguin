@@ -96,3 +96,38 @@ def test_syscall_timestamp_without_seq():
     sess.execute(text("INSERT INTO event (id, type, procname, proc_id) VALUES (1, 'syscall', 'p', 0)"))
     sess.execute(text("INSERT INTO syscall (id, name, time_ns) VALUES (1, 'sys_read', 123)"))
     assert sess.query(Syscall).options(undefer_group("ident")).one().time_ns == 123
+
+
+def test_exec_seq_and_time_roundtrip_and_old_db(tmp_path):
+    """Captured exec snapshots store their record's seq and guest time
+    (nullable, deferred like the syscall columns)."""
+    import sqlite3
+    from sqlalchemy.orm import undefer
+    sess = _session()
+    sess.add_all([Exec(procname="p", proc_id=1, calltree="", argc="1", argv="/bin/sh", envp="",
+                       euid=0, egid=0, seq=7, time_ns=70),
+                  Exec(procname="p", proc_id=1, calltree="", argc="1", argv="/bin/sh", envp="",
+                       euid=0, egid=0)])
+    sess.commit()
+    rows = sess.query(Exec).options(undefer(Exec.seq), undefer(Exec.time_ns)).order_by(Exec.id).all()
+    assert [(e.seq, e.time_ns) for e in rows] == [(7, 70), (None, None)]
+    db = tmp_path / "old.db"
+    Base.metadata.create_all(create_engine(f"sqlite:///{db}"))
+    with sqlite3.connect(db) as c:
+        for col in ("seq", "time_ns"):
+            c.execute(f"ALTER TABLE exec DROP COLUMN {col}")
+        c.execute("INSERT INTO event (id, type, procname, proc_id) VALUES (1, 'exec', 'p', 0)")
+        c.execute("INSERT INTO exec (id, calltree, argc, argv, envp, euid, egid) "
+                  "VALUES (1, '', '1', 'x', '', 0, 0)")
+    with Session(create_engine(f"sqlite:///{db}")) as old:
+        assert old.query(Exec).one().argv == "x"
+
+
+def test_log_drop_reason():
+    from pengutils.events import LogDrop
+    sess = _session()
+    sess.add(LogDrop(procname="[log ring]", proc_id=0, source="log_ring", cpu=-1, count=3,
+                     reason="cancelled"))
+    sess.commit()
+    drop = sess.query(LogDrop).one()
+    assert drop.reason == "cancelled" and str(drop) == "LogDrop: 3 log_ring cancelled on cpu -1"

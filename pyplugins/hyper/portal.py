@@ -433,11 +433,17 @@ class Portal(Plugin):
         if self.portal_interrupt:
             # Timer/final observers can queue work outside a vCPU exit. Do
             # not use the single-CPU cache here: QEMU's callback CPU can be
-            # NULL, or stale after the return pointer has been cleared. The
-            # wrapper retries pending interrupts on the next portal exit.
+            # NULL, or stale after the return pointer has been cleared.
             cpu = self.panda.get_cpu()
             if not cpu or not getattr(self.panda, "_current_ret_ptr", True):
-                return
+                # Off a vCPU (the QEMU main loop: timers, observers): the
+                # flag is kernel memory, mapped alike on every CPU, so write
+                # it through CPU 0's translation, as QEMU's monitor does for
+                # memory commands. The guest reads it at every syscall entry
+                # and return; the log ring timer retries a failed write.
+                cpu = self._any_cpu()
+                if not cpu:
+                    return
             buf = struct.pack(f"{self.endian_format}Q", value)
             try:
                 plugins.mem.write_bytes_panda(
@@ -446,6 +452,20 @@ class Portal(Plugin):
                 # Failures are fine, we get them on the next portal interrupt
                 # as long as we've queued an interrupt
                 self.logger.debug(f"Failed to write portal interrupt: {e}")
+
+    def _any_cpu(self):
+        """A stable CPUState (CPU 0) for writes made off a vCPU, or None."""
+        try:
+            cpu = self.panda.lib.qemu_get_cpu(0)
+        except Exception:
+            return None
+        return cpu or None
+
+    def retry_pending_interrupts(self) -> None:
+        """Set the guest's flag again while work is queued (from a periodic
+        host timer): queued work never waits for an unrelated portal exit."""
+        if self._pending_interrupts:
+            self._portal_set_interrupt()
 
     def _portal_set_interrupt(self) -> None:
         """

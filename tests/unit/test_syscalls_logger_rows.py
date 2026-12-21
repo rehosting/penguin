@@ -509,17 +509,20 @@ def test_shared_losses_before_and_after_individual_logger_unload(ring_module, ig
     with patch.object(mod, "iconsts", Mock()), patch.dict(sys.modules, {"apis.log_ring": ring_module}):
         ring = api.log_ring
     ring.final_drain = Mock()
-    ring.on_drops(0, 2)  # e.g. exec-only logging
+    ring.on_loss("ring_full", 0, 2)  # e.g. exec-only logging
     api.log_rows_supported = lambda: True
     api.syscall = lambda *a, **kw: lambda cb: cb
     lg = _init_logger(tmp_path, api)
     lg.uninit()
     ring.final_drain.assert_not_called()
-    ring.on_drops(1, 3)
+    ring.on_loss("ring_full", 1, 3)
+    ring.loss("unparsable_bytes", 1, 40)  # host-side: persisted too, and counted
     assert [call.args for call in mgr.DB.add_event.call_args_list] == [
-        (LogDrop, {"procname": "[log ring]", "proc_id": 0, "source": "log_ring", "cpu": cpu, "count": count})
-        for cpu, count in [(0, 2), (1, 3)]
+        (LogDrop, {"procname": "[log ring]", "proc_id": 0, "source": "log_ring", "cpu": cpu, "count": count,
+                   "reason": reason})
+        for reason, cpu, count in [("ring_full", 0, 2), ("ring_full", 1, 3), ("unparsable_bytes", 1, 40)]
     ]
+    assert ring.stats["lost_unparsable_bytes"] == 40
     api.drain_before_unload()
     ring.final_drain.assert_called_once_with()
 

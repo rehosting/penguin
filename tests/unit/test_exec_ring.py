@@ -43,13 +43,14 @@ def test_snapshot_payload(source):
 
     def snapshot(fields, seq):
         body = struct.pack('<Q5H', 9, *map(len, fields)) + b''.join(fields)
-        return SimpleNamespace(body=memoryview(body + bytes(-len(body) % 8)), seq=seq)
+        return SimpleNamespace(body=memoryview(body + bytes(-len(body) % 8)), seq=seq, time_ns=seq * 10)
 
     record = snapshot(fields, 7)
     stats = Counter()
-    source.manager.syscalls.log_ring = SimpleNamespace(stats=stats)
-    malformed = SimpleNamespace(body=record.body[:-8], seq=6)
-    old_layout = SimpleNamespace(body=record.body[8:], seq=8)
+    losses = []
+    source.manager.syscalls.log_ring = SimpleNamespace(stats=stats, loss=lambda *a: losses.append(a))
+    malformed = SimpleNamespace(body=record.body[:-8], seq=6, time_ns=60)
+    old_layout = SimpleNamespace(body=record.body[8:], seq=8, time_ns=80)
     invalid = [
         snapshot(fields[:3] + (b'x', fields[4]), 1),
         snapshot(fields[:4] + (proc(41, b'init', -1),), 2),
@@ -61,9 +62,13 @@ def test_snapshot_payload(source):
     ]
     source.plugin.on_records([*invalid, record])
     assert stats == {'exec_bad': len(invalid)}
+    # Host-side losses are persisted (LogDrop), not only counted.
+    assert losses == [('malformed', -1, 1)] * len(invalid)
     [(publisher, name, (event,), _)] = source.published
     assert publisher is source.plugin and name == 'exec_event'
     assert event.procname == './aÿ' and event.retval == 0
+    # The record's seq and guest time travel with the event (ExecLog stores them).
+    assert event.seq == 7 and event.time_ns == 70
     assert event.argv == ['', 'arg', '', 'last', '']
     assert event.envp == {'X': 'z=w', 'Y': '', '': ''}
     assert (event.proc.pid, event.proc.ppid, event.proc.create_time, event.proc.name) == (42, 41, 4200, 'pre-exec')
@@ -263,3 +268,19 @@ def test_recheck_decorated_observer_at_subscription(source, exec_observer):
         mgr.subscribe(source.plugin, 'exec_event')(wrapper)
     assert not mgr.plugin_cbs[source.plugin]['exec_event']
     assert source.plugin.lock_delivery(True) == 'ring'
+
+
+def test_exec_logger_persists_seq_and_time(tmp_path, igloo_ko_isf):
+    """ExecLog stores a captured snapshot's seq and guest time, NULL for live events."""
+    from penguin.testing import load_pyplugin
+    from pengutils.events import Exec
+    db = Mock()
+    lp = load_pyplugin(str(ROOT / 'loggers/exec_logger.py'), outdir=tmp_path, real_isf=igloo_ko_isf,
+                       doubles={'DB': db})
+    parent = SimpleNamespace(euid=1, egid=2)
+    on_event = getattr(lp.plugin.on_exec_event, '__wrapped__', lp.plugin.on_exec_event)
+    on_event(dict(argv=['a'], envp={}, parent=parent, seq=7, time_ns=70))
+    on_event(dict(argv=['b'], envp={}, parent=parent))
+    rows = [c.args for c in db.add_event.call_args_list]
+    assert [r[0] for r in rows] == [Exec, Exec]
+    assert [(r[1]['seq'], r[1]['time_ns']) for r in rows] == [(7, 70), (None, None)]

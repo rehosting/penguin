@@ -17,6 +17,21 @@ Records are delivered to the consumer for their type, merged by seq within
 each drain. The host reads head, then (after an acquire fence pairing with
 the guest's release of head) the bytes it covers, and advances tail only
 past whole records it parsed.
+
+Nothing read back from guest memory is trusted beyond the ring it describes:
+each CPU's size is the configured one and its data address is latched at the
+first read, and a ring whose control entry changes is stopped (``corrupt``).
+A driver that stamps seqs at reserve time (``F_SEQ_AT_RESERVE``) keeps each
+CPU's ring in seq order, so a record whose seq is not above the last one
+consumed from that ring is a previous lap's bytes (seen before the guest's
+store of the new ones): it is retried once, then skipped as ``stale``.
+A REBOOT doorbell flushes everything and forgets the rings
+(``reset_after_reboot``): the next kernel configures new ones.
+
+Losses the host sees (``on_loss(reason, cpu, count)``): ``ring_full`` (the
+guest's drop counter), ``unparsable_bytes`` (bytes), ``stale`` and
+``unclaimed`` (records), ``read_failed`` (LOG_RECORDS reads), ``ring_corrupt``
+(rings stopped).
 """
 
 import ctypes
@@ -55,6 +70,10 @@ CTL_FIELDS = ("head", "tail", "dropped", "size", "data_pa", "data_va",
               "doorbells", "max_used", "nested", "drains")
 # struct igloo_ring_config
 CFG_FMT = "IIIIIIIIQQII"
+# igloo_ring_config.flags (out)
+F_SEQ_AT_RESERVE = 1   # seq stamped at reserve: each CPU's ring is in seq order
+F_SIZE_REDUCED = 2     # size_out is below the requested size (memory cap)
+F_ALLOC_FAILED = 4     # no rings (mode OFF): every record is a direct hypercall
 
 
 def _acquire_fence() -> Callable[[], None]:
@@ -210,7 +229,15 @@ class LogRing:
         self.bad: List[str] = []
         self.test_bad: List[str] = []
         self.drop_reported: Dict[int, int] = defaultdict(int)
-        self.on_drops: Optional[Callable[[int, int], None]] = None
+        # (reason, cpu or -1, count): host-visible losses, persisted by the owner
+        self.on_loss: Optional[Callable[[str, int, int], None]] = None
+        # called on every host timer tick (QEMU main loop), after the drain
+        self.on_tick: Optional[Callable[[], None]] = None
+        self.flags = 0
+        # per CPU: (size, data_pa) latched at the first read, False once
+        # stopped as corrupt; the last seq consumed (F_SEQ_AT_RESERVE)
+        self._layout: List[Any] = []
+        self._ring_seq: List[int] = []
         self.drain_ns = 0
         # seq merge (both ring modes): records wait in held (a heap) until every
         # smaller seq has arrived, or the gap is older than gap_ns
@@ -234,6 +261,15 @@ class LogRing:
         self._fires = self._empty_fires = 0
         self._worst_timer = None
         self._timer_read = self._timer_delivered = None
+
+    def loss(self, reason: str, cpu: int, count: int) -> None:
+        """Count a host-side loss and hand it to on_loss (persisted)."""
+        self.stats[f"lost_{reason}"] += count
+        if self.on_loss is not None:
+            try:
+                self.on_loss(reason, cpu, count)
+            except Exception as e:  # never break a drain over bookkeeping
+                self.logger.error(f"log ring: recording a {reason} loss failed: {e!r}")
 
     # ---- delivery ----
 
@@ -445,6 +481,7 @@ class LogRing:
             c = self.consumers.get(typ)
             if c is None:
                 st[f"unclaimed_type_{typ}"] += len(rs)
+                self.loss("unclaimed", -1, len(rs))
                 continue
             c(rs)
 
@@ -477,6 +514,7 @@ class LogRing:
         except ValueError as e:
             self.stats["records_read_failed"] += 1
             self.logger.error(f"log records at {va1:#x}+{n1}: {e}")
+            self.loss("read_failed", -1, 1)
             return
         self.stats["records_hypercalls"] += 1
         self.stats["records_bytes"] += len(buf)
@@ -542,14 +580,48 @@ class LogRing:
         ffi, lib = self._phys()
         lib.cpu_physical_memory_write(addr, ffi.from_buffer(data), len(data))
 
-    def configured(self, mode: int, ncpus: int, stride: int, ctl_pa: int, size: int) -> None:
+    def configured(self, mode: int, ncpus: int, stride: int, ctl_pa: int, size: int,
+                   flags: int = 0) -> None:
         if mode not in RING_MODES:
             raise ValueError(f"unsupported log ring mode {mode}")
+        if size <= 0 or size & (size - 1):
+            raise ValueError(f"log ring size {size} is not a power of two")
         self.mode, self.ncpus, self.stride, self.ctl_pa, self.size = mode, ncpus, stride, ctl_pa, size
+        self.flags = flags
         self._cbuf = self._last_ctl = None
         self._last_read_ns = 0
+        self._layout = [None] * ncpus
+        self._ring_seq = [0] * ncpus
         self._ctl = struct.Struct(self.e + CTL_FMT)
         assert self._ctl.size == stride, (self._ctl.size, stride)
+
+    def reset_after_reboot(self) -> int:
+        """REBOOT doorbell (the guest kernel is going away, possibly to be
+        replaced in place): deliver everything, holds included, then stop
+        the timer and forget the rings and the merge state, so nothing reads
+        or writes the old addresses. Records arriving before the next
+        configuration are direct. Returns the number delivered."""
+        self.stop_timer()
+        with self.lock:
+            n = 0
+            if self.ctl_pa and not self._final:
+                n = self._drain_locked("reboot", consume=True, final=True)
+            elif self.held and not self._final:
+                n = self.merge([], time.monotonic_ns(), final=True, why="reboot")
+            self.mode = 0
+            self.ctl_pa = self.ncpus = self.size = self.flags = 0
+            self._cbuf = self._last_ctl = None
+            self._layout, self._ring_seq = [], []
+            self._unparsed.clear()
+            self.drop_reported.clear()
+            self.held = []
+            self.next_seq = 1
+            self._verifying.clear()
+            self.gap_since = self._oldest_pending = None
+            self.gap_ns = 0
+            self._timer_ms = 0
+            self.stats["reboots"] += 1
+            return n
 
     def read_ctl(self) -> List[dict]:
         raw = self.phys_read(self.ctl_pa, self.ncpus * self.stride)
@@ -558,7 +630,10 @@ class LogRing:
 
     def drain_live(self) -> None:
         """Host pre-dispatch: publish committed records before a live handler."""
-        if self.mode == MODES["host"] or (self.mode == MODES["guest"] and self.held):
+        # Guest mode flushes before portal calls only: a plain hypercall's
+        # handler must still see this CPU's earlier records. Unchanged rings
+        # cost one control read (the fast path in _drain_locked).
+        if self.mode in RING_MODES:
             self.drain("live")
 
     def drain(self, why: str, consume: bool = True) -> int:
@@ -584,7 +659,48 @@ class LogRing:
         finally:
             self.lock.release()
 
-    def _drain_locked(self, why: str, consume: bool, before_seq: Optional[int] = None) -> int:
+    def _ring_corrupt(self, cpu: int, what: str) -> None:
+        self._layout[cpu] = False
+        self.stats["ring_corrupt"] += 1
+        self.logger.error(f"log ring CPU {cpu}: {what}; no longer reading this ring")
+        self.loss("ring_corrupt", cpu, 1)
+
+    def _check_layout(self, cpu: int, size: int, data_pa: int) -> Optional[int]:
+        """The data address to read CPU cpu's ring at, or None (no ring, or
+        stopped). size and data_pa come from guest memory: only the
+        configured size and the first address seen are ever used."""
+        lay = self._layout[cpu]
+        if lay is False:
+            return None
+        if lay is None:
+            if size == 0 and data_pa == 0:
+                lay = self._layout[cpu] = (0, 0)  # this CPU has no ring
+            elif size != self.size or not data_pa:
+                self._ring_corrupt(cpu, f"size {size:#x} / data {data_pa:#x}, configured "
+                                        f"size {self.size:#x}")
+                return None
+            else:
+                lay = self._layout[cpu] = (size, data_pa)
+        elif lay != (size, data_pa):
+            self._ring_corrupt(cpu, f"control entry changed to size {size:#x} / data {data_pa:#x} "
+                                    f"from {lay[0]:#x} / {lay[1]:#x}")
+            return None
+        return lay[1] or None
+
+    def _stale_cut(self, cpu: int, got: List[Record]) -> int:
+        """Index of the first record that is not newer than everything
+        consumed from this ring before it (len(got) if none)."""
+        last = self._ring_seq[cpu]
+        for i, r in enumerate(got):
+            if r.seq <= last:
+                return i
+            last = r.seq
+        return len(got)
+
+    def _drain_locked(self, why: str, consume: bool, before_seq: Optional[int] = None,
+                      final: Optional[bool] = None) -> int:
+        if final is None:
+            final = why == "final"
         live = why == "live"
         if live:
             why = "exit"  # retain the exit drain statistics and latency label
@@ -603,14 +719,18 @@ class LogRing:
         tails = []
         ring_bytes = 0
         fenced = False
+        size = self.size
+        ordered = bool(self.flags & F_SEQ_AT_RESERVE)
         for cpu in range(self.ncpus):
-            head, tail, dropped, size, data_pa = self._ctl.unpack_from(raw, cpu * stride)[:5]
+            head, tail, dropped, g_size, g_pa = self._ctl.unpack_from(raw, cpu * stride)[:5]
+            data_pa = self._check_layout(cpu, g_size, g_pa)
+            if data_pa is None:
+                continue
             if dropped != self.drop_reported[cpu]:
                 delta = (dropped - self.drop_reported[cpu]) & 0xFFFFFFFF
                 self.drop_reported[cpu] = dropped
                 self.stats["dropped"] += delta
-                if self.on_drops:
-                    self.on_drops(cpu, delta)
+                self.loss("ring_full", cpu, delta)
             avail = (head - tail) & 0xFFFFFFFF
             if not avail:
                 continue
@@ -631,25 +751,42 @@ class LogRing:
             if len(buf) != avail:
                 raise ValueError(f"short physical ring read on CPU {cpu}: {len(buf)} of {avail}")
             got, used = self._parse_prefix(buf)
+            stale = 0
+            if ordered:
+                # A previous lap's record (head seen before the new bytes on
+                # a guest without a real store barrier): same handling as
+                # bytes that do not parse, never delivered.
+                cut = self._stale_cut(cpu, got)
+                if cut < len(got):
+                    stale = len(got) - cut
+                    used = sum(HDR_LEN + len(r.body) for r in got[:cut])
+                    got = got[:cut]
             for r in got:
                 r.prev_ns, r.read_ns, r.how = prev_ns, read_ns, why
             recs.extend(got)
             ring_bytes += used
+            if got and consume:
+                self._ring_seq[cpu] = got[-1].seq
             end = (tail + used) & 0xFFFFFFFF
             if used == avail:
                 self._unparsed.pop(cpu, None)
-            elif why == "final" or (not used and self._unparsed.get(cpu) == tail):
+            elif final or (not used and self._unparsed.get(cpu) == tail):
                 # Not a racing read: the same bytes failed twice (or there
                 # is no next drain). Give the guest its space back.
                 self.stats["skipped_bytes"] += avail - used
                 self.stats["skipped_regions"] += 1
                 self.logger.error(f"log ring CPU {cpu}: skipped {avail - used} unparsable bytes "
-                                  f"at offset {end:#x}")
+                                  f"at offset {end:#x}" + (f" ({stale} stale records)" if stale else ""))
+                if stale:
+                    self.stats["stale_records"] += stale
+                    self.loss("stale", cpu, stale)
+                else:
+                    self.loss("unparsable_bytes", cpu, avail - used)
                 self._unparsed.pop(cpu, None)
                 end = head
             else:
                 # Keep them for the next drain, never behind a later tail.
-                self.stats["unparsed_retries"] += 1
+                self.stats["stale_retries" if stale else "unparsed_retries"] += 1
                 self._unparsed[cpu] = end
             if consume and end != tail:
                 t = struct.pack(self.e + "I", end)
@@ -666,11 +803,11 @@ class LogRing:
         else:
             self.stats[f"empty_{why}"] += 1
         if self.mode in RING_MODES:
-            delivered = self.merge(recs, time.monotonic_ns(), final=why == "final", why=why,
+            delivered = self.merge(recs, time.monotonic_ns(), final=final, why=why,
                                    before_seq=before_seq, live=live)
             if why == "timer":
                 self._timer_read, self._timer_delivered = len(recs), delivered
-            if why == "final" or (why == "timer" and not recs):
+            if final or (why == "timer" and not recs):
                 # A timer releasing only held records is not an empty tick.
                 return delivered
         else:
@@ -721,6 +858,11 @@ class LogRing:
                     n = -1
             except Exception as e:  # never raise into QEMU
                 self.logger.error(f"log ring timer drain: {e!r}")
+            if self.on_tick is not None:
+                try:
+                    self.on_tick()
+                except Exception as e:
+                    self.logger.error(f"log ring timer tick: {e!r}")
             # Anchor to the original cadence, skipping missed ticks rather
             # than accumulating drain cost or firing a catch-up storm.
             with self._timer_lock:

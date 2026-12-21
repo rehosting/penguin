@@ -532,6 +532,8 @@ class Syscalls(Plugin):
     _last_subscription_id = 0
     _snapshot_enabled = False
     _row_cancelled_count = 0
+    _retiring: tuple = ()  # replaced, never mutated in place
+    _ring_pre_dispatch_on = False
 
     def __init__(self) -> None:
         """
@@ -621,6 +623,15 @@ class Syscalls(Plugin):
         self._ring: Any = None
         self._ring_cfg: Dict[str, Any] = {"mode": "host"}
         self._ring_sent = False
+        self._ring_pre_dispatch_on = False
+        self._loss_event = None
+        # hook pointer -> subscription ID of a hook being unregistered: its
+        # consumer stays until the guest has stopped capturing for it and the
+        # records captured before that are delivered
+        self._unregister_subs: Dict[int, int] = {}
+        # (seq boundary, subscription ID): consumers retired once delivery
+        # has passed every record visible when the guest acknowledged
+        self._retiring = ()
 
     def _setup_syscall_handler(self, cpu: int) -> None:
         """
@@ -710,16 +721,20 @@ class Syscalls(Plugin):
         for config, handle in pending_hooks:
             if config == 'unregister':
                 yield PortalCmd(hop.HYPER_OP_UNREGISTER_SYSCALL_HOOK, addr=handle)
+                with self._hook_lock:
+                    sub = self._unregister_subs.pop(handle, None)
+                self._retire_subscription(sub)
                 continue
             with self._hook_lock:
                 if handle not in self._registering:
                     continue  # cancelled before registration started
+            config["handle"] = handle
             try:
                 ptr = yield from self._register_syscall_hook(config)
             except BaseException:
                 with self._hook_lock:
                     self._registering.pop(handle, None)
-                    self._exec_routes.pop(config.get("subscription_id"), None)
+                    self._drop_routes(config.get("subscription_id"))
                 raise
             with self._hook_lock:
                 # Unregister sees either a cancellable pending registration
@@ -728,17 +743,60 @@ class Syscalls(Plugin):
                     self._publish_hook(ptr, config, handle)
                     continue
             # Finish the guest transaction (including ownership of filter
-            # allocations), but never publish a cancelled callback.
-            with self._hook_lock:
-                self._exec_routes.pop(config.get("subscription_id"), None)
+            # allocations), but never publish a cancelled callback. What it
+            # captured meanwhile is delivered first, as for any unregister.
             yield PortalCmd(hop.HYPER_OP_UNREGISTER_SYSCALL_HOOK, addr=ptr)
+            self._retire_subscription(config.get("subscription_id"))
+
+    def _drop_routes(self, sub) -> None:
+        """Forget a subscription's record consumers (under _hook_lock)."""
+        if sub is not None:
+            self._row_loggers.pop(sub, None)
+            self._exec_routes.pop(sub, None)
+
+    def _retire_subscription(self, sub) -> None:
+        """The guest no longer captures for sub. Deliver what it captured
+        before (drain the rings), then drop its consumers once delivery has
+        passed every record visible now; a record held behind a seq gap still
+        reaches its consumer."""
+        if sub is None:
+            return
+        ring = self._ring
+        if ring is None or not ring.mode:
+            with self._hook_lock:
+                self._drop_routes(sub)
+            return
+        ring.drain("unregister")
+        with ring.lock:
+            boundary = max((r.seq for r in ring.held), default=0)
+            if boundary < ring.next_seq:
+                with self._hook_lock:
+                    self._drop_routes(sub)
+                return
+            self._retiring = (*self._retiring, (boundary, sub))
+
+    def _reap_retired(self, ring) -> None:
+        """Drop retired consumers whose records have all been delivered
+        (ring.lock held by the caller's delivery)."""
+        keep = []
+        with self._hook_lock:
+            for boundary, sub in self._retiring:
+                if ring.next_seq > boundary or not ring.held:
+                    self._drop_routes(sub)
+                else:
+                    keep.append((boundary, sub))
+            self._retiring = tuple(keep)
+
+    @staticmethod
+    def _hook_entry(config, handle):
+        return (config["on_all"], handle, config["is_method"], config["read_only"], config["callback"])
 
     def _publish_hook(self, hook_ptr, config, handle):
         """Install an acknowledged registration under _hook_lock."""
         original_func = config["callback"]
         config["handle"] = handle
         self._hook_info[hook_ptr] = config
-        entry = (config["on_all"], handle, config["is_method"], config["read_only"], original_func)
+        entry = self._hook_entry(config, handle)
         self._hooks[hook_ptr] = entry
         self._handle_to_hook_ptr[handle] = hook_ptr
         self._func_to_hook_ptrs[original_func].append(hook_ptr)
@@ -1007,15 +1065,19 @@ class Syscalls(Plugin):
         such hook fires): ``mode`` ``"host"`` (default: the host reads the
         guest's per-CPU rings), ``"guest"`` (the guest triggers physical
         drains via synchronous doorbells) or ``"off"`` (one hypercall per record);
-        ``size`` (bytes per CPU), ``doorbell_pct``, ``timer_ms`` (host timer
-        in host mode; in guest mode the guest's drain timer, and the host's
-        gap expiry tick), ``test_flags``, ``tick_us``,
+        ``size`` (bytes per CPU), ``doorbell_pct``, ``timer_ms`` (positive, default 50: the
+        host timer in host mode; in guest mode the guest's drain timer, and
+        the host's gap expiry tick), ``test_flags``, ``tick_us``,
         ``track_seqs`` (tests: keep every seq). ``delivery`` sets the minimum
         delivery for subsequently registered syscall record hooks, independently
         of the transport: ring (default), ring+flush or sync.
         """
         if cfg.get("delivery") is not None:
             resolve_delivery("syscall", cfg["delivery"])
+        if cfg.get("timer_ms") is not None and int(cfg["timer_ms"]) <= 0:
+            # The timer is the only time bound on a committed record in an
+            # idle guest (and the gap expiry derives from it).
+            raise ValueError(f"log ring timer_ms must be positive, got {cfg['timer_ms']}")
         self._ring_cfg.update({k: v for k, v in cfg.items() if v is not None})
 
     @property
@@ -1030,12 +1092,15 @@ class Syscalls(Plugin):
             # counters cover every record type on the CPU, not a single table.
             db = plugins.DB
 
-            def on_drops(cpu: int, count: int) -> None:
+            def on_loss(reason: str, cpu: int, count: int) -> None:
                 db.add_event(LogDrop, {"procname": "[log ring]", "proc_id": 0, "source": "log_ring",
-                                       "cpu": cpu, "count": count})
+                                       "cpu": cpu, "count": count, "reason": reason})
 
             self._ring = LogRing(self.panda, self.logger, plugins.mem.endian_format)
-            self._ring.on_drops = on_drops
+            self._ring.on_loss = on_loss
+            # Hook (un)registrations queued from the QEMU main loop must not
+            # wait for an unrelated portal exit when every hook is ring-only.
+            self._ring.on_tick = getattr(plugins.portal, "retry_pending_interrupts", None)
             self._ring.consumers[REC_SYSCALL] = self._on_syscall_records
             if self._ring_cfg.get("track_seqs"):
                 self._ring.seqs = []
@@ -1048,6 +1113,16 @@ class Syscalls(Plugin):
     def _on_ring_doorbell(self, cpu: int) -> None:
         reason = self.panda.arch.get_arg(cpu, 2, convention="syscall")
         why = {1: "watermark", 2: "panic", 3: "reboot", 4: "exit", 5: "guest_timer", 6: "flush"}.get(reason, f"r{reason}")
+        if why == "reboot":
+            # The kernel is going away; with core.allow_reboot QEMU resets in
+            # place and the next kernel reuses this memory. Never read or
+            # write the old rings again: the next driver configures new ones.
+            self._ring.reset_after_reboot()
+            self._ring_sent = False
+            # The next kernel's driver knows no row specs.
+            self._row_name_id.clear()
+            self._row_spec_tries.clear()
+            return
         self._ring.drain(why)
 
     def _ring_pre_dispatch(self, cpu, nr) -> None:
@@ -1059,7 +1134,7 @@ class Syscalls(Plugin):
         if self._ring_sent:
             return
         self._ring_sent = True
-        from apis.log_ring import MODES, CFG_FMT
+        from apis.log_ring import MODES, CFG_FMT, F_ALLOC_FAILED, F_SIZE_REDUCED
         lay = self._row_layout
         cfg = self._ring_cfg
         mode = MODES[cfg.get("mode", "host")]
@@ -1070,24 +1145,37 @@ class Syscalls(Plugin):
             return
         e = lay["e"]
         fmt = struct.Struct(e + CFG_FMT)
+        timer_ms = int(cfg.get("timer_ms", 50))
         data = fmt.pack(mode, int(cfg.get("size", 0)), int(cfg.get("doorbell_pct", 0)),
-                        int(cfg.get("timer_ms", 0)) if mode == MODES["guest"] else int(cfg.get("guest_timer_ms", 0)),
+                        timer_ms if mode == MODES["guest"] else int(cfg.get("guest_timer_ms", 0)),
                         int(cfg.get("test_flags", 0)), int(cfg.get("tick_us", 0)),
                         0, 0, 0, 0, 0, 0)
         reply = yield PortalCmd(lay["ring_op"], size=len(data), data=data)
         if not reply or len(reply) < fmt.size:
             self.logger.error("log ring: the guest refused the config; one exit per record")
             return
-        (_m, _s, _d, _t, _f, _u, ncpus, stride, ctl_pa, _ctl_va, size, _p) = fmt.unpack_from(reply)
+        (_m, _s, _d, _t, _f, _u, ncpus, stride, ctl_pa, _ctl_va, size, flags) = fmt.unpack_from(reply)
+        if _m == 0 and flags & F_ALLOC_FAILED:
+            # Visible, not only a log line: every record is now an exit.
+            ring.stats["ring_unavailable"] += 1
+            ring.loss("ring_unavailable", -1, 0)
+            self.logger.error("log ring: the guest could not allocate its rings; one exit per record")
+            return
         if _m != mode:
             raise ValueError(f"log ring protocol mismatch: requested mode {mode}, received {_m}")
-        ring.configured(mode, ncpus, stride, ctl_pa, size)
+        ring.configured(mode, ncpus, stride, ctl_pa, size, flags)
         self.logger.info(f"log ring: mode {cfg.get('mode')}, {ncpus} CPUs x {size} bytes at {ctl_pa:#x}")
-        plugins.hypercall.add_pre_dispatch(
-            self._ring_pre_dispatch,
-            skip=(iconsts.IGLOO_HYP_RING_DOORBELL, iconsts.IGLOO_HYP_LOG_RECORDS,
-                  iconsts.IGLOO_HYP_SYSCALL_ENTER, iconsts.IGLOO_HYP_SYSCALL_RETURN))
-        ring.start_timer(_t if mode == MODES["guest"] else int(cfg.get("timer_ms", 50)))
+        if flags & F_SIZE_REDUCED:
+            ring.stats["ring_size_reduced"] = size
+            self.logger.warning(f"log ring: the guest reduced the ring to {size} bytes per CPU (memory cap)")
+        if not self._ring_pre_dispatch_on:
+            # Once: a reconfiguration after a reboot reuses it.
+            self._ring_pre_dispatch_on = True
+            plugins.hypercall.add_pre_dispatch(
+                self._ring_pre_dispatch,
+                skip=(iconsts.IGLOO_HYP_RING_DOORBELL, iconsts.IGLOO_HYP_LOG_RECORDS,
+                      iconsts.IGLOO_HYP_SYSCALL_ENTER, iconsts.IGLOO_HYP_SYSCALL_RETURN))
+        ring.start_timer((_t or timer_ms) if mode == MODES["guest"] else timer_ms)
         # Optional prompt streams stay live until the ring is fully mapped.
         observe = getattr(hop, "HYPER_OP_LOG_RING_OBSERVE", None)
         if observe is not None:
@@ -1132,6 +1220,18 @@ class Syscalls(Plugin):
         from apis.log_ring import decode_syscall
         loggers = self._row_loggers
         infos = self._row_info_by_id
+        lost: Dict[str, int] = defaultdict(int)
+        try:
+            self._syscall_records(recs, loggers, infos, decode_syscall, lost)
+        finally:
+            ring = getattr(self, "_ring", None)
+            if ring is not None:
+                for reason, n in lost.items():
+                    ring.loss(reason, -1, n)
+                if self._retiring:
+                    self._reap_retired(ring)
+
+    def _syscall_records(self, recs, loggers, infos, decode_syscall, lost) -> None:
         for r in recs:
             try:
                 hook, ret, name_id, flags, args, blobs = decode_syscall(r)
@@ -1145,14 +1245,17 @@ class Syscalls(Plugin):
             except (struct.error, ValueError) as e:
                 if getattr(self, "_ring", None) is not None:
                     self._ring.stats["syscall_bad"] += 1
+                lost["malformed"] += 1
                 self._row_declined(None, f"malformed syscall seq {r.seq}: {e}")
                 continue
             if rl is None and 0 < hook <= self._last_subscription_id:
                 self._row_cancelled_count += 1
                 self._ring.stats["cancelled"] = self._row_cancelled_count
+                lost["cancelled"] += 1
                 self._row_declined(info, f"cancelled record for retired subscription {hook:#x}")
                 continue
             if rl is None or info is None:
+                lost["unknown"] += 1
                 self._row_declined(info, f"record for unknown hook {hook:#x} / name {name_id}")
                 continue
             try:
@@ -1174,18 +1277,21 @@ class Syscalls(Plugin):
         keeping order. A retired or unknown ID is counted, not published, and
         one exec seen by two hooks of the same consumer is published once."""
         from apis.log_ring import EXEC_FIXED
-        stats = self._ring.stats
+        ring = self._ring
+        stats = ring.stats
         recent = self._exec_recent
         out, target = [], None
         for r in recs:
             if len(r.body) < EXEC_FIXED.size:
                 stats["exec_bad"] += 1
+                ring.loss("malformed", -1, 1)
                 continue
             sub = EXEC_FIXED.unpack_from(r.body)[0]
             consumer = self._exec_routes.get(sub)
             if consumer is None:
                 retired = 0 < sub <= self._last_subscription_id
                 stats["exec_cancelled" if retired else "exec_unknown"] += 1
+                ring.loss("cancelled" if retired else "unknown", -1, 1)
                 continue
             key = (consumer, r.tgid, r.tid, r.time_ns)
             if key in recent:
@@ -1201,6 +1307,8 @@ class Syscalls(Plugin):
             out.append(r)
         if out:
             target(out)
+        if self._retiring:
+            self._reap_retired(ring)
 
     def _row_declined(self, info: Any, why: str) -> None:
         """Count a record that was not logged; warn once per name."""
@@ -1488,6 +1596,15 @@ class Syscalls(Plugin):
                     # Before the guest can capture: an exec snapshot cannot
                     # be taken again later.
                     self._exec_routes[self._last_subscription_id] = hook_config["exec_consumer"]
+                rl = hook_config.get("log_row")
+                if rl is not None:
+                    # Likewise for records: the guest hook is live on every
+                    # CPU before its reply, and a drain on another vCPU or the
+                    # timer can deliver one first. _publish_hook installs the
+                    # same consumer again.
+                    if isinstance(rl, _Observation):
+                        rl = _Observation(rl.phase, self._hook_entry(hook_config, hook_config.get("handle")))
+                    self._row_loggers[self._last_subscription_id] = rl
         if hook_config.get("log_row") is not None:
             init_data["log_row"] = True
             fast = bool(hook_config.get("read_only")) and hook_config.get("log_row_fast", True)
@@ -1757,13 +1874,13 @@ class Syscalls(Plugin):
         entry = self._hooks[hook_ptr]
         original_func = entry[4]
 
-        # Cannot synchronously drain a guest-owned ring or a batch already
-        # being delivered (unregister can run inside its callback). Cancel
-        # unclaimed records; a callback already claimed may finish.
+        # Unregister can run inside a delivery callback, so do not drain
+        # here. The record consumers stay until the guest has unregistered
+        # and the records it captured before that are delivered
+        # (_retire_subscription, after the guest's reply).
         config = self._hook_info.pop(hook_ptr)
         if "subscription_id" in config:
-            self._row_loggers.pop(config["subscription_id"], None)
-            self._exec_routes.pop(config["subscription_id"], None)
+            self._unregister_subs[hook_ptr] = config["subscription_id"]
         self._hook_proto_cache.pop(hook_ptr, None)
 
         # 1. Remove from handle map
@@ -1793,8 +1910,10 @@ class Syscalls(Plugin):
 
     def unregister(self, target: Any) -> None:
         """
-        Unregister syscall hook(s). A callback already claimed may finish;
-        pending records are cancelled and counted when consumed.
+        Unregister syscall hook(s). Live callbacks stop at once. Records the
+        guest captured for the hook before it unregistered are still
+        delivered (the rings are drained after the guest's reply); records
+        with a retired ID after that are counted as cancelled.
 
         Can accept:
         1. A specific handle returned by syscall() (unregisters only that hook).

@@ -234,9 +234,10 @@ class PyPandaSysLog(Plugin):
         ring_size: int = Field(default=0, description="log ring bytes per CPU (0: the driver's 64 KiB)")
         ring_doorbell_pct: int = Field(default=0, description="ring fill that rings the doorbell (0: 75; >100: never)")
         ring_timer_ms: int = Field(
-            default=50,
-            description="drain period: host timer (host mode) or guest timer and host gap expiry tick "
-                        "(guest mode); 0: none")
+            default=50, gt=0,
+            description="drain period in ms (positive): host timer (host mode) or guest timer and host "
+                        "gap expiry tick (guest mode). It bounds how long a captured record can wait "
+                        "in an idle guest, so it cannot be turned off")
         ring_guest_timer_ms: int = Field(default=0, description="host mode: also a guest timer that rings the doorbell")
         ring_test_flags: int = Field(default=0, description="testing: igloo_ring_test flags")
         ring_tick_us: int = Field(default=0, description="testing: TICK period")
