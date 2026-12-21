@@ -18,7 +18,11 @@ import logging
 import pytest
 
 from penguin import arch_registry
-from penguin.penguin_run import render_kernel_append, check_cmdline_size
+from penguin.penguin_run import (
+    render_kernel_append,
+    check_cmdline_size,
+    timing_cmdline_args,
+)
 
 
 # A representative set of the igloo knobs that core.py and friends push into
@@ -156,6 +160,28 @@ def test_warns_when_approaching_cap():
     assert (cap - 1) * 9 // 10 < len(cmdline) <= cap - 1
     check_cmdline_size(cmdline, "mipsel", logger)
     assert logger.warnings, "expected an approaching-cap warning"
+
+
+def test_x86_64_default_cmdline_marks_tsc_unstable():
+    """x86_64 (and its aliases) get tsc=unstable next to clocksource=jiffies.
+
+    Without it, the guest's clocksource watchdog can switch away from the TSC
+    mid-run under emulation, making local_clock() jump backwards.
+    """
+    for name in ("x86_64", "intel64"):
+        args = timing_cmdline_args(name).split()
+        assert "clocksource=jiffies" in args
+        assert "tsc=unstable" in args
+
+
+def test_non_x86_default_cmdline_has_no_tsc_arg():
+    """tsc= is an x86-only parameter; other arches must not get it."""
+    for arch in arch_registry.canonical_names():
+        if arch == "x86_64":
+            continue
+        args = timing_cmdline_args(arch).split()
+        assert "clocksource=jiffies" in args
+        assert not any(a.startswith("tsc=") for a in args), arch
 
 
 if __name__ == "__main__":
