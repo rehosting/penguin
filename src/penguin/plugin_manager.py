@@ -1090,6 +1090,9 @@ class IGLOOPluginManager:
         self._work_lock = threading.Lock()
         # Guards the once-only uninit in unload().
         self._uninit_lock = threading.Lock()
+        # unload_all(): the final drain of guest-buffered records, once
+        self._drain_lock = threading.Lock()
+        self._drained = False
         self._pending_work: List[PendingWork] = []
         self._shutdown_thread: Optional[threading.Thread] = None
         #: Name of the plugin whose :meth:`request_shutdown` ends the run, if any.
@@ -1486,6 +1489,24 @@ class IGLOOPluginManager:
         by_load = sorted(self.plugins.values(), key=lambda p: p.load_time, reverse=True)
         ordered = ([p for p in by_load if not getattr(type(p), "unload_last", False)]
                    + [p for p in by_load if getattr(type(p), "unload_last", False)])
+        # Publishers of guest-buffered records (drain_before_unload) hand them
+        # over before any subscriber's uninit. Only the first caller drains:
+        # the run loop's finally can come after qemu_cleanup, when guest
+        # memory is gone. A concurrent or reentrant caller during the drain
+        # leaves teardown to the first one rather than waiting in a callback.
+        if not self._drain_lock.acquire(blocking=False):
+            return
+        try:
+            if not self._drained:
+                for plugin in ordered:
+                    if callable(getattr(type(plugin), "drain_before_unload", None)):
+                        try:
+                            plugin.drain_before_unload()
+                        except Exception as e:
+                            self.logger.exception(f"{type(plugin).__name__} final drain failed: {e!r}")
+                self._drained = True
+        finally:
+            self._drain_lock.release()
         for plugin in ordered:
             try:
                 self.unload(plugin)

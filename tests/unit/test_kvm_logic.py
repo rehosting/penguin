@@ -108,6 +108,23 @@ class TestHypercallRegistry(unittest.TestCase):
 
         self.assertIn(0x1337, qemu.registered_hypercalls)
 
+    def test_pre_dispatch_runs_before_handlers_except_skipped(self):
+        hypercall = Hypercall()
+        hypercall.logger = MagicMock()
+        order = []
+        hypercall.register(0x10, lambda cpu: order.append("h10"))
+        hypercall.register(0x11, lambda cpu: order.append("h11"))
+
+        def pre(cpu, nr):
+            order.append(("pre", nr))
+            raise RuntimeError("a failing drain does not stop the handler")
+
+        hypercall.add_pre_dispatch(pre, skip=(0x11,))
+        hypercall.dispatch(None, 0x10, [1])
+        hypercall.dispatch(None, 0x11, [1])
+        self.assertEqual(order, [("pre", 0x10), "h10", "h11"])
+        hypercall.logger.exception.assert_called_once()
+
 
 class TestKVMQemu(unittest.TestCase):
     def setUp(self):

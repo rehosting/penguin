@@ -197,6 +197,30 @@ def test_unload_all_runs_unload_last_plugins_after_the_rest(manager):
     assert order == ["b", "a", "late"]
 
 
+def test_drain_finishes_before_unload_and_never_retries_after_cleanup(manager):
+    order = []
+
+    class Publisher(plugin_manager.Plugin):
+        load_time = 1
+
+        def drain_before_unload(self):
+            order.append("start")
+            manager.unload_all()  # re-entry must not wait or close the subscriber
+            order.append("finish")
+            raise RuntimeError("drain failed")
+
+    class Subscriber(plugin_manager.Plugin):
+        load_time = 2
+
+        def uninit(self):
+            order.append("unload")
+
+    manager.plugins = dict(source=Publisher(), observer=Subscriber())
+    manager.unload_all()
+    manager.unload_all()  # run-loop finally, after QEMU cleanup
+    assert order == ["start", "finish", "unload"]
+
+
 def test_unload_all_continues_past_an_uninit_that_raises(manager, monkeypatch):
     # Review found that one raising uninit() (e.g. the VPN's wait timing out)
     # stopped unload_all() there: later plugins lost their final files and
