@@ -90,6 +90,24 @@ def render_kernel_append(append_parts: list[str], env: dict, extra_cmdline: str 
     return " ".join(critical_args + config_args + extra_args + rest_args)
 
 
+def timing_cmdline_args(archend: str) -> str:
+    """Default clock/timer kernel args (leading space), per arch.
+
+    On x86_64 we also pass ``tsc=unstable``: under emulation on a loaded host
+    the guest's clocksource watchdog can decide mid-run that the TSC is
+    unstable and switch clocksource, which makes ``local_clock()`` jump
+    backwards. Marking the TSC unstable from boot avoids that switch.
+    """
+    args = " clocksource=jiffies nohz_full nohz=off no_timer_check"  # Improve determinism?
+    try:
+        canonical = arch_registry.spec(archend).canonical
+    except KeyError:
+        canonical = None
+    if canonical == "x86_64":
+        args += " tsc=unstable"
+    return args
+
+
 def check_cmdline_size(cmdline: str, archend: str, logger) -> None:
     """Guard against silent kernel-cmdline truncation.
 
@@ -810,9 +828,7 @@ def run_config(
         append += " quiet"
 
     append += " rootfstype=ext4 norandmaps nokaslr"  # Nice to have
-    append += (
-        " clocksource=jiffies nohz_full nohz=off no_timer_check"  # Improve determinism?
-    )
+    append += timing_cmdline_args(archend)
 
     if pkversion < (6, 13):
         append += (
