@@ -14,10 +14,10 @@ from unittest.mock import Mock
 import pydantic
 import pytest
 
-from test_log_ring import OTHER, SIZE, Machine, Qemu, lr, record
+from test_log_ring import OTHER, SIZE, Machine, Qemu, deliver, lr, parse, record
 
 PLUGIN = Path(__file__).resolve().parents[2] / "pyplugins/apis/log_records.py"
-RECORDS, DOORBELL, PORTAL_UP, RING_OP = 0x133D, 0x133E, 0x1001, 77
+RECORDS, DOORBELL, PORTAL_UP, MEM_REGION, RING_OP = 0x133D, 0x133E, 0x1001, 0x1002, 77
 CFG = struct.Struct("<" + lr.CFG_FMT)
 
 
@@ -27,7 +27,8 @@ class PortalCmd:
 
 
 def _consts(records=True, ring=True):
-    ic = SimpleNamespace(IGLOO_HYPER_ENABLE_PORTAL_INTERRUPT=PORTAL_UP)
+    ic = SimpleNamespace(IGLOO_HYPER_ENABLE_PORTAL_INTERRUPT=PORTAL_UP,
+                         IGLOO_HYPER_REGISTER_MEM_REGION=MEM_REGION)
     if records:
         ic.IGLOO_HYP_LOG_RECORDS = RECORDS
     if ring:
@@ -147,7 +148,8 @@ def test_host_mode_configures_once_per_kernel(load):
     assert sorted(p.handlers) == sorted([RECORDS, DOORBELL, PORTAL_UP])
     p.pl.portal.register_interrupt_handler.assert_called_once_with("log_records", p._send_config)
     p.pl.portal.queue_interrupt.assert_called_once_with("log_records")  # portal already up
-    p.ring = Mock(stats={}, lock=Mock(__enter__=Mock(), __exit__=Mock(return_value=False)))
+    p.ring = Mock(stats={}, lock=Mock(__enter__=Mock(), __exit__=Mock(return_value=False)),
+                  **{"qemu_missing.return_value": []})
     cmd, sent = _configure(p)
     assert cmd.op == RING_OP and cmd.size == CFG.size
     assert sent[:6] == (2, 8192, 0, 0, 0, 0)  # no guest timer in host mode by default
@@ -156,7 +158,9 @@ def test_host_mode_configures_once_per_kernel(load):
     p.ring.start_timer.assert_called_once_with()
     p.ring.install_qemu_hooks.assert_called_once_with(p._on_system_reset)
     p.pl.hypercall.add_pre_dispatch.assert_called_once()
-    assert p.pl.hypercall.add_pre_dispatch.call_args.kwargs["skip"] == (DOORBELL, RECORDS, PORTAL_UP)
+    # A new kernel's portal setup never reads the old rings.
+    assert p.pl.hypercall.add_pre_dispatch.call_args.kwargs["skip"] == (DOORBELL, RECORDS, PORTAL_UP,
+                                                                        MEM_REGION)
     # A second portal window does nothing more.
     assert list(p._send_config()) == []
     assert p.pl.portal.queue_interrupt.call_count == 1
@@ -164,7 +168,8 @@ def test_host_mode_configures_once_per_kernel(load):
 
 def test_guest_mode_sends_its_timer_to_the_guest(load):
     p = load({"ring": "guest"})
-    p.ring = Mock(stats={}, lock=Mock(__enter__=Mock(), __exit__=Mock(return_value=False)))
+    p.ring = Mock(stats={}, lock=Mock(__enter__=Mock(), __exit__=Mock(return_value=False)),
+                  **{"qemu_missing.return_value": []})
     _, sent = _configure(p)
     assert sent[0] == 3 and sent[3] == 50
     assert p.ring.configured.call_args.kwargs["period_ms"] == 50
@@ -173,6 +178,7 @@ def test_guest_mode_sends_its_timer_to_the_guest(load):
 
 def test_allocation_failure_is_visible(load):
     p = load({"ring": "host"})
+    Machine().attach(p.ring)
     p.ring.on_loss = Mock()
     _configure(p, reply_flags=lr.F_ALLOC_FAILED, mode=0, size=0)
     assert not p.ring.ctl_pa and p.ring.stats["ring_unavailable"] == 1
@@ -182,6 +188,7 @@ def test_allocation_failure_is_visible(load):
 
 def test_refused_config_stays_direct(load):
     p = load({"ring": "host"})
+    Machine().attach(p.ring)
     gen = p._send_config()
     next(gen)
     with pytest.raises(StopIteration):
@@ -192,7 +199,7 @@ def test_refused_config_stays_direct(load):
 
 def test_reduced_size_and_missing_commit_words_are_reported(load):
     p = load({"ring": "host"})
-    p.ring._ffi = p.ring._lib = Machine()
+    Machine().attach(p.ring)
     _configure(p, reply_flags=lr.F_SIZE_REDUCED)
     assert p.ring.stats["ring_size_reduced"] == 4096 and p.ring.ctl_pa == 0x2000
     warnings = " ".join(str(c) for c in p.logger.warning.call_args_list)
@@ -226,7 +233,7 @@ def test_reboot_end_to_end_reconfigures_without_a_second_pre_dispatch(load, cloc
     machine.publish(0, record(1))
     p._on_doorbell(0)
     assert machine.received == [1] and not p.ring.ctl_pa
-    p.ring._ffi = p.ring._lib = machine
+    machine.attach(p.ring)
     _configure(p)
     assert p.ring.ctl_pa == 0x2000 and p.pl.hypercall.add_pre_dispatch.call_count == 1
 
@@ -239,12 +246,12 @@ def test_claim_is_one_consumer_per_type(load):
     p.claim(OTHER, got.extend, name="netbinds")
     with pytest.raises(ValueError, match="already claimed by netbinds"):
         p.claim(OTHER, print)
-    rec = lr.parse_records(record(1, OTHER))
-    p.ring.deliver(rec, "hypercall")
+    rec = parse(record(1, OTHER))
+    deliver(p.ring, rec)
     assert got == rec
     p.release(OTHER)
     p.ring.on_loss = Mock()
-    p.ring.deliver(rec, "hypercall")
+    deliver(p.ring, rec)
     p.ring.on_loss.assert_called_once_with("unclaimed", -1, 1)
 
 
@@ -283,7 +290,7 @@ def test_testing_knobs_are_gone(load):
 @pytest.mark.parametrize("ncpus,size", [(2**32 - 1, 4096), (2, 1 << 31), (2, 8192)])
 def test_out_of_bounds_config_reply_is_rejected_and_visible(load, ncpus, size):
     p = load({"ring": "host"})   # asked for the default size (64 KiB)
-    p.ring._ffi = p.ring._lib = Machine()
+    Machine().attach(p.ring)
     p.ring.on_loss = Mock()
     if size == 8192:
         p.cfg["size"] = 4096     # more than asked for
@@ -373,9 +380,35 @@ def test_release_inside_a_consumer_does_not_deadlock(load):
     p.claim(OTHER, consumer)
 
     def vcpu():
-        p.ring.deliver(lr.parse_records(record(1, OTHER)), "hypercall")
+        deliver(p.ring, parse(record(1, OTHER)))
     t = threading.Thread(target=vcpu, daemon=True)
     t.start()
     assert done.wait(2)
     t.join(2)
     assert OTHER not in p.ring.consumers and OTHER + 1 in p.ring.consumers
+
+
+# ---- second review regressions ----
+
+def test_a_qemu_without_the_rings_functions_never_offers_the_ring(load):
+    """A QEMU build lacking any
+    required symbol must keep records direct, visibly, and never ask the
+    guest for rings."""
+    p = load({"ring": "host"})
+    Machine().attach(p.ring, gone=("cpu_physical_memory_read",))
+    p.ring.on_loss = Mock()
+    assert list(p._send_config()) == []          # no config sent to the guest
+    assert p.mode == 0 and not p.ring.ctl_pa and p.ring.stats["ring_unavailable"] == 1
+    p.ring.on_loss.assert_called_once_with("ring_unavailable", -1, 0)
+    assert "cpu_physical_memory_read" in str(p.logger.error.call_args)
+    p.pl.hypercall.add_pre_dispatch.assert_not_called()
+    assert list(p._send_config()) == []          # and never again
+
+
+def test_a_control_array_past_2_64_is_rejected_not_raised(load):
+    p = load({"ring": "host"})
+    Machine().attach(p.ring)
+    p.ring.on_loss = Mock()
+    _configure(p, ctl_pa=(1 << 64) - 64)
+    assert not p.ring.ctl_pa
+    p.ring.on_loss.assert_called_once_with("ring_rejected", -1, 0)

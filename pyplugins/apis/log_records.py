@@ -162,7 +162,8 @@ class LogRecords(Plugin):
 
     def claim(self, rec_type: int, consumer: Callable[[List[Record]], None], name: str = "") -> None:
         """Deliver every record of ``rec_type`` to ``consumer(records)``
-        (in seq order, under the transport's lock). One consumer per type."""
+        (in seq order, one delivery at a time, outside the transport's lock).
+        One consumer per type."""
         rec_type = int(rec_type)
         with self.ring.lock:
             if rec_type in self.ring.consumers:
@@ -213,6 +214,17 @@ class LogRecords(Plugin):
         """Portal interrupt: ask the driver for its rings (once per kernel)."""
         if self._configured or not self.mode:
             return False
+        ring = self.ring
+        missing = ring.qemu_missing()
+        if missing:
+            # Never ask the guest for rings the host cannot read: records
+            # stay direct. Visible, not only a log line.
+            self.mode = 0
+            ring.stats["ring_unavailable"] += 1
+            ring.loss("ring_unavailable", -1, 0)
+            self.logger.error(f"log ring: this QEMU lacks {', '.join(missing)}; the ring stays "
+                              "off and records stay direct")
+            return False
         self._configured = True
         cfg = self.cfg
         mode = self.mode
@@ -224,7 +236,6 @@ class LogRecords(Plugin):
             self.logger.error("log ring: the guest refused the config; records stay direct")
             return False
         (got_mode, _s, _d, _t, _f, _u, ncpus, stride, ctl_pa, _va, size, flags) = fmt.unpack_from(reply)
-        ring = self.ring
         if got_mode == 0 and flags & F_ALLOC_FAILED:
             # Visible, not only a log line: every record is an exit.
             ring.stats["ring_unavailable"] += 1
@@ -237,7 +248,7 @@ class LogRecords(Plugin):
             with ring.lock:
                 ring.configured(mode, ncpus, stride, ctl_pa, size, flags,
                                 period_ms=cfg["timer_ms"], requested=cfg["size"])
-        except ValueError as e:
+        except (ValueError, OverflowError) as e:
             # The guest now appends to rings the host will not read: visible.
             ring.stats["ring_rejected"] += 1
             ring.loss("ring_rejected", -1, 0)
@@ -255,13 +266,16 @@ class LogRecords(Plugin):
         if not self._pre_dispatch_on:
             # Once: a reconfiguration after a reboot reuses it. Doorbells
             # and direct records drain (and order) by themselves. A new
-            # kernel's first portal-interrupt enable must not read the old
-            # rings before _on_portal_up forgets them.
+            # kernel's portal setup (registering its memory region, then
+            # enabling portal interrupts) must not read the old rings before
+            # _on_portal_up forgets them.
             self._pre_dispatch_on = True
-            plugins.hypercall.add_pre_dispatch(
-                lambda cpu, nr: ring.drain_live(),
-                skip=(self._doorbell_nr, iconsts.IGLOO_HYP_LOG_RECORDS,
-                      iconsts.IGLOO_HYPER_ENABLE_PORTAL_INTERRUPT))
+            skip = [self._doorbell_nr, iconsts.IGLOO_HYP_LOG_RECORDS,
+                    iconsts.IGLOO_HYPER_ENABLE_PORTAL_INTERRUPT]
+            region = getattr(iconsts, "IGLOO_HYPER_REGISTER_MEM_REGION", None)
+            if region is not None:
+                skip.append(region)
+            plugins.hypercall.add_pre_dispatch(lambda cpu, nr: ring.drain_live(), skip=tuple(skip))
         try:
             ring.install_qemu_hooks(self._on_system_reset)
         except Exception as e:

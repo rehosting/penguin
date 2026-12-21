@@ -42,14 +42,20 @@ Trusting guest memory
 
 Nothing read back from guest memory is trusted beyond the ring it describes:
 
+- the ring is only offered when this QEMU exports every function it needs
+  (``QEMU_REQUIRED``): guest physical memory is read and written only
+  through them, and the RAM check below never silently passes;
 - the config reply is bounded: at most ``MAX_CPUS`` control entries, and a
   ring size that is a power of two in the driver's 4 KiB..1 MiB, never
-  above the size asked for; the control array and each ring must be RAM;
+  above the size asked for; the control array and each ring must be RAM
+  (``address_space_is_io``) and end below 2^64;
 - each CPU's size is the configured one and its data address is latched at
   the first read. A ring whose control entry changes is stopped
   (``corrupt``): never written again, its later head and drop counter
   movements are counted as losses, and from then on no gap waits (its seqs
-  may never arrive, and seqs are global, so they cannot be told apart);
+  may never arrive, and seqs are global, so they cannot be told apart). A
+  ring whose read raises is stopped the same way, so one bad ring never
+  stalls the others;
 - a direct batch is at most ``DIRECT_MAX`` bytes; any failure to read it is
   a counted loss, never an error raised into the hypercall dispatcher;
 - the host reads head, then (after an acquire fence pairing with the guest's
@@ -71,7 +77,9 @@ but whose commit word fails is skipped alone (its slot length comes from the
 header; if that length was wrong, the next record's commit word fails at the
 wrong position and the same rule applies again). Otherwise (no commit words,
 a malformed header or stale records) nothing after the failure can be
-framed, and everything up to head is skipped.
+framed, and everything up to head is skipped. The final and reboot drains
+have no next drain: they skip at once, and after a one-slot skip parse what
+follows it, so every ring ends empty with each byte delivered or counted.
 
 Reboot, reset and shutdown
 --------------------------
@@ -80,7 +88,9 @@ Reboot, reset and shutdown
   (``reset(drain=True)``): the next kernel configures new ones.
 - A QEMU system reset without that doorbell (panic, watchdog, sysrq-b) does
   the same without reading the rings, which may already hold the reloaded
-  images (``reset(drain=False)``, a ``reset`` loss of unknown count).
+  images (``reset(drain=False)``, a ``reset`` loss of unknown count). After
+  a panic doorbell whose drain left every ring empty, nothing can have been
+  lost and no loss is recorded.
 - At shutdown, ``final_drain`` pauses the vCPUs first (``pause_vcpus``),
   then reads everything and delivers it, holds included. When it cannot
   pause them, later records are read and counted as ``after_final`` losses,
@@ -150,6 +160,46 @@ U32_MAX = 0xFFFFFFFF
 RUN_STATE_PAUSED = 4
 PAUSE_WAIT_S = 2.0
 _PAGE = 4096
+PHYS_END = 1 << 64                       # hwaddr: nothing at or above it
+
+# The QEMU functions and data the ring binds by name (cffi ABI mode).
+# QEMU_REQUIRED: without these the ring stays off (the memory accessors, the
+# RAM check and the host timer). The rest are optional: without them the ring
+# degrades as each caller says. QEMU_ALIASES: a required name and the names
+# it may have, first match wins. The pinned penguin-qemu exports
+# cpu_physical_memory_read/_write; newer 11.1 builds renamed them
+# physical_memory_read/_write (same signature, both read and write
+# address_space_memory). Neither exports cpu_physical_memory_is_io, so the
+# RAM check is address_space_is_io(&address_space_memory, addr), which both do.
+QEMU_CDEF = """
+    void physical_memory_read(uint64_t addr, void *buf, uint64_t len);
+    void physical_memory_write(uint64_t addr, const void *buf, uint64_t len);
+    void cpu_physical_memory_read(uint64_t addr, void *buf, uint64_t len);
+    void cpu_physical_memory_write(uint64_t addr, const void *buf, uint64_t len);
+    _Bool address_space_is_io(void *as, uint64_t addr);
+    extern char address_space_memory;
+    int64_t qemu_clock_get_ns(int type);
+    void timer_init_full(void *ts, void *tlg, int type, int scale,
+                         int attributes, void (*cb)(void *), void *opaque);
+    void timer_mod(void *ts, int64_t expire_time);
+    void timer_del(void *ts);
+    _Bool bql_locked(void);
+    void bql_lock_impl(const char *file, int line);
+    void bql_unlock(void);
+    _Bool qemu_in_vcpu_thread(void);
+    _Bool runstate_is_running(void);
+    void pause_all_vcpus(void);
+    void qemu_system_vmstop_request_prepare(void);
+    void qemu_system_vmstop_request(int state);
+    void *qemu_add_vm_change_state_handler(void (*cb)(void *, _Bool, int), void *opaque);
+    void qemu_register_reset(void (*func)(void *), void *opaque);
+"""
+QEMU_DATA = ("address_space_memory",)
+QEMU_ALIASES = {"physical_memory_read": ("physical_memory_read", "cpu_physical_memory_read"),
+                "physical_memory_write": ("physical_memory_write", "cpu_physical_memory_write")}
+QEMU_REQUIRED = ("physical_memory_read", "physical_memory_write", "address_space_is_io",
+                 "address_space_memory", "qemu_clock_get_ns", "timer_init_full", "timer_mod",
+                 "timer_del")
 
 
 def _acquire_fence() -> Callable[[], None]:
@@ -179,7 +229,7 @@ def _acquire_fence() -> Callable[[], None]:
 
 class Record:
     """One record: header fields plus the type-specific body (a memoryview)."""
-    __slots__ = ("type", "seq", "time_ns", "tgid", "tid", "body", "read_ns", "how")
+    __slots__ = ("type", "seq", "time_ns", "tgid", "tid", "body", "read_ns")
 
     def __init__(self, typ, seq, time_ns, tgid, tid, body):
         self.type = typ
@@ -189,7 +239,6 @@ class Record:
         self.tid = tid
         self.body = body
         self.read_ns = 0
-        self.how = ""
 
     def __lt__(self, other):
         return self.seq < other.seq
@@ -197,16 +246,17 @@ class Record:
 
 def commit_word(pos: int, rec) -> bytes:
     """The commit word the guest stores after the record ``rec`` (header
-    included) reserved at ring position ``pos`` (igloo_ring.h)."""
+    included) reserved at ring position ``pos`` (igloo_ring.h): CRC-32 over
+    le32(pos) and the record, then the record's inverted seq (low 32 bits).
+    The only place that knows the word's format, with ``commit_ok``."""
     seq = HDR.unpack_from(rec, 0)[3]
     crc = zlib.crc32(rec, zlib.crc32(_POS.pack(pos & 0xFFFFFFFF)))
     return COMMIT.pack(crc, ~seq & 0xFFFFFFFF)
 
 
-def parse_records(buf: bytes, bad: Optional[List[str]] = None) -> List[Record]:
-    """Split a buffer of whole records (no commit words). Stops at the first
-    malformed header (noted in ``bad``)."""
-    return parse_prefix(buf, bad)[0]
+def commit_ok(pos: int, rec, word) -> bool:
+    """Whether ``word`` (COMMIT_LEN bytes) commits ``rec`` at ``pos``."""
+    return bytes(word) == commit_word(pos, rec)
 
 
 def parse_prefix(buf: bytes, bad: Optional[List[str]] = None, pos: Optional[int] = None):
@@ -226,7 +276,7 @@ def parse_prefix(buf: bytes, bad: Optional[List[str]] = None, pos: Optional[int]
             if bad is not None:
                 bad.append(f"bad header at {at}/{end}: magic={magic:#x} len={ln}")
             return out, at, "framing"
-        if extra and bytes(mv[at + ln:at + ln + extra]) != commit_word(pos + at, mv[at:at + ln]):
+        if extra and not commit_ok(pos + at, mv[at:at + ln], mv[at + ln:at + ln + extra]):
             if bad is not None:
                 bad.append(f"commit word mismatch at {at}/{end}: seq={seq}")
             return out, at, "commit"
@@ -262,6 +312,9 @@ class LogRing:
         self.lock = threading.Lock()
         self._ffi = None
         self._lib = None
+        # (physical_memory_read, physical_memory_write, address_space_is_io,
+        # &address_space_memory) once qemu_missing() found them all
+        self._mem = None
         self._timer_lock = threading.Lock()
         self._timer = None
         self._timer_cb = None
@@ -289,6 +342,9 @@ class LogRing:
         # first failed (one timer period)
         self.retry_ns = 0
         self._last_ctl = None
+        self._ring_bytes = 0
+        self._fenced = False
+        self._last_drain: Optional[str] = None
         self._cbuf = None
         self._rmb = _acquire_fence()
         # cpu -> (tail left before bytes that did not parse, when they first
@@ -402,14 +458,11 @@ class LogRing:
             self._outbox.append((out, "ring_final" if final else None))
         return len(out)
 
-    def deliver(self, recs: List[Record], how: Optional[str]) -> None:
-        """Queue ``recs`` behind everything merged so far, then deliver."""
-        if recs:
-            self._outbox.append((recs, how))
-        self.pump()
-
     def pump(self, wait: bool = True) -> None:
-        """Deliver queued batches in order, outside ``lock``. Called by a
+        """Deliver queued batches in order, outside ``lock``. With ``wait``
+        it returns only once every batch queued so far has been handled,
+        including one another thread is delivering now (even with nothing
+        left queued: a live handler must not overtake it). Called by a
         consumer (re-entry), it returns at once: the outer delivery goes on
         after the consumer returns. ``wait=False`` (the host timer, which
         holds the BQL) leaves the batches to the thread delivering now; that
@@ -418,7 +471,7 @@ class LogRing:
         if self._deliverer == me:
             return
         outbox = self._outbox
-        while outbox:
+        while True:
             if not self._deliver_lock.acquire(blocking=wait):
                 return
             self._deliverer = me
@@ -429,6 +482,8 @@ class LogRing:
             finally:
                 self._deliverer = None
                 self._deliver_lock.release()
+            if not outbox:
+                return
 
     def _dispatch(self, recs: List[Record], how: Optional[str]) -> None:
         if how is not None and len(recs) > 1:
@@ -517,6 +572,10 @@ class LogRing:
                     following = recs[i + 1].seq if i + 1 < len(recs) else None
                     self._sync_locked([r.seq], before_seq=following)
             elif recs:
+                # No ring yet (before the config reply, or after a reset):
+                # these seqs are spent, so the first ring record does not
+                # wait for them as a gap.
+                self.next_seq = max(self.next_seq, max(r.seq for r in recs) + 1)
                 self._outbox.append((recs, "hypercall"))
         self.pump()
         self.drain_ns += time.perf_counter_ns() - t0
@@ -527,37 +586,43 @@ class LogRing:
         if self._lib is None:
             from cffi import FFI
             ffi = FFI()
-            ffi.cdef("""
-                void cpu_physical_memory_read(uint64_t addr, void *buf, uint64_t len);
-                void cpu_physical_memory_write(uint64_t addr, const void *buf, uint64_t len);
-                _Bool cpu_physical_memory_is_io(uint64_t addr);
-                int64_t qemu_clock_get_ns(int type);
-                void timer_init_full(void *ts, void *tlg, int type, int scale,
-                                     int attributes, void (*cb)(void *), void *opaque);
-                void timer_mod(void *ts, int64_t expire_time);
-                void timer_del(void *ts);
-                _Bool bql_locked(void);
-                void bql_lock_impl(const char *file, int line);
-                void bql_unlock(void);
-                _Bool qemu_in_vcpu_thread(void);
-                _Bool runstate_is_running(void);
-                void pause_all_vcpus(void);
-                void qemu_system_vmstop_request_prepare(void);
-                void qemu_system_vmstop_request(int state);
-                void *qemu_add_vm_change_state_handler(void (*cb)(void *, _Bool, int),
-                                                       void *opaque);
-                void qemu_register_reset(void (*func)(void *), void *opaque);
-            """)
+            ffi.cdef(QEMU_CDEF)
             self._ffi = ffi
             self._lib = ffi.dlopen(str(self.panda.lib_path))
         return self._ffi, self._lib
 
     def _sym(self, name: str):
-        """A QEMU function, or None if this build (or a test) has none."""
+        """An optional QEMU function, or None if this build has none."""
         try:
             return getattr(self._phys()[1], name)
-        except Exception:
+        except AttributeError:
             return None
+
+    def qemu_missing(self) -> List[str]:
+        """The QEMU symbols the ring cannot work without (QEMU_REQUIRED)
+        that this build lacks, binding them on success. Without them the
+        ring must stay off: never read guest memory some other way, never
+        skip the RAM check."""
+        if self._mem is not None:
+            return []
+        try:
+            ffi, lib = self._phys()
+        except Exception as e:  # no library at all
+            return [f"the QEMU library ({e!r})"]
+        found, missing = {}, []
+        for name in QEMU_REQUIRED:
+            for alias in QEMU_ALIASES.get(name, (name,)):
+                try:
+                    found[name] = ffi.addressof(lib, alias) if alias in QEMU_DATA else getattr(lib, alias)
+                    break
+                except AttributeError:
+                    pass
+            else:
+                missing.append(" or ".join(QEMU_ALIASES.get(name, (name,))))
+        if not missing:
+            self._mem = (found["physical_memory_read"], found["physical_memory_write"],
+                         found["address_space_is_io"], found["address_space_memory"])
+        return missing
 
     def _with_bql(self, fn):
         locked, lock, unlock = (self._sym(n) for n in ("bql_locked", "bql_lock_impl", "bql_unlock"))
@@ -607,7 +672,8 @@ class LogRing:
     def pause_vcpus(self) -> bool:
         """Stop every vCPU for good (the run is ending), so the final drain is
         final. True if they are stopped. Never from a vCPU thread. With the
-        BQL (the main thread at PANDA pre-shutdown) pause directly; otherwise
+        BQL (the main thread at pre-shutdown, after QEMU's main loop
+        returned and before its cleanup) pause directly; otherwise
         ask the main loop (taking the BQL here could deadlock with a main
         thread waiting for this drain) and wait at most PAUSE_WAIT_S."""
         running = self._sym("runstate_is_running")
@@ -630,35 +696,37 @@ class LogRing:
         return self._vm_stopped.wait(PAUSE_WAIT_S)
 
     def _is_ram(self, addr: int, n: int) -> bool:
-        """Never read or write device memory at a guest-chosen address."""
-        is_io = self._sym("cpu_physical_memory_is_io")
-        if is_io is None:
-            return True
+        """Never read or write device memory at a guest-chosen address, nor
+        past the end of the physical address space."""
+        if self._mem is None:
+            raise ValueError("log ring: QEMU's memory functions are not bound")
+        if addr < 0 or n <= 0 or addr + n > PHYS_END:
+            return False
+        is_io, space = self._mem[2], self._mem[3]
         for page in range(addr & ~(_PAGE - 1), addr + n, _PAGE):
-            if is_io(page):
+            if is_io(space, page):
                 return False
         return True
 
     # ---- the ring ----
 
     def read_ctl_raw(self) -> bytes:
-        ffi, lib = self._phys()
+        ffi = self._ffi
         n = self.ncpus * self.stride
         if self._cbuf is None:
             self._cbuf = ffi.new("char[]", n)
             self._cview = ffi.buffer(self._cbuf, n)
-        lib.cpu_physical_memory_read(self.ctl_pa, self._cbuf, n)
+        self._mem[0](self.ctl_pa, self._cbuf, n)
         return self._cview[:]
 
     def phys_read(self, addr: int, n: int) -> bytes:
-        ffi, lib = self._phys()
+        ffi = self._ffi
         buf = ffi.new("char[]", n)
-        lib.cpu_physical_memory_read(addr, buf, n)
+        self._mem[0](addr, buf, n)
         return ffi.buffer(buf, n)[:]
 
     def phys_write(self, addr: int, data: bytes) -> None:
-        ffi, lib = self._phys()
-        lib.cpu_physical_memory_write(addr, ffi.from_buffer(data), len(data))
+        self._mem[1](addr, self._ffi.from_buffer(data), len(data))
 
     def configured(self, mode: int, ncpus: int, stride: int, ctl_pa: int, size: int,
                    flags: int = 0, period_ms: int = 0, requested: int = 0) -> None:
@@ -668,6 +736,9 @@ class LogRing:
         ``requested``: the size asked for (0: the driver's default)."""
         if mode not in RING_MODES:
             raise ValueError(f"unsupported log ring mode {mode}")
+        missing = self.qemu_missing()
+        if missing:
+            raise ValueError(f"this QEMU lacks {', '.join(missing)}")
         if not 1 <= ncpus <= MAX_CPUS:
             raise ValueError(f"log ring: {ncpus} CPUs, expected 1..{MAX_CPUS}")
         limit = min(requested or RING_DEFAULT, RING_MAX)
@@ -677,7 +748,7 @@ class LogRing:
         if ctl.size != stride:
             raise ValueError(f"log ring control stride {stride}, expected {ctl.size}")
         if not ctl_pa or not self._is_ram(ctl_pa, ncpus * stride):
-            raise ValueError(f"log ring control array at {ctl_pa:#x} is not RAM")
+            raise ValueError(f"log ring control array at {ctl_pa:#x} is not RAM below 2^64")
         self._ctl = ctl
         self.mode, self.ncpus, self.stride, self.ctl_pa, self.size = mode, ncpus, stride, ctl_pa, size
         self.flags = flags
@@ -711,11 +782,16 @@ class LogRing:
                 elif self.held:
                     n = self.merge([], time.monotonic_ns(), final=True, why="reset")
                 if not drain and self.ctl_pa:
-                    # Whatever the rings held since the last drain: unknown.
-                    self.loss("reset", -1, 0)
+                    if self._last_drain == "panic" and self._rings_were_empty():
+                        # The panic doorbell's drain emptied every ring and
+                        # nothing runs after a panic: nothing was lost.
+                        self.stats["resets_after_panic_drain"] += 1
+                    else:
+                        # Whatever the rings held since the last drain: unknown.
+                        self.loss("reset", -1, 0)
             self.mode = 0
             self.ctl_pa = self.ncpus = self.size = self.flags = 0
-            self._cbuf = self._last_ctl = None
+            self._cbuf = self._last_ctl = self._last_drain = None
             self._layout, self._ring_seq = [], []
             self._corrupt = {}
             self._unparsed.clear()
@@ -729,13 +805,19 @@ class LogRing:
         self.pump()
         return n
 
-    def reset_after_reboot(self) -> int:
-        return self.reset(drain=True)
-
-    def read_ctl(self) -> List[dict]:
-        raw = self.phys_read(self.ctl_pa, self.ncpus * self.stride)
-        return [dict(zip(CTL_FIELDS, self._ctl.unpack_from(raw, i * self.stride)))
-                for i in range(self.ncpus)]
+    def _rings_were_empty(self) -> bool:
+        """As of the last drain (its control read plus the tails it wrote),
+        no ring held anything: head == tail for every CPU read."""
+        last = self._last_ctl
+        if last is None:
+            return False
+        for cpu in range(self.ncpus):
+            if cpu in self._corrupt:
+                continue
+            head, tail = self._ctl.unpack_from(last, cpu * self.stride)[:2]
+            if head != tail:
+                return False
+        return True
 
     def drain_live(self) -> None:
         """Pre-dispatch: publish committed records before a live handler."""
@@ -809,7 +891,7 @@ class LogRing:
                                         f"size {self.size:#x}", head, dropped)
                 return None
             elif not self._is_ram(data_pa, size):
-                self._ring_corrupt(cpu, f"data {data_pa:#x} is not RAM", head, dropped)
+                self._ring_corrupt(cpu, f"data {data_pa:#x} is not RAM below 2^64", head, dropped)
                 return None
             else:
                 lay = self._layout[cpu] = (size, data_pa)
@@ -849,44 +931,81 @@ class LogRing:
         new_ctl = bytearray(raw)
         recs: List[Record] = []
         tails = []
-        ring_bytes = 0
-        fenced = False
-        size = self.size
-        ordered = bool(self.flags & F_SEQ_AT_RESERVE)
-        extra = COMMIT_LEN if self.flags & F_COMMIT else 0
-        give_up = final or discard
+        self._ring_bytes = 0
+        self._fenced = False
         for cpu in range(self.ncpus):
             head, tail, dropped, g_size, g_pa = self._ctl.unpack_from(raw, cpu * stride)[:5]
             if cpu in self._corrupt:
                 self._count_corrupt(cpu, head, dropped)
                 continue
-            data_pa = self._check_layout(cpu, g_size, g_pa, head, dropped)
-            if data_pa is None:
-                continue
+            # Drops first: a read that also stops the ring as corrupt takes
+            # the drop counter it saw as the baseline for later losses.
             if dropped != self.drop_reported[cpu]:
                 delta = (dropped - self.drop_reported[cpu]) & U32_MAX
                 self.drop_reported[cpu] = dropped
                 self.stats["dropped"] += delta
                 self.loss("ring_full", cpu, delta)
-            avail = (head - tail) & U32_MAX
-            if not avail:
+            data_pa = self._check_layout(cpu, g_size, g_pa, head, dropped)
+            if data_pa is None:
                 continue
-            if avail > size:
-                self.stats["head_behind_tail"] += 1
+            try:
+                end = self._read_cpu(cpu, data_pa, head, tail, why, read_ns, final or discard,
+                                     discard, recs)
+            except Exception as e:
+                # Every address is bounded and checked, and QEMU's reads
+                # cannot fail: an error here would recur at every drain and
+                # stall every CPU. Stop this ring instead (counted).
+                self._ring_corrupt(cpu, f"reading its ring failed: {e!r}", head, dropped)
                 continue
-            if not fenced:
-                # Pairs with the guest's release of head: no byte below is
-                # older than the head read above.
-                self._rmb()
-                fenced = True
-            off = tail & (size - 1)
-            first = min(avail, size - off)
-            buf = self.phys_read(data_pa + off, first)
-            if first < avail:
-                buf += self.phys_read(data_pa, avail - first)
-            if len(buf) != avail:
-                raise ValueError(f"short physical ring read on CPU {cpu}: {len(buf)} of {avail}")
-            got, used, why_bad = self._parse_prefix(buf, tail if extra else None)
+            if end != tail:
+                t = struct.pack(self.e + "I", end)
+                tails.append((self.ctl_pa + cpu * stride + 4, t))
+                new_ctl[cpu * stride + 4:cpu * stride + 8] = t
+        # Tails only after every CPU was read: the whole batch goes to the
+        # merge together.
+        for addr, tail_bytes in tails:
+            self.phys_write(addr, tail_bytes)
+        self._last_ctl = bytes(new_ctl)
+        self._last_drain = why
+        if self._ring_bytes:
+            self.stats["ring_bytes"] += self._ring_bytes
+        if discard:
+            return 0
+        delivered = self.merge(recs, time.monotonic_ns(), final=final, why=why,
+                               before_seq=before_seq, live=live)
+        return delivered if final else len(recs)
+
+    def _read_cpu(self, cpu: int, data_pa: int, head: int, tail: int, why: str, read_ns: int,
+                  give_up: bool, discard: bool, recs: List[Record]) -> int:
+        """Read CPU cpu's [tail, head) into ``recs``; the new tail.
+        ``give_up`` (the final or reboot drain, which has no next drain):
+        leave nothing behind, skipping and counting whatever fails."""
+        size = self.size
+        avail = (head - tail) & U32_MAX
+        if not avail:
+            return tail
+        if avail > size:
+            self.stats["head_behind_tail"] += 1
+            return tail
+        if not self._fenced:
+            # Pairs with the guest's release of head: no byte below is
+            # older than the head read above.
+            self._rmb()
+            self._fenced = True
+        off = tail & (size - 1)
+        first = min(avail, size - off)
+        buf = self.phys_read(data_pa + off, first)
+        if first < avail:
+            buf += self.phys_read(data_pa, avail - first)
+        if len(buf) != avail:
+            raise ValueError(f"short physical ring read on CPU {cpu}: {len(buf)} of {avail}")
+        extra = COMMIT_LEN if self.flags & F_COMMIT else 0
+        ordered = bool(self.flags & F_SEQ_AT_RESERVE)
+        start = 0  # bytes of buf consumed or skipped so far
+        while True:
+            pos = (tail + start) & U32_MAX
+            part = buf[start:] if start else buf
+            got, used, why_bad = self._parse_prefix(part, pos if extra else None)
             stale = 0
             if ordered:
                 # A previous lap's record (head seen before the new bytes on
@@ -903,41 +1022,31 @@ class LogRing:
                     self.loss("after_final", cpu, len(got))
                 else:
                     for r in got:
-                        r.read_ns, r.how = read_ns, why
+                        r.read_ns = read_ns
                     recs.extend(got)
-            ring_bytes += used
-            end = (tail + used) & U32_MAX
+            self._ring_bytes += used
+            rest = avail - start
+            end = (pos + used) & U32_MAX
             prev = self._unparsed.get(cpu)
-            if used == avail:
+            if used == rest:
                 self._unparsed.pop(cpu, None)
-            elif give_up or (not used and prev is not None and prev[0] == tail
-                             and read_ns - prev[1] >= self.retry_ns):
+                return end
+            if give_up or (not used and prev is not None and prev[0] == pos
+                           and read_ns - prev[1] >= self.retry_ns):
                 # Not a racing read: the same bytes still fail a timer
                 # period after they first did (or there is no next drain).
-                end = self._skip(cpu, buf, used, avail, tail, head, stale,
+                end = self._skip(cpu, part, used, rest, pos, head, stale,
                                  bool(extra) and why_bad == "commit" and not stale)
-            elif not used and prev is not None and prev[0] == tail:
-                self.stats["stale_retries" if stale else "unparsed_retries"] += 1
-            else:
+                if give_up and end != head:
+                    # One slot skipped: parse what follows it now.
+                    start = (end - tail) & U32_MAX
+                    continue
+                return end
+            self.stats["stale_retries" if stale else "unparsed_retries"] += 1
+            if not (not used and prev is not None and prev[0] == pos):
                 # Keep them for the next drain, never behind a later tail.
-                self.stats["stale_retries" if stale else "unparsed_retries"] += 1
                 self._unparsed[cpu] = (end, read_ns)
-            if end != tail:
-                t = struct.pack(self.e + "I", end)
-                tails.append((self.ctl_pa + cpu * stride + 4, t))
-                new_ctl[cpu * stride + 4:cpu * stride + 8] = t
-        # Don't consume CPU 0 if CPU 1's read fails: the whole batch must be
-        # available to the merge or retryable at the next doorbell.
-        for addr, tail_bytes in tails:
-            self.phys_write(addr, tail_bytes)
-        self._last_ctl = bytes(new_ctl)
-        if ring_bytes:
-            self.stats["ring_bytes"] += ring_bytes
-        if discard:
-            return 0
-        delivered = self.merge(recs, time.monotonic_ns(), final=final, why=why,
-                               before_seq=before_seq, live=live)
-        return delivered if final else len(recs)
+            return end
 
     def _skip(self, cpu: int, buf: bytes, used: int, avail: int, tail: int, head: int,
               stale: int, one_slot: bool) -> int:
