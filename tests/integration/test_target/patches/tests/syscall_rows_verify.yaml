@@ -4,6 +4,18 @@
 # go to syscall_rows_verify.txt, which CI checks (see build.yaml). The script
 # adds *at syscalls whose directory fd is rendered by the path argument:
 # relative paths (the fd's path is shown) and absolute ones (it is not).
+#
+# tsc=unstable: the verifier checks that time_ns (the driver's local_clock())
+# never goes backwards within a thread. Under TCG the clocksource watchdog
+# can mark the TSC unstable a few seconds into boot ("sched_clock: Marking
+# unstable (4345433837, ...)<-(5255144219, ...)"), and local_clock() then
+# steps back almost a second, so events either side of that moment are out
+# of order. Starting with the TSC unstable leaves sched_clock in the mode it
+# would end up in anyway, with no step. Appended to base_config's
+# kernel_cmdline_append (the field concatenates).
+core:
+  kernel_cmdline_append: tsc=unstable
+
 plugins:
   syscalls_logger:
     verify_guest_rows: true
