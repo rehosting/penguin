@@ -270,6 +270,13 @@ def test_test_record_checksum_and_truncated_header(m):
     assert m.r.stats["test_bad"] == 1
     assert m.r.bad == ["5 trailing bytes"]
     assert m.r.stats["framing_errors"] == 1
+    # Tail stops at the last whole record; the rest is retried, then
+    # skipped and counted at the final drain.
+    assert m.r.read_ctl()[0]["tail"] == 2 * (32 + len(good))
+    assert m.r.stats["unparsed_retries"] == 1
+    m.r.final_drain()
+    assert m.r.stats["skipped_bytes"] == 5 and m.r.stats["skipped_regions"] == 1
+    assert m.r.read_ctl()[0]["tail"] == m.r.read_ctl()[0]["head"]
 
 
 def test_piggyback_and_direct_sync_interleave_without_false_loss(m, monkeypatch):
@@ -456,7 +463,7 @@ def test_bad_exec_preserves_next_exec_and_syscall(m, igloo_ko_isf):
     m.r.consumers[lr.REC_EXEC] = src.plugin.on_records
     proc = bytearray(ffi.sizeof("osi_proc"))
     ffi.from_buffer("osi_proc", proc).name_offset = len(proc)
-    good = struct.pack("<5H", 4, 0, 0, len(proc), len(proc)) + b"init" + proc + proc
+    good = lr.EXEC_FIXED.pack(5, 4, 0, 0, len(proc), len(proc)) + b"init" + proc + proc
     good += bytes(-len(good) % 8)
     buf = record(1, lr.REC_EXEC) + record(2, lr.REC_EXEC, good) + record(3)
     m.r.merge(lr.parse_records(buf), m.now)
@@ -634,7 +641,7 @@ def test_guest_protocol_rejects_legacy_tail_owner():
 def test_guest_doorbell_and_direct_share_host_tail(endian, monkeypatch):
     m = Machine(endian, mode="guest")
     m.r.start_timer(50)
-    assert m.r._timer is None
+    assert m.r._timer is not None  # gap expiry only, see test_guest_gap_expires
     m.publish(0, record(2))
     m.publish(1, record(1))
     assert m.r.drain("guest_timer") == 2
@@ -653,7 +660,7 @@ def test_guest_flush_racing_earlier_direct_record(monkeypatch):
     m = Machine(mode="guest")
     monkeypatch.setattr(lr.time, "monotonic_ns", lambda: m.now)
     m.r.start_timer(50)
-    assert m.r._timer is None
+    assert m.r._timer is not None  # gap expiry only, see test_guest_gap_expires
     m.publish(1, b"".join(record(i) for i in range(2, 6)))
     m.r.drain("flush")
     assert not m.received
@@ -675,3 +682,190 @@ def test_guest_doorbell_failed_second_read_leaves_both_tails(monkeypatch):
     assert not m.received and all(c["tail"] == 0 for c in m.r.read_ctl())
     m.r.final_drain()
     assert m.received == [1, 2]
+
+
+def test_head_read_fenced_before_record_bytes(m):
+    order = []
+    read = m.cpu_physical_memory_read
+
+    def logged(addr, buf, n):
+        order.append("ctl" if buf is m.r._cbuf else f"data{(addr - 512) // 256}")
+        read(addr, buf, n)
+
+    m.cpu_physical_memory_read = logged
+    m.r._rmb = lambda: order.append("fence")
+    m.r.drain("exit")
+    m.publish(0, record(1))
+    m.publish(1, record(2))
+    m.r.drain("doorbell")
+    # Nothing to read: no fence. Otherwise one, after head, before any data.
+    assert order == ["ctl", "ctl", "fence", "data0", "data1"]
+    assert m.received == [1, 2]
+
+
+@pytest.mark.parametrize("machine,libatomic", [("x86_64", True), ("aarch64", True), ("aarch64", False)])
+def test_acquire_fence_on_each_host(monkeypatch, machine, libatomic):
+    monkeypatch.setattr(lr.platform, "machine", lambda: machine)
+    if not libatomic:
+        def missing(name):
+            raise OSError(name)
+        monkeypatch.setattr(lr.ctypes, "CDLL", missing)
+    lr._acquire_fence()()
+
+
+@pytest.mark.parametrize("heals", [True, False])
+def test_torn_record_never_consumed_unparsed(m, heals):
+    """A reader that sees head before the bytes it covers (a stale lap or
+    garbage) keeps tail at the last whole record and retries; bytes that
+    still fail are skipped and counted, never silently."""
+    r = m.r
+    m.publish(0, record(1) + record(2) + record(3))
+    torn = m.data(0) + 32
+    saved = bytes(m.ram[torn:torn + 2])
+    m.ram[torn:torn + 2] = b"\0\0"
+    r.drain("doorbell")
+    assert m.received == [1]
+    assert r.read_ctl()[0]["tail"] == 32
+    assert r.stats["unparsed_retries"] == 1 and not r.stats["skipped_bytes"]
+    assert r.stats["framing_errors"] == 1
+    if heals:
+        m.ram[torn:torn + 2] = saved
+    r.drain("doorbell")
+    ctl = r.read_ctl()[0]
+    assert ctl["tail"] == ctl["head"] == 96
+    if heals:
+        assert m.received == [1, 2, 3] and not r.stats["skipped_bytes"]
+        r.logger.error.assert_not_called()
+    else:
+        assert m.received == [1]
+        assert r.stats["skipped_bytes"] == 64 and r.stats["skipped_regions"] == 1
+        r.logger.error.assert_called_once()
+        # The lost seqs are a gap like any other: the timer releases later ones.
+        m.publish(0, record(4))
+        r.drain("doorbell")
+        r.logger.error.reset_mock()
+        m.fire()
+        m.fire()
+        assert m.received == [1, 4] and r.stats["gap_seqs_skipped"] == 2
+
+
+def test_partial_drain_keeps_other_cpus_progress(m):
+    m.publish(0, record(1) + b"\xff" * 32)
+    m.publish(1, record(2))
+    m.r.drain("doorbell")
+    assert m.received == [1, 2]
+    assert [c["tail"] for c in m.r.read_ctl()] == [32, 32]
+
+
+def test_guest_gap_expires_after_one_period_without_reading_rings(monkeypatch):
+    """The guest's timer rings only while its rings hold data, so an idle
+    guest cannot release a record held behind a gap; the host tick does."""
+    m = Machine(mode="guest")
+    monkeypatch.setattr(lr, "time", SimpleNamespace(monotonic_ns=lambda: m.now,
+                                                    perf_counter_ns=lambda: m.now))
+    r = m.r
+    r.start_timer(10)
+    m.publish(0, record(2))
+    r.drain("guest_timer")
+    assert not m.received and r.held
+    snapshots = m.snapshots
+    m.fire()  # one period after the read: the gap has expired
+    assert m.received == [2] and not r.held
+    assert r.stats["gaps_skipped"] == 1 and r.stats["gap_seqs_skipped"] == 1
+    assert m.snapshots == snapshots  # the host tick never reads the rings
+    m.fire()
+    assert r.summary()["timer"]["empty"] == 1
+
+
+def test_guest_gap_expiry_skips_busy_and_retries(monkeypatch):
+    m = Machine(mode="guest")
+    monkeypatch.setattr(lr, "time", SimpleNamespace(monotonic_ns=lambda: m.now,
+                                                    perf_counter_ns=lambda: m.now))
+    r = m.r
+    r.start_timer(10)
+    m.publish(0, record(2))
+    r.drain("guest_timer")
+    with r.lock:
+        m.fire()
+    assert not m.received and r.stats["timer_skipped_busy"] == 1
+    m.fire()
+    assert m.received == [2]
+    assert r.stats["oldest_pending_ns_max"] <= 2 * 10 * MS
+
+
+def _syscalls_api(igloo_ko_isf, monkeypatch, ring):
+    from penguin.testing import load_module
+    path = Path(lr.__file__).with_name("syscalls.py")
+    mod, _ = load_module(str(path), real_isf=igloo_ko_isf)
+    monkeypatch.setitem(sys.modules, "apis.log_ring", lr)
+    api = mod.Syscalls.__new__(mod.Syscalls)
+    api._ring = ring
+    api._exec_routes = {}
+    api._exec_recent = mod.OrderedDict()
+    api._last_subscription_id = 5
+    return api
+
+
+def exec_record(seq, sub, tid=7, time_ns=None):
+    body = lr.EXEC_FIXED.pack(sub, 0, 0, 0, 0, 0) + bytes(6)
+    rec = lr.HDR.pack(lr.REC_MAGIC_VER, lr.REC_EXEC, 32 + len(body), seq,
+                      seq * 100 if time_ns is None else time_ns, 3, tid)
+    return rec + body
+
+
+def test_exec_records_routed_by_subscription_id(m, igloo_ko_isf, monkeypatch):
+    api = _syscalls_api(igloo_ko_isf, monkeypatch, m.r)
+    got = {4: [], 5: []}
+    api._exec_routes = {4: lambda rs: got[4].append([r.seq for r in rs]),
+                        5: lambda rs: got[5].append([r.seq for r in rs])}
+    m.r.consumers[lr.REC_EXEC] = api._on_exec_records
+    m.publish(0, exec_record(1, 4) + exec_record(2, 4) + exec_record(3, 5) + exec_record(4, 3))
+    m.publish(1, exec_record(5, 99) + exec_record(6, 4) + record(7))
+    m.fire()
+    # Order kept across consumers; a retired (3) or unknown (99) ID is counted.
+    assert got == {4: [[1, 2], [6]], 5: [[3]]}
+    assert m.r.stats["exec_cancelled"] == 1 and m.r.stats["exec_unknown"] == 1
+    assert m.received == [7] and m.r.stats["exec_records"] == 6
+
+
+def test_one_exec_seen_by_two_hooks_of_one_consumer_published_once(m, igloo_ko_isf, monkeypatch):
+    api = _syscalls_api(igloo_ko_isf, monkeypatch, m.r)
+    calls = []
+
+    class Source:
+        def on_records(self, rs):
+            calls.append([r.seq for r in rs])
+
+    source = Source()
+    # Each registration stores its own bound method object.
+    api._exec_routes = {4: source.on_records, 5: source.on_records}
+    assert api._exec_routes[4] is not api._exec_routes[5]
+    m.r.consumers[lr.REC_EXEC] = api._on_exec_records
+    # One execve matched both hooks (same task and capture time), then another.
+    m.publish(0, exec_record(1, 4, time_ns=50) + exec_record(2, 5, time_ns=50)
+              + exec_record(3, 5, time_ns=60))
+    m.fire()
+    assert calls == [[1, 3]] and m.r.stats["exec_dupes"] == 1
+
+
+def test_exec_full_ring_fallback_is_direct_and_ordered(m, igloo_ko_isf, monkeypatch):
+    """A full ring sends the exec snapshot directly with its own seq: the
+    committed predecessors go first, it is published once, and no gap is
+    left behind for later records."""
+    api = _syscalls_api(igloo_ko_isf, monkeypatch, m.r)
+    order = []
+    api._exec_routes = {4: lambda rs: order.extend(("exec", r.seq) for r in rs)}
+    m.r.consumers[lr.REC_EXEC] = api._on_exec_records
+    m.r.consumers[lr.REC_SYSCALL] = lambda rs: order.extend(("sys", r.seq) for r in rs)
+    m.publish(1, record(1) + record(2))
+    buf = exec_record(3, 4)
+    args = (None, 512, len(buf), 0, 0)
+    m.r.panda = SimpleNamespace(arch=SimpleNamespace(get_arg=lambda cpu, i, convention: args[i]))
+    mem = SimpleNamespace(read_bytes_panda=lambda cpu, addr, n: buf)
+    monkeypatch.setitem(sys.modules, "penguin", SimpleNamespace(plugins=SimpleNamespace(mem=mem)))
+    m.r.on_records_hypercall(None)
+    assert order == [("sys", 1), ("sys", 2), ("exec", 3)]
+    m.publish(0, record(4))
+    m.r.drain("exit")
+    assert order[-1] == ("sys", 4) and not m.r.held
+    assert m.r.stats["gaps_skipped"] == 0 and m.r.stats["records_hypercall"] == 1

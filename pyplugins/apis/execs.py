@@ -127,12 +127,13 @@ class Execs(Plugin):
                 self.logger.exception(f"exec_event seq {record.seq} publish failed")
 
     def _decode_entry(self, body):
-        sizes = struct.unpack_from("<5H", body)
-        end = 10 + sum(sizes)
+        # u64 subscription_id (routed by Syscalls), then the five lengths
+        sizes = struct.unpack_from("<5H", body, 8)
+        end = 18 + sum(sizes)
         if not 0 <= len(body) - end < 8 or any(body[end:]):
             raise ValueError("invalid exec record length or padding")
         fields = []
-        at = 10
+        at = 18
         for size in sizes:
             fields.append(bytes(body[at:at + size]))
             at += size

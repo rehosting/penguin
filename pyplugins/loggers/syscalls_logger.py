@@ -39,8 +39,8 @@ Arguments
   notifications (default False). Applies only to this logger's hooks. Verification and
   live callbacks remain synchronous.
 - ring: ``host`` (default) drains on host exits and a host timer; ``guest`` uses guest
-  notifications and a guest timer. In both modes the host reads and acknowledges the
-  per-CPU rings. ``off`` sends one exit per row.
+  notifications and a guest timer (plus a host tick that only expires seq gaps). In both
+  modes the host reads and acknowledges the per-CPU rings. ``off`` sends one exit per row.
 - ring_size, ring_doorbell_pct, ring_timer_ms, ring_guest_timer_ms: ring tuning (see
   ``Syscalls.configure_log_ring``).
 - ring_test_flags, ring_tick_us, ring_stats, ring_seqs: Testing (ring counters in log_ring.json,
@@ -233,7 +233,10 @@ class PyPandaSysLog(Plugin):
         ring: str = Field(default="host", description="host, guest or off (see the module docs)")
         ring_size: int = Field(default=0, description="log ring bytes per CPU (0: the driver's 64 KiB)")
         ring_doorbell_pct: int = Field(default=0, description="ring fill that rings the doorbell (0: 75; >100: never)")
-        ring_timer_ms: int = Field(default=50, description="drain period: host timer (host mode) or guest timer (guest mode); 0: none")
+        ring_timer_ms: int = Field(
+            default=50,
+            description="drain period: host timer (host mode) or guest timer and host gap expiry tick "
+                        "(guest mode); 0: none")
         ring_guest_timer_ms: int = Field(default=0, description="host mode: also a guest timer that rings the doorbell")
         ring_test_flags: int = Field(default=0, description="testing: igloo_ring_test flags")
         ring_tick_us: int = Field(default=0, description="testing: TICK period")

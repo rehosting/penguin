@@ -42,13 +42,14 @@ def test_snapshot_payload(source):
               proc(42, b'pre-exec'), proc(41, b'init'))
 
     def snapshot(fields, seq):
-        body = struct.pack('<5H', *map(len, fields)) + b''.join(fields)
+        body = struct.pack('<Q5H', 9, *map(len, fields)) + b''.join(fields)
         return SimpleNamespace(body=memoryview(body + bytes(-len(body) % 8)), seq=seq)
 
     record = snapshot(fields, 7)
     stats = Counter()
     source.manager.syscalls.log_ring = SimpleNamespace(stats=stats)
     malformed = SimpleNamespace(body=record.body[:-8], seq=6)
+    old_layout = SimpleNamespace(body=record.body[8:], seq=8)
     invalid = [
         snapshot(fields[:3] + (b'x', fields[4]), 1),
         snapshot(fields[:4] + (proc(41, b'init', -1),), 2),
@@ -56,6 +57,7 @@ def test_snapshot_payload(source):
         snapshot(fields[:4] + (proc(41, b'init', 5),), 4),
         snapshot(fields[:4] + (proc(41, b'x' * 17),), 5),
         malformed,
+        old_layout,
     ]
     source.plugin.on_records([*invalid, record])
     assert stats == {'exec_bad': len(invalid)}

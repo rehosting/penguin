@@ -15,7 +15,7 @@ from wrappers.ptregs_wrap import get_pt_regs_wrapper
 import functools
 import threading
 import struct
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from hyper.consts import HYPER_OP as hop
 
 # allows us to not include SyscallPrototype which is internal
@@ -594,6 +594,11 @@ class Syscalls(Plugin):
         # Guest-captured log records (see log_rows_supported()).
         # subscription_id -> consumer. Guest addresses are live portal handles only.
         self._row_loggers: Dict[int, Any] = {}
+        # subscription_id -> the exec snapshot consumer of that hook, and the
+        # last few snapshots routed (a syscall matching two hooks of one
+        # consumer yields two records for one exec)
+        self._exec_routes: Dict[int, Callable] = {}
+        self._exec_recent: "OrderedDict[tuple, None]" = OrderedDict()
         # syscall_event.syscall_name up to its first NUL -> name_id, once its
         # spec is sent; name_id -> the row logger's info for that name
         self._row_name_id: Dict[bytes, int] = {}
@@ -714,6 +719,7 @@ class Syscalls(Plugin):
             except BaseException:
                 with self._hook_lock:
                     self._registering.pop(handle, None)
+                    self._exec_routes.pop(config.get("subscription_id"), None)
                 raise
             with self._hook_lock:
                 # Unregister sees either a cancellable pending registration
@@ -723,6 +729,8 @@ class Syscalls(Plugin):
                     continue
             # Finish the guest transaction (including ownership of filter
             # allocations), but never publish a cancelled callback.
+            with self._hook_lock:
+                self._exec_routes.pop(config.get("subscription_id"), None)
             yield PortalCmd(hop.HYPER_OP_UNREGISTER_SYSCALL_HOOK, addr=ptr)
 
     def _publish_hook(self, hook_ptr, config, handle):
@@ -1000,7 +1008,8 @@ class Syscalls(Plugin):
         guest's per-CPU rings), ``"guest"`` (the guest triggers physical
         drains via synchronous doorbells) or ``"off"`` (one hypercall per record);
         ``size`` (bytes per CPU), ``doorbell_pct``, ``timer_ms`` (host timer
-        in host mode, guest timer in guest mode), ``test_flags``, ``tick_us``,
+        in host mode; in guest mode the guest's drain timer, and the host's
+        gap expiry tick), ``test_flags``, ``tick_us``,
         ``track_seqs`` (tests: keep every seq). ``delivery`` sets the minimum
         delivery for subsequently registered syscall record hooks, independently
         of the transport: ring (default), ring+flush or sync.
@@ -1159,6 +1168,39 @@ class Syscalls(Plugin):
                     self._row_declined(info, "record declined")
             except Exception as e:
                 self._row_declined(info, f"log_record failed: {e!r}")
+
+    def _on_exec_records(self, recs) -> None:
+        """Route exec snapshots to their hook's consumer by subscription ID,
+        keeping order. A retired or unknown ID is counted, not published, and
+        one exec seen by two hooks of the same consumer is published once."""
+        from apis.log_ring import EXEC_FIXED
+        stats = self._ring.stats
+        recent = self._exec_recent
+        out, target = [], None
+        for r in recs:
+            if len(r.body) < EXEC_FIXED.size:
+                stats["exec_bad"] += 1
+                continue
+            sub = EXEC_FIXED.unpack_from(r.body)[0]
+            consumer = self._exec_routes.get(sub)
+            if consumer is None:
+                retired = 0 < sub <= self._last_subscription_id
+                stats["exec_cancelled" if retired else "exec_unknown"] += 1
+                continue
+            key = (consumer, r.tgid, r.tid, r.time_ns)
+            if key in recent:
+                stats["exec_dupes"] += 1
+                continue
+            recent[key] = None
+            if len(recent) > 64:
+                recent.popitem(last=False)
+            if consumer != target and out:  # bound methods: compare, not identity
+                target(out)
+                out = []
+            target = consumer
+            out.append(r)
+        if out:
+            target(out)
 
     def _row_declined(self, info: Any, why: str) -> None:
         """Count a record that was not logged; warn once per name."""
@@ -1429,9 +1471,12 @@ class Syscalls(Plugin):
             mode = source.lock_delivery(bool(capable))
             if mode != "sync":
                 from apis.log_ring import REC_EXEC
-                self.log_ring.consumers[REC_EXEC] = source.on_records
+                self.log_ring.consumers[REC_EXEC] = self._on_exec_records
+                hook_config["exec_consumer"] = source.on_records
                 yield from self._send_ring_config()
-                init_data.update(exec_event=True, delivery=_DELIVERY[mode])
+                # Every subscriber is a snapshot observer: the guest captures
+                # only for an observe-only (read_only) hook.
+                init_data.update(exec_event=True, delivery=_DELIVERY[mode], read_only=True)
         # A live or exec fallback can be delayed past RCU retirement too.
         if self._subscription_ids_supported():
             with self._hook_lock:
@@ -1439,6 +1484,10 @@ class Syscalls(Plugin):
                     raise OverflowError("syscall subscription IDs exhausted")
                 self._last_subscription_id += 1
                 init_data["subscription_id"] = hook_config["subscription_id"] = self._last_subscription_id
+                if hook_config.get("exec_consumer") is not None:
+                    # Before the guest can capture: an exec snapshot cannot
+                    # be taken again later.
+                    self._exec_routes[self._last_subscription_id] = hook_config["exec_consumer"]
         if hook_config.get("log_row") is not None:
             init_data["log_row"] = True
             fast = bool(hook_config.get("read_only")) and hook_config.get("log_row_fast", True)
@@ -1714,6 +1763,7 @@ class Syscalls(Plugin):
         config = self._hook_info.pop(hook_ptr)
         if "subscription_id" in config:
             self._row_loggers.pop(config["subscription_id"], None)
+            self._exec_routes.pop(config["subscription_id"], None)
         self._hook_proto_cache.pop(hook_ptr, None)
 
         # 1. Remove from handle map

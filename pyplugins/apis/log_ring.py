@@ -10,15 +10,20 @@ The guest driver captures log records (format: igloo_driver
   from guest-physical memory and owns tail in both modes. It drains on
   doorbells, direct records and shutdown. ``host`` also drains on other
   exits and a host timer; ``guest`` instead issues synchronous doorbells
-  before portal calls and on a guest timer.
+  before portal calls and on a guest timer (the host timer then only
+  expires seq gaps, so a held record waits at most about two periods).
 
 Records are delivered to the consumer for their type, merged by seq within
-each drain.
+each drain. The host reads head, then (after an acquire fence pairing with
+the guest's release of head) the bytes it covers, and advances tail only
+past whole records it parsed.
 """
 
+import ctypes
 import heapq
 from itertools import groupby
 import json
+import platform
 import struct
 import threading
 import time
@@ -35,6 +40,8 @@ HDR = struct.Struct("<HHIQQII")          # magic_ver type len seq time_ns tgid t
 HDR_LEN = HDR.size                       # 32
 SYSCALL_FIXED = struct.Struct("<QqHBBB3x")  # hook ret name_id nargs flags nblobs
 TEST_FIXED = struct.Struct("<IIII")      # cpu nest n csum
+EXEC_FIXED = struct.Struct("<Q5H")       # subscription_id, then the lengths of
+#                                          filename argv envp proc parent
 
 # Legacy guest mode 1 had a guest-owned tail. Never reuse it: old drivers
 # reject mode 3 and new drivers reject mode 1, leaving logging direct.
@@ -48,6 +55,31 @@ CTL_FIELDS = ("head", "tail", "dropped", "size", "data_pa", "data_va",
               "doorbells", "max_used", "nested", "drains")
 # struct igloo_ring_config
 CFG_FMT = "IIIIIIIIQQII"
+
+
+def _acquire_fence() -> Callable[[], None]:
+    """A fence ordering this thread's earlier loads (a ring's head) before
+    its later ones (the bytes head covers), for memory a vCPU thread writes.
+    x86 never reorders loads with older loads; weakly ordered hosts need a
+    real barrier, which Python cannot emit itself."""
+    if platform.machine().lower() in ("x86_64", "amd64", "i386", "i686"):
+        return lambda: None
+    try:
+        fence = ctypes.CDLL("libatomic.so.1").atomic_thread_fence
+    except (OSError, AttributeError):
+        fence = None
+    if fence is not None:
+        fence.argtypes = [ctypes.c_int]
+        fence.restype = None
+        return lambda: fence(2)  # __ATOMIC_ACQUIRE
+    # Best effort without libatomic: a lock round trip is an acquiring and a
+    # releasing atomic read-modify-write.
+    lock = threading.Lock()
+
+    def lock_fence():
+        lock.acquire()
+        lock.release()
+    return lock_fence
 
 
 class Record:
@@ -71,6 +103,12 @@ class Record:
 def parse_records(buf: bytes, bad: Optional[List[str]] = None) -> List[Record]:
     """Split a buffer of whole records. Stops at the first malformed header
     (noted in ``bad``)."""
+    return parse_prefix(buf, bad)[0]
+
+
+def parse_prefix(buf: bytes, bad: Optional[List[str]] = None):
+    """(records, bytes they span): the whole records before the first
+    malformed header or the trailing bytes (noted in ``bad``)."""
     out = []
     mv = memoryview(buf)
     at, end = 0, len(buf)
@@ -80,12 +118,12 @@ def parse_records(buf: bytes, bad: Optional[List[str]] = None) -> List[Record]:
         if magic != REC_MAGIC_VER or ln < HDR_LEN or ln & 7 or at + ln > end:
             if bad is not None:
                 bad.append(f"bad header at {at}/{end}: magic={magic:#x} len={ln}")
-            return out
+            return out, at
         out.append(Record(typ, seq, tns, tgid, tid, mv[at + HDR_LEN:at + ln]))
         at += ln
     if at != end and bad is not None:
         bad.append(f"{end - at} trailing bytes")
-    return out
+    return out, at
 
 
 def decode_syscall(rec: Record):
@@ -185,6 +223,10 @@ class LogRing:
         self._last_ctl = None
         self._last_read_ns = 0
         self._cbuf = None
+        self._rmb = _acquire_fence()
+        # cpu -> tail left before bytes that did not parse; the same bytes
+        # failing again at the next drain are skipped (and counted)
+        self._unparsed: Dict[int, int] = {}
         # tests: one tuple per delivered record, and the timer's own timings
         self.lat: Optional[list] = None
         self._expedited = []  # tracing only: [seq, first missing, last missing]
@@ -407,13 +449,16 @@ class LogRing:
             c(rs)
 
     def _parse(self, buf: bytes) -> List[Record]:
+        return self._parse_prefix(buf)[0]
+
+    def _parse_prefix(self, buf: bytes):
         bad = []
-        recs = parse_records(buf, bad)
+        recs, used = parse_prefix(buf, bad)
         if bad:
             self.stats["framing_errors"] += 1
             if len(self.bad) < 50:
                 self.bad.extend(bad)
-        return recs
+        return recs, used
 
     def on_records_hypercall(self, cpu) -> None:
         """IGLOO_HYP_LOG_RECORDS: (va1, len1, va2, len2)."""
@@ -557,6 +602,7 @@ class LogRing:
         recs: List[Record] = []
         tails = []
         ring_bytes = 0
+        fenced = False
         for cpu in range(self.ncpus):
             head, tail, dropped, size, data_pa = self._ctl.unpack_from(raw, cpu * stride)[:5]
             if dropped != self.drop_reported[cpu]:
@@ -571,6 +617,11 @@ class LogRing:
             if avail > size:
                 self.stats["head_behind_tail"] += 1
                 continue
+            if not fenced:
+                # Pairs with the guest's release of head: no byte below is
+                # older than the head read above.
+                self._rmb()
+                fenced = True
             mask = size - 1
             off = tail & mask
             first = min(avail, size - off)
@@ -579,13 +630,29 @@ class LogRing:
                 buf += self.phys_read(data_pa, avail - first)
             if len(buf) != avail:
                 raise ValueError(f"short physical ring read on CPU {cpu}: {len(buf)} of {avail}")
-            got = self._parse(buf)
+            got, used = self._parse_prefix(buf)
             for r in got:
                 r.prev_ns, r.read_ns, r.how = prev_ns, read_ns, why
             recs.extend(got)
-            ring_bytes += avail
-            if consume:
-                t = struct.pack(self.e + "I", head)
+            ring_bytes += used
+            end = (tail + used) & 0xFFFFFFFF
+            if used == avail:
+                self._unparsed.pop(cpu, None)
+            elif why == "final" or (not used and self._unparsed.get(cpu) == tail):
+                # Not a racing read: the same bytes failed twice (or there
+                # is no next drain). Give the guest its space back.
+                self.stats["skipped_bytes"] += avail - used
+                self.stats["skipped_regions"] += 1
+                self.logger.error(f"log ring CPU {cpu}: skipped {avail - used} unparsable bytes "
+                                  f"at offset {end:#x}")
+                self._unparsed.pop(cpu, None)
+                end = head
+            else:
+                # Keep them for the next drain, never behind a later tail.
+                self.stats["unparsed_retries"] += 1
+                self._unparsed[cpu] = end
+            if consume and end != tail:
+                t = struct.pack(self.e + "I", end)
                 tails.append((self.ctl_pa + cpu * stride + 4, t))
                 new_ctl[cpu * stride + 4:cpu * stride + 8] = t
         # Don't consume CPU 0 if CPU 1's snapshot fails: the whole batch
@@ -627,10 +694,12 @@ class LogRing:
             return
         # Both timers drive the same merge. A doorbell can race a synchronous
         # record on another CPU, so guest-triggered drains need a hold too.
+        # In guest mode the driver drains on its own timer, but it rings only
+        # while its rings hold data: an idle guest would leave a held record
+        # waiting for the next unrelated exit. The host timer then expires
+        # gaps without reading the rings.
         period = ms * 1_000_000
         self.gap_ns = period * 9 // 10
-        if self.mode == MODES["guest"]:
-            return  # The driver already armed the guest timer.
         ffi, lib = self._phys()
         self._timer_ms = ms
         timer = self._timer = ffi.new("char[]", 256)
@@ -647,10 +716,9 @@ class LogRing:
             n = -1
             skipped = self.stats["timer_skipped_busy"]
             try:
-                if self.mode == MODES["host"]:
-                    n = self.drain("timer")
-                    if self.stats["timer_skipped_busy"] != skipped:
-                        n = -1
+                n = self.drain("timer") if self.mode == MODES["host"] else self.expire_held()
+                if self.stats["timer_skipped_busy"] != skipped:
+                    n = -1
             except Exception as e:  # never raise into QEMU
                 self.logger.error(f"log ring timer drain: {e!r}")
             # Anchor to the original cadence, skipping missed ticks rather
@@ -676,6 +744,20 @@ class LogRing:
         lib.timer_init_full(timer, ffi.NULL, 0, 1, 0, self._timer_cb, ffi.NULL)
         self._timer_due = lib.qemu_clock_get_ns(0) + period
         lib.timer_mod(timer, self._timer_due)
+
+    def expire_held(self) -> int:
+        """Guest mode's host tick: release records whose gap has expired."""
+        if not self.held or self._final:
+            return 0
+        if not self.lock.acquire(blocking=False):
+            self.stats["timer_skipped_busy"] += 1
+            return 0
+        try:
+            if not self.held or self._final:
+                return 0
+            return self.merge([], time.monotonic_ns(), why="timer")
+        finally:
+            self.lock.release()
 
     def stop_timer(self) -> None:
         with self._timer_lock:

@@ -19,6 +19,7 @@ def api(igloo_ko_isf, monkeypatch):
     obj._hook_info = {}
     obj._pending_hooks = []
     obj._registering = {}
+    obj._exec_routes = {}
     obj._hook_lock = threading.RLock()
     obj._ring = Mock(lock=threading.RLock(), mode=2)
     plugins = Mock()
@@ -128,8 +129,12 @@ def test_exec_registration_without_syscall_logger(api, monkeypatch, capable, mod
     assert not config['read_only'] and 'log_row' not in data
     if wire is None:
         assert 'exec_event' not in data and not obj._ring.consumers
+        assert not data.get('read_only') and not obj._exec_routes
         obj._send_ring_config.assert_not_called()
     else:
-        assert data['exec_event'] and data['delivery'] == wire
-        assert obj._ring.consumers == {3: source.on_records}
+        # Snapshots only for an observe-only hook; routed by its ID from
+        # before the guest can capture one.
+        assert data['exec_event'] and data['delivery'] == wire and data['read_only']
+        assert obj._ring.consumers == {3: obj._on_exec_records}
+        assert obj._exec_routes == {1: source.on_records}
         obj._send_ring_config.assert_called_once()
