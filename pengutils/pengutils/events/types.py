@@ -318,3 +318,46 @@ class ProcExit(Event):
 
     def __str__(self):
         return f"ProcExit: pid={self.pid} code={self.code} ({self.reason})"
+
+
+class LogDrop(Event):
+    """
+    LogDrop Event
+    =============
+    Guest log records that were lost, in the guest or on the host. Counters
+    do not identify which event types or database rows were affected.
+
+    Attributes
+    ----------
+    source : str
+        ``"log_ring"`` for losses in the record transport, across all of its
+        consumers; a consumer names itself.
+    cpu : int
+        The guest CPU whose ring lost them, or -1 (not tied to a ring).
+    count : int
+        How many were lost, in the unit of ``reason``.
+    reason : str
+        ``"ring_full"``: records the guest dropped on a full ring, since the
+        last LogDrop for this CPU. Host-side losses: ``"unparsable_bytes"``
+        (bytes skipped in a ring: malformed, or never committed),
+        ``"stale"`` (records of a previous lap skipped), ``"read_failed"``
+        (direct record batches that could not be read), ``"unclaimed"`` (a
+        record type without a consumer), ``"consumer_failed"`` (records whose
+        consumer raised), ``"ring_corrupt"`` (rings stopped because their
+        control entry changed) and ``"ring_unavailable"`` (count 0: the guest
+        could not allocate rings, so every record costs an exit). Consumers
+        add their own reasons.
+    """
+    __tablename__ = "log_drop"
+    id: Mapped[int] = mapped_column(ForeignKey("event.id"), primary_key=True)
+    source: Mapped[str]
+    cpu: Mapped[int]
+    count: Mapped[int]
+    reason: Mapped[str]
+
+    __mapper_args__ = {
+        "polymorphic_identity": "log_drop",
+    }
+
+    def __str__(self):
+        return f"LogDrop: {self.count} {self.source} {self.reason} on cpu {self.cpu}"

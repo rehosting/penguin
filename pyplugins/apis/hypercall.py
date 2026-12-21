@@ -24,6 +24,10 @@ class Hypercall(Plugin):
 
     def __init__(self) -> None:
         self.handlers: DefaultDict[int, List[Callable]] = defaultdict(list)
+        # run before any hypercall's handlers (the log ring's drain), except
+        # for the numbers in _pre_skip
+        self._pre_dispatch: List[Callable] = []
+        self._pre_skip: set = set()
         self.qemu_compats = []
         self._bind_active_qemu_compats()
 
@@ -55,6 +59,13 @@ class Hypercall(Plugin):
             self.handlers[alias].append(func)
             self._register_qemu_hypercall(alias)
         return func
+
+    def add_pre_dispatch(self, func: Callable, skip=()) -> None:
+        """Call ``func(cpu, nr)`` before handling any hypercall whose number
+        is not in ``skip``."""
+        self._pre_dispatch.append(func)
+        for nr in skip:
+            self._pre_skip.update(_hypercall_aliases(nr))
 
     def hypercall(self, nr: int) -> Callable[[Callable], Callable]:
         def decorator(func: Callable) -> Callable:
@@ -101,6 +112,13 @@ class Hypercall(Plugin):
                 break
         if not handlers:
             return 1
+
+        if self._pre_dispatch and nr not in self._pre_skip:
+            for pre in self._pre_dispatch:
+                try:
+                    pre(cpu, nr)
+                except Exception as exc:
+                    self.logger.exception("pre-dispatch %r failed before %#x: %s", pre, nr, exc)
 
         for handler in handlers:
             try:

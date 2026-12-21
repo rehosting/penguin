@@ -86,3 +86,13 @@ def test_syscall_query_works_on_a_db_without_identity_columns(tmp_path):
         (sc,) = sess.query(Syscall).filter(Syscall.retno >= 0).all()
         assert (sc.name, sc.retno, sc.procname) == ("sys_read", 3, "p")
         assert [type(e) for e in sess.query(Event).all()] == [Syscall]
+
+
+def test_log_drop_reason():
+    from pengutils.events import LogDrop
+    sess = _session()
+    sess.add(LogDrop(procname="[log ring]", proc_id=0, source="log_ring", cpu=-1, count=3,
+                     reason="unclaimed"))
+    sess.commit()
+    drop = sess.query(LogDrop).one()
+    assert drop.reason == "unclaimed" and str(drop) == "LogDrop: 3 log_ring unclaimed on cpu -1"
