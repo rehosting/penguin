@@ -1492,32 +1492,44 @@ class IGLOOPluginManager:
                    + [p for p in by_load if getattr(type(p), "unload_last", False)])
         # Publishers of guest-buffered records (drain_before_unload) hand them
         # over before any subscriber's uninit. Only the first caller drains:
-        # the run loop's finally can come after qemu_cleanup, when guest
-        # memory is gone. A caller on another thread waits for that drain,
-        # then unloads as before (waiting for each uninit, see unload()). Only
-        # a re-entrant call from inside a drain returns at once: unloading
-        # there would close subscribers before the drain delivered to them.
+        # a later call (the run loop's finally) may come when guest memory
+        # is gone. A caller on another thread waits for that drain, at most
+        # UNINIT_WAIT, then unloads as before (waiting for each uninit, see
+        # unload()). Only a re-entrant call from inside a drain returns at
+        # once: unloading there would close subscribers before the drain
+        # delivered to them.
         if self._drain_thread == threading.get_ident():
             return
-        with self._drain_lock:
-            if not self._drained:
-                self._drain_thread = threading.get_ident()
-                try:
-                    for plugin in ordered:
-                        if callable(getattr(type(plugin), "drain_before_unload", None)):
-                            try:
-                                plugin.drain_before_unload()
-                            except Exception as e:
-                                self.logger.exception(f"{type(plugin).__name__} final drain failed: {e!r}")
-                finally:
-                    self._drain_thread = None
-                    self._drained = True
+        if not self._drain_lock.acquire(timeout=UNINIT_WAIT):
+            self.logger.warning(f"the final drain is still running after {UNINIT_WAIT:.0f}s in "
+                                "another thread; unloading without waiting for it")
+        else:
+            try:
+                self._final_drain(ordered)
+            finally:
+                self._drain_lock.release()
         for plugin in ordered:
             try:
                 self.unload(plugin)
             except Exception as e:
                 self.logger.exception(
                     f"{type(plugin).__name__}.uninit() failed, unloading the other plugins: {e!r}")
+
+    def _final_drain(self, ordered: List[Plugin]) -> None:
+        """unload_all(), with _drain_lock: each drain_before_unload, once."""
+        if self._drained:
+            return
+        self._drain_thread = threading.get_ident()
+        try:
+            for plugin in ordered:
+                if callable(getattr(type(plugin), "drain_before_unload", None)):
+                    try:
+                        plugin.drain_before_unload()
+                    except Exception as e:
+                        self.logger.exception(f"{type(plugin).__name__} final drain failed: {e!r}")
+        finally:
+            self._drain_thread = None
+            self._drained = True
 
     def begin_work(self, description: str, expected_s: Optional[float] = None) -> PendingWork:
         """Register work a shutdown request waits for. Call ``done()`` on the handle when it ends.

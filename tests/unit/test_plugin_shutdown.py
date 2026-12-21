@@ -7,6 +7,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -250,6 +251,37 @@ def test_concurrent_unload_all_waits_for_the_drain_then_unloads(manager):
     second.join(5)
     first.join(5)
     assert not second.is_alive() and uninit == ["files written"]
+
+
+def test_waiting_for_another_threads_drain_is_bounded(manager, monkeypatch):
+    """A drain that hangs (a consumer stuck, or one that needs the BQL this
+    caller holds) must not hang shutdown."""
+    monkeypatch.setattr(plugin_manager, "UNINIT_WAIT", 0.1)
+    in_drain, release, uninit = threading.Event(), threading.Event(), []
+
+    class Publisher(plugin_manager.Plugin):
+        load_time = 1
+
+        def drain_before_unload(self):
+            in_drain.set()
+            release.wait(5)
+
+    class Subscriber(plugin_manager.Plugin):
+        load_time = 2
+
+        def uninit(self):
+            uninit.append("files written")
+    manager.plugins = dict(a=Publisher(), b=Subscriber())
+    manager.logger = Mock()
+    first = threading.Thread(target=manager.unload_all, daemon=True)
+    first.start()
+    assert in_drain.wait(5)
+    manager.unload_all()                 # returns after UNINIT_WAIT
+    assert uninit == ["files written"]
+    assert "still running" in str(manager.logger.warning.call_args)
+    release.set()
+    first.join(5)
+    assert uninit == ["files written"]   # once
 
 
 def test_unload_all_continues_past_an_uninit_that_raises(manager, monkeypatch):
