@@ -6,6 +6,7 @@ import importlib.util
 import json
 import struct
 import sys
+import threading
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -13,7 +14,7 @@ from unittest.mock import Mock
 import pydantic
 import pytest
 
-from test_log_ring import Machine, lr, record
+from test_log_ring import OTHER, SIZE, Machine, Qemu, lr, record
 
 PLUGIN = Path(__file__).resolve().parents[2] / "pyplugins/apis/log_records.py"
 RECORDS, DOORBELL, PORTAL_UP, RING_OP = 0x133D, 0x133E, 0x1001, 77
@@ -75,11 +76,12 @@ def load(monkeypatch, tmp_path):
     return load
 
 
-def _configure(p, reply_flags=lr.F_SEQ_AT_RESERVE | lr.F_COMMIT, mode=None, size=4096):
+def _configure(p, reply_flags=lr.F_SEQ_AT_RESERVE | lr.F_COMMIT, mode=None, size=4096,
+               ctl_pa=0x2000, ncpus=2):
     gen = p._send_config()
     cmd = next(gen)
     sent = CFG.unpack(cmd.data)
-    reply = CFG.pack(sent[0] if mode is None else mode, *sent[1:6], 2, 64, 0x2000, 0, size, reply_flags)
+    reply = CFG.pack(sent[0] if mode is None else mode, *sent[1:6], ncpus, 64, ctl_pa, 0, size, reply_flags)
     with pytest.raises(StopIteration):
         gen.send(reply)
     return cmd, sent
@@ -91,13 +93,19 @@ def test_args_defaults_and_validation(load):
     Args = load().mod.LogRecords.Args
     a = Args()
     assert a.ring == "off" and a.ring_timer_ms == 50
-    for bad in ({"ring_timer_ms": 0}, {"ring_timer_ms": -5}, {"ring": "on"}, {"ring_size": -1}):
+    for bad in ({"ring_timer_ms": 0}, {"ring_timer_ms": -5}, {"ring": "on"}, {"ring_size": -1},
+                {"ring_size": 2048}, {"ring_size": 3 * 4096}, {"ring_size": 2 << 20},
+                {"ring_timer_ms": 2**32}, {"ring_doorbell_pct": 2**32}, {"ring_guest_timer_ms": 2**32}):
         with pytest.raises(pydantic.ValidationError):
             Args(**bad)
 
 
 @pytest.mark.parametrize("bad,match", [({"ring_timer_ms": 0}, "must be positive"),
-                                       ({"ring_size": 3000}, "power of two")])
+                                       ({"ring_timer_ms": 2**32}, "u32"),
+                                       ({"ring_size": 3000}, "power of two"),
+                                       ({"ring_size": 2048}, "power of two"),
+                                       ({"ring_size": 2 << 20}, "power of two"),
+                                       ({"ring_guest_timer_ms": 2**32}, "u32")])
 def test_init_rejects_what_the_schema_cannot(load, bad, match):
     with pytest.raises((ValueError, pydantic.ValidationError), match=match):
         load(bad)
@@ -143,13 +151,14 @@ def test_host_mode_configures_once_per_kernel(load):
     cmd, sent = _configure(p)
     assert cmd.op == RING_OP and cmd.size == CFG.size
     assert sent[:6] == (2, 8192, 0, 0, 0, 0)  # no guest timer in host mode by default
-    p.ring.configured.assert_called_once_with(2, 2, 64, 0x2000, 4096, lr.F_SEQ_AT_RESERVE | lr.F_COMMIT)
-    p.ring.start_timer.assert_called_once_with(20)
+    p.ring.configured.assert_called_once_with(2, 2, 64, 0x2000, 4096, lr.F_SEQ_AT_RESERVE | lr.F_COMMIT,
+                                              period_ms=20, requested=8192)
+    p.ring.start_timer.assert_called_once_with()
+    p.ring.install_qemu_hooks.assert_called_once_with(p._on_system_reset)
     p.pl.hypercall.add_pre_dispatch.assert_called_once()
-    assert p.pl.hypercall.add_pre_dispatch.call_args.kwargs["skip"] == (DOORBELL, RECORDS)
-    # A second portal window (or kernel up hypercall) does nothing more.
+    assert p.pl.hypercall.add_pre_dispatch.call_args.kwargs["skip"] == (DOORBELL, RECORDS, PORTAL_UP)
+    # A second portal window does nothing more.
     assert list(p._send_config()) == []
-    p._on_portal_up(0)
     assert p.pl.portal.queue_interrupt.call_count == 1
 
 
@@ -158,7 +167,8 @@ def test_guest_mode_sends_its_timer_to_the_guest(load):
     p.ring = Mock(stats={}, lock=Mock(__enter__=Mock(), __exit__=Mock(return_value=False)))
     _, sent = _configure(p)
     assert sent[0] == 3 and sent[3] == 50
-    p.ring.start_timer.assert_called_once_with(50)
+    assert p.ring.configured.call_args.kwargs["period_ms"] == 50
+    p.ring.start_timer.assert_called_once_with()
 
 
 def test_allocation_failure_is_visible(load):
@@ -185,7 +195,8 @@ def test_reduced_size_and_missing_commit_words_are_reported(load):
     p.ring._ffi = p.ring._lib = Machine()
     _configure(p, reply_flags=lr.F_SIZE_REDUCED)
     assert p.ring.stats["ring_size_reduced"] == 4096 and p.ring.ctl_pa == 0x2000
-    assert p.logger.warning.call_count == 2
+    warnings = " ".join(str(c) for c in p.logger.warning.call_args_list)
+    assert "reduced the ring" in warnings and "no commit words" in warnings
 
 
 # ---- doorbells and reboot ----
@@ -199,7 +210,7 @@ def test_doorbells_drain_and_reboot_resets_for_the_next_kernel(load):
     p.ring.drain.assert_called_once_with("flush")
     p.panda.arch.get_arg.return_value = lr.DB_REBOOT
     p._on_doorbell(0)
-    p.ring.reset_after_reboot.assert_called_once_with()
+    p.ring.reset.assert_called_once_with(drain=True)
     assert not p._configured
     # The next kernel enables portal interrupts: configure its rings.
     p._on_portal_up(0)
@@ -216,7 +227,7 @@ def test_reboot_end_to_end_reconfigures_without_a_second_pre_dispatch(load, cloc
     p._on_doorbell(0)
     assert machine.received == [1] and not p.ring.ctl_pa
     p.ring._ffi = p.ring._lib = machine
-    _configure(p, size=256)
+    _configure(p)
     assert p.ring.ctl_pa == 0x2000 and p.pl.hypercall.add_pre_dispatch.call_count == 1
 
 
@@ -225,15 +236,13 @@ def test_reboot_end_to_end_reconfigures_without_a_second_pre_dispatch(load, cloc
 def test_claim_is_one_consumer_per_type(load):
     p = load()
     got = []
-    p.claim(lr.REC_SOCKET, got.extend, name="netbinds")
+    p.claim(OTHER, got.extend, name="netbinds")
     with pytest.raises(ValueError, match="already claimed by netbinds"):
-        p.claim(lr.REC_SOCKET, print)
-    with pytest.raises(ValueError, match="TEST"):
-        p.claim(lr.REC_TEST, print)
-    rec = lr.parse_records(record(1, lr.REC_SOCKET))
+        p.claim(OTHER, print)
+    rec = lr.parse_records(record(1, OTHER))
     p.ring.deliver(rec, "hypercall")
     assert got == rec
-    p.release(lr.REC_SOCKET)
+    p.release(OTHER)
     p.ring.on_loss = Mock()
     p.ring.deliver(rec, "hypercall")
     p.ring.on_loss.assert_called_once_with("unclaimed", -1, 1)
@@ -262,3 +271,111 @@ def test_final_drain_before_unload_and_stats(load, tmp_path, clock):
     p.uninit()
     stats = json.loads((tmp_path / "log_ring.json").read_text())
     assert stats["final_records"] == 1 and stats["mode"] == 2
+
+
+def test_testing_knobs_are_gone(load):
+    fields = load().mod.LogRecords.Args.model_fields
+    assert "ring_test_flags" not in fields and "ring_tick_us" not in fields
+
+
+# ---- review regressions ----
+
+@pytest.mark.parametrize("ncpus,size", [(2**32 - 1, 4096), (2, 1 << 31), (2, 8192)])
+def test_out_of_bounds_config_reply_is_rejected_and_visible(load, ncpus, size):
+    p = load({"ring": "host"})   # asked for the default size (64 KiB)
+    p.ring._ffi = p.ring._lib = Machine()
+    p.ring.on_loss = Mock()
+    if size == 8192:
+        p.cfg["size"] = 4096     # more than asked for
+    _configure(p, ncpus=ncpus, size=size)
+    assert not p.ring.ctl_pa and p.ring._layout == []
+    p.ring.on_loss.assert_called_once_with("ring_rejected", -1, 0)
+    p.pl.hypercall.add_pre_dispatch.assert_not_called()
+
+
+def _live(load, clock):
+    """The plugin over the fake machine, configured from a real reply."""
+    p = load({"ring": "host", "ring_timer_ms": 10})
+    machine = clock(Qemu(flags=lr.F_SEQ_AT_RESERVE | lr.F_COMMIT))
+    machine.r.consumers.clear()
+    p.ring = machine.r
+    p.ring.on_loss = Mock()
+    p.claim(lr.REC_SYSCALL, lambda rs: machine.received.extend(x.seq for x in rs))
+    _configure(p, ctl_pa=machine.ctl(0), size=SIZE)
+    assert p._configured and p.ring.ctl_pa and machine.due is not None
+    return p, machine
+
+
+def test_unclean_reset_tears_down_like_reboot_and_the_next_kernel_reconfigures(load, clock):
+    p, m = _live(load, clock)
+    assert len(m.resets) == 1
+    m.append(0, record(1))
+    p.ring.drain("timer")
+    assert m.received == [1]
+    # Panic + watchdog reset: no REBOOT doorbell. QEMU runs the reset hook.
+    m.resets[0](None)
+    assert not p._configured and not p.ring.ctl_pa and m.due is None
+    # The new kernel reuses CPU 0's ctl page (head/tail bytes only).
+    struct.pack_into("<II", m.ram, m.ctl(0), 0xC8, 0x08)
+    before = bytes(m.ram)
+    p.ring.drain("timer")
+    p.ring.drain_live()
+    assert bytes(m.ram) == before and m.received == [1]
+    p.ring.on_loss.assert_called_once_with("reset", -1, 0)
+    # The next kernel enables portal interrupts: configure its rings.
+    p.pl.portal.queue_interrupt.reset_mock()
+    p._on_portal_up(0)
+    p.pl.portal.queue_interrupt.assert_called_once_with("log_records")
+    for cpu in range(2):
+        m.new_ctl(cpu)
+    _configure(p, ctl_pa=m.ctl(0), size=SIZE)
+    m.append(0, record(1))
+    p.ring.drain("exit")
+    assert m.received == [1, 1] and p.ring.stats["late"] == 0
+
+
+def test_portal_up_after_configuration_is_a_new_kernel(load, clock):
+    """No reset hook (or one that never fired): the next kernel enabling
+    portal interrupts is the generation check."""
+    p, m = _live(load, clock)
+    m.append(0, record(1))
+    m.append(1, record(3))
+    p.ring.drain("exit")
+    struct.pack_into("<II", m.ram, m.ctl(0), 0xC8, 0x08)
+    before = bytes(m.ram)
+    p.pl.portal.queue_interrupt.reset_mock()
+    p._on_portal_up(0)
+    assert m.received == [1, 3]           # held records delivered, rings not read
+    assert bytes(m.ram) == before and not p.ring.ctl_pa and not p._configured
+    p.pl.portal.queue_interrupt.assert_called_once_with("log_records")
+    assert p.ring.stats["new_kernel_unannounced"] == 1
+
+
+def test_reboot_doorbell_then_reset_counts_one_reboot(load, clock):
+    p, m = _live(load, clock)
+    p.panda.arch.get_arg.return_value = lr.DB_REBOOT
+    m.append(0, record(1))
+    p._on_doorbell(0)
+    m.resets[0](None)                      # the reboot's own reset
+    assert m.received == [1]
+    assert p.ring.stats["reboots"] == 1 and not p.ring.stats["resets"]
+    p.ring.on_loss.assert_not_called()
+
+
+def test_release_inside_a_consumer_does_not_deadlock(load):
+    p = load({"ring": "host"})
+    done = threading.Event()
+
+    def consumer(recs):
+        p.release(OTHER)                 # e.g. stop after an error
+        p.claim(OTHER + 1, print)
+        done.set()
+    p.claim(OTHER, consumer)
+
+    def vcpu():
+        p.ring.deliver(lr.parse_records(record(1, OTHER)), "hypercall")
+    t = threading.Thread(target=vcpu, daemon=True)
+    t.start()
+    assert done.wait(2)
+    t.join(2)
+    assert OTHER not in p.ring.consumers and OTHER + 1 in p.ring.consumers

@@ -221,6 +221,37 @@ def test_drain_finishes_before_unload_and_never_retries_after_cleanup(manager):
     assert order == ["start", "finish", "unload"]
 
 
+def test_concurrent_unload_all_waits_for_the_drain_then_unloads(manager):
+    """A second shutdown path on another thread (PANDA pre-shutdown, the
+    signal watcher) must not return before the final files exist."""
+    in_drain, release, uninit = threading.Event(), threading.Event(), []
+
+    class Publisher(plugin_manager.Plugin):
+        load_time = 1
+
+        def drain_before_unload(self):
+            in_drain.set()
+            release.wait(5)
+
+    class Subscriber(plugin_manager.Plugin):
+        load_time = 2
+
+        def uninit(self):
+            uninit.append("files written")
+    manager.plugins = dict(a=Publisher(), b=Subscriber())
+    first = threading.Thread(target=manager.unload_all)
+    first.start()
+    assert in_drain.wait(5)
+    second = threading.Thread(target=manager.unload_all)
+    second.start()
+    second.join(0.2)
+    assert second.is_alive() and uninit == []   # waiting, not returned
+    release.set()
+    second.join(5)
+    first.join(5)
+    assert not second.is_alive() and uninit == ["files written"]
+
+
 def test_unload_all_continues_past_an_uninit_that_raises(manager, monkeypatch):
     # Review found that one raising uninit() (e.g. the VPN's wait timing out)
     # stopped unload_all() there: later plugins lost their final files and

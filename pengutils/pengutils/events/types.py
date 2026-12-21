@@ -324,14 +324,14 @@ class LogDrop(Event):
     """
     LogDrop Event
     =============
-    Guest log records that were lost, in the guest or on the host. Counters
-    do not identify which event types or database rows were affected.
+    Guest log records that the record transport lost, in the guest or on the
+    host. Counters do not identify which event types or database rows were
+    affected. The table is only created in a database that has a row.
 
     Attributes
     ----------
     source : str
-        ``"log_ring"`` for losses in the record transport, across all of its
-        consumers; a consumer names itself.
+        ``"log_ring"``.
     cpu : int
         The guest CPU whose ring lost them, or -1 (not tied to a ring).
     count : int
@@ -339,16 +339,22 @@ class LogDrop(Event):
     reason : str
         ``"ring_full"``: records the guest dropped on a full ring, since the
         last LogDrop for this CPU. Host-side losses: ``"unparsable_bytes"``
-        (bytes skipped in a ring: malformed, or never committed),
-        ``"stale"`` (records of a previous lap skipped), ``"read_failed"``
-        (direct record batches that could not be read), ``"unclaimed"`` (a
-        record type without a consumer), ``"consumer_failed"`` (records whose
-        consumer raised), ``"ring_corrupt"`` (rings stopped because their
-        control entry changed) and ``"ring_unavailable"`` (count 0: the guest
-        could not allocate rings, so every record costs an exit). Consumers
-        add their own reasons.
+        (bytes skipped: malformed, or never committed), ``"stale"`` (records
+        of a previous lap skipped), ``"read_failed"`` (direct record batches
+        that could not be read), ``"unclaimed"`` (a record type without a
+        consumer), ``"consumer_failed"`` (records whose consumer raised),
+        ``"after_final"`` (records read after the final drain, not
+        delivered), ``"ring_corrupt"`` (rings stopped because their control
+        entry changed), ``"ring_corrupt_bytes"`` (bytes the guest appended to
+        a stopped ring) and, with count 0 (unknown), ``"reset"`` (a reset
+        without a REBOOT doorbell left the rings unread), ``"ring_rejected"``
+        (the guest's ring configuration was out of bounds, so its rings are
+        never read) and ``"ring_unavailable"`` (the guest could not allocate
+        rings, so every record costs an exit).
     """
     __tablename__ = "log_drop"
+    # Created by the DB logger on first use, not in every plugins.db.
+    __table_args__ = {"info": {"on_demand": True}}
     id: Mapped[int] = mapped_column(ForeignKey("event.id"), primary_key=True)
     source: Mapped[str]
     cpu: Mapped[int]

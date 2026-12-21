@@ -92,3 +92,24 @@ def test_db_query_empty_table_returns_list(tmp_path):
     lp = load_pyplugin(str(DB), outdir=tmp_path)
     assert lp.plugin.query(ProcExit) == []
     lp.finalize()
+
+
+def _tables(tmp_path):
+    from sqlalchemy import inspect
+    return set(inspect(create_engine(f"sqlite:///{tmp_path / 'plugins.db'}")).get_table_names())
+
+
+def test_db_creates_on_demand_tables_only_with_a_row(tmp_path):
+    """An opt-in feature's table (LogDrop) is not in every plugins.db."""
+    from pengutils.events import LogDrop
+    lp = load_pyplugin(str(DB), outdir=tmp_path)
+    lp.plugin.add_event(Read, {"procname": "p", "fd": 1, "fname": "/x", "buffer": None})
+    assert lp.plugin.query(LogDrop) == []
+    lp.plugin.flush()
+    assert "read" in _tables(tmp_path) and "log_drop" not in _tables(tmp_path)
+    lp.plugin.add_event(LogDrop, {"procname": "[log ring]", "source": "log_ring", "cpu": -1,
+                                  "count": 2, "reason": "unclaimed"})
+    lp.finalize()
+    assert "log_drop" in _tables(tmp_path)
+    (row,) = _read_back(tmp_path).query(LogDrop).all()
+    assert (row.count, row.reason) == (2, "unclaimed")

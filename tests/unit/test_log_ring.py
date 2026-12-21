@@ -4,6 +4,7 @@ a bytearray and fires the host timer by hand."""
 
 import importlib.util
 import struct
+import threading
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,9 @@ lr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lr)
 MS = 1_000_000
 MASK = 0xFFFFFFFF
+SIZE = lr.RING_MIN        # the smallest ring the driver makes
+OTHER = 3                 # a second record type
+LAP = SIZE // 32          # 32-byte records that fill a ring once
 
 
 def record(seq, typ=lr.REC_SYSCALL, body=b""):
@@ -34,38 +38,40 @@ class Machine:
     from_buffer = staticmethod(memoryview)
     callback = staticmethod(lambda typ, fn: fn)
 
-    def __init__(self, endian="<", mode="host", flags=0):
+    def __init__(self, endian="<", mode="host", flags=0, period_ms=10):
         self.now = 123_456
         self.due = None
-        self.ram = bytearray(1024)
+        self.ram = bytearray(3 * SIZE)
         self.snapshots = 0
         self.r = r = lr.LogRing(None, Mock(), endian)
         r._ffi = r._lib = self
-        r.configured(lr.MODES[mode], 2, 64, 128, 256, flags)
-        r.seqs = []
+        r.configured(lr.MODES[mode], 2, 64, 128, SIZE, flags, period_ms=period_ms)
         self.received = []
         r.consumers[lr.REC_SYSCALL] = lambda rs: self.received.extend(x.seq for x in rs)
         for cpu in range(2):
-            r._ctl.pack_into(self.ram, self.ctl(cpu), 0, 0, 0, 256, self.data(cpu), 0, 0, 0, 0, 0)
+            self.new_ctl(cpu)
+
+    def new_ctl(self, cpu):
+        self.r._ctl.pack_into(self.ram, self.ctl(cpu), 0, 0, 0, SIZE, self.data(cpu), 0, 0, 0, 0, 0)
 
     def ctl(self, cpu):
         return 128 + cpu * 64
 
     def data(self, cpu):
-        return 512 + cpu * 256
+        return SIZE + cpu * SIZE
 
     def head(self, cpu):
         return self.r._ctl.unpack_from(self.ram, self.ctl(cpu))[0]
 
     def write(self, cpu, pos, buf):
         for i, byte in enumerate(buf):
-            self.ram[self.data(cpu) + ((pos + i) & 255)] = byte
+            self.ram[self.data(cpu) + ((pos + i) & (SIZE - 1))] = byte
 
     def publish(self, cpu, buf, dropped=0):
         """Append raw bytes and move head past them."""
         pos = self.ctl(cpu)
         head, tail = self.r._ctl.unpack_from(self.ram, pos)[:2]
-        assert ((head - tail) & MASK) + len(buf) <= 256
+        assert ((head - tail) & MASK) + len(buf) <= SIZE
         self.write(cpu, head, buf)
         struct.pack_into(self.r.e + "III", self.ram, pos, (head + len(buf)) & MASK, tail, dropped)
 
@@ -107,6 +113,60 @@ class Machine:
         self.r.logger.error.assert_not_called()
 
 
+class Qemu(Machine):
+    """Machine plus the QEMU run-state, BQL, reset and RAM functions."""
+
+    def __init__(self, *a, **kw):
+        self.running = True
+        self.paused = False
+        self.bql = False
+        self.in_vcpu = False
+        self.io_pages = set()
+        self.resets, self.vm_handlers, self.stop_requests = [], [], []
+        self.main_loop_up = True
+        super().__init__(*a, **kw)
+
+    def runstate_is_running(self):
+        return self.running
+
+    def qemu_in_vcpu_thread(self):
+        return self.in_vcpu
+
+    def bql_locked(self):
+        return self.bql
+
+    def bql_lock_impl(self, file, line):
+        self.bql = True
+
+    def bql_unlock(self):
+        self.bql = False
+
+    def pause_all_vcpus(self):
+        assert self.bql
+        self.paused = True
+
+    def qemu_system_vmstop_request_prepare(self):
+        pass
+
+    def qemu_system_vmstop_request(self, state):
+        # The main loop: do_vm_stop pauses, then notifies.
+        self.stop_requests.append(state)
+        if self.main_loop_up:
+            self.paused, self.running = True, False
+            for cb in self.vm_handlers:
+                cb(None, False, state)
+
+    def qemu_add_vm_change_state_handler(self, cb, opaque):
+        self.vm_handlers.append(cb)
+
+    def qemu_register_reset(self, cb, opaque):
+        assert self.bql
+        self.resets.append(cb)
+
+    def cpu_physical_memory_is_io(self, addr):
+        return addr // 4096 in self.io_pages
+
+
 @pytest.fixture
 def clock(monkeypatch):
     def install(m):
@@ -119,13 +179,13 @@ def clock(monkeypatch):
 @pytest.fixture
 def m(clock):
     machine = clock(Machine())
-    machine.r.start_timer(10)
+    machine.r.start_timer()
     return machine
 
 
 def _ordered(m):
     """A ring configured by a driver that stamps seqs at reserve time."""
-    m.r.configured(m.r.mode, 2, 64, 128, 256, lr.F_SEQ_AT_RESERVE)
+    m.r.configured(m.r.mode, 2, 64, 128, SIZE, lr.F_SEQ_AT_RESERVE, period_ms=10)
     return m
 
 
@@ -170,7 +230,7 @@ def test_successive_holes_share_deadline_but_new_suffix_waits(m):
     r.drain("exit")
     assert m.received == [1, 2, 4, 6, 3, 5, 7, 8]
     assert r.stats["late"] == 2
-    assert r.summary()["seq_missing"] == r.summary()["seq_dupes"] == 0
+    assert sorted(m.received) == list(range(1, 9))
 
 
 def test_unrelated_drop_cannot_release_uncommitted_prefix(m):
@@ -186,7 +246,7 @@ def test_unrelated_drop_cannot_release_uncommitted_prefix(m):
     assert r.stats["gaps_skipped"] == 0
     m.fire()
     assert m.received == [1, 2, 4]
-    assert r.stats["gap_seqs_skipped"] == r.summary()["seq_missing"] == 1
+    assert r.stats["gap_seqs_skipped"] == 1  # seq 3, dropped
 
 
 def test_drop_only_exit_u32_wrap_and_independent_gap_expiry(m):
@@ -224,7 +284,7 @@ def test_shutdown_merges_held_unread_and_drops_once(m):
     assert m.received == [1, 4, 5]
     assert r.stats["final_records"] == 3
     assert r.stats["gap_seqs_skipped"] == 2 and r.stats["dropped"] == 1
-    assert all(c["tail"] == c["head"] for c in r.stats["ctl_final"])
+    assert all(c["tail"] == c["head"] for c in r.read_ctl())
     assert r.drain("exit") == r.drain("final") == 0
 
 
@@ -238,16 +298,16 @@ def test_guest_shutdown_does_not_hold_for_missing_prefix():
 
 def test_exec_and_syscall_types_keep_sequence_order():
     machine = Machine()
-    machine.r.consumers[lr.REC_EXEC] = machine.r.consumers[lr.REC_SYSCALL]
-    machine.publish(0, record(1) + record(2, lr.REC_EXEC) + record(3))
+    machine.r.consumers[OTHER] = machine.r.consumers[lr.REC_SYSCALL]
+    machine.publish(0, record(1) + record(2, OTHER) + record(3))
     machine.r.final_drain()
     assert machine.received == [1, 2, 3]
 
 
 def test_a_failing_consumer_is_a_loss_not_a_stall(m):
     m.r.on_loss = Mock()
-    m.r.consumers[lr.REC_EXEC] = Mock(side_effect=RuntimeError("boom"))
-    m.publish(0, record(1) + record(2, lr.REC_EXEC) + record(3))
+    m.r.consumers[OTHER] = Mock(side_effect=RuntimeError("boom"))
+    m.publish(0, record(1) + record(2, OTHER) + record(3))
     m.r.drain("doorbell")
     assert m.received == [1, 3]
     m.r.on_loss.assert_called_once_with("consumer_failed", -1, 1)
@@ -261,17 +321,15 @@ def test_unclaimed_type_is_a_loss(m):
     m.r.on_loss.assert_called_once_with("unclaimed", -1, 1)
 
 
-def test_test_record_checksum_and_truncated_header(m):
-    good = lr.TEST_FIXED.pack(0, 0, 1, 2) + struct.pack("<II", 1, 0)
-    m.publish(0, record(1, lr.REC_TEST, good) + record(2, lr.REC_TEST, good) + b"short")
+def test_truncated_trailing_record_is_retried_then_counted_at_final(m):
+    m.publish(0, record(1) + record(2) + b"short")
     m.fire()
-    assert m.r.stats["test_records"] == 2
-    assert m.r.stats["test_bad"] == 1
+    assert m.received == [1, 2]
     assert m.r.bad == ["5 trailing bytes"]
     assert m.r.stats["framing_errors"] == 1
     # Tail stops at the last whole record; the rest is retried, then
     # skipped and counted at the final drain.
-    assert m.r.read_ctl()[0]["tail"] == 2 * (32 + len(good))
+    assert m.r.read_ctl()[0]["tail"] == 64
     assert m.r.stats["unparsed_retries"] == 1
     m.r.final_drain()
     assert m.r.stats["skipped_bytes"] == 5 and m.r.stats["skipped_regions"] == 1
@@ -281,10 +339,10 @@ def test_test_record_checksum_and_truncated_header(m):
 # ---- the timer: the time bound ----
 
 @pytest.mark.parametrize("ms", [10, 50, 100])
-def test_timer_idle_burst_busy_skip_and_cadence(m, ms):
+def test_timer_idle_burst_busy_skip_and_cadence(clock, ms):
+    m = clock(Machine(period_ms=ms))
     r = m.r
-    r.stop_timer()
-    r.start_timer(ms)
+    r.start_timer()
     t = ms * MS
     assert m.due == m.now + t and r.gap_ns == t * 9 // 10
     m.fire()
@@ -300,12 +358,12 @@ def test_timer_idle_burst_busy_skip_and_cadence(m, ms):
     m.fire(late=t + 1)
     assert m.due == due + 2 * t
     assert m.received == [1, 2]
-    assert r.summary()["timer"] == {"period_ms": ms, "fires": 4, "empty": 1}
+    assert r.summary()["timer_ms"] == ms
 
 
 def test_timer_disabled_no_indefinite_hold():
-    m = Machine()
-    m.r.start_timer(0)
+    m = Machine(period_ms=0)
+    m.r.start_timer()
     assert m.r._timer is None and m.r.gap_ns == 0
     m.publish(1, record(2))
     m.r.drain("exit")
@@ -326,7 +384,7 @@ def test_guest_gap_expires_after_one_period_without_reading_rings(clock):
     guest cannot release a record held behind a gap; the host tick does."""
     m = clock(Machine(mode="guest"))
     r = m.r
-    r.start_timer(10)
+    r.start_timer()
     m.publish(0, record(2))
     r.drain("guest_timer")
     assert not m.received and r.held
@@ -335,14 +393,12 @@ def test_guest_gap_expires_after_one_period_without_reading_rings(clock):
     assert m.received == [2] and not r.held
     assert r.stats["gaps_skipped"] == 1 and r.stats["gap_seqs_skipped"] == 1
     assert m.snapshots == snapshots  # the host tick never reads the rings
-    m.fire()
-    assert r.summary()["timer"]["empty"] == 1
 
 
 def test_guest_gap_expiry_skips_busy_and_retries(clock):
     m = clock(Machine(mode="guest"))
     r = m.r
-    r.start_timer(10)
+    r.start_timer()
     read = m.now
     m.publish(0, record(2))
     r.drain("guest_timer")
@@ -351,12 +407,6 @@ def test_guest_gap_expiry_skips_busy_and_retries(clock):
     assert not m.received and r.stats["timer_skipped_busy"] == 1
     m.fire()
     assert m.received == [2] and m.now - read <= 2 * 10 * MS
-
-
-def test_ring_timer_calls_on_tick(m):
-    m.r.on_tick = Mock()
-    m.fire()
-    m.r.on_tick.assert_called_once_with()
 
 
 # ---- direct records and live handlers: predecessors first ----
@@ -388,7 +438,7 @@ def test_sync_releases_committed_prefix_only(m, monkeypatch, finish):
     assert m.received == [11, 12, 13, 14] + ([10] if finish == "arrival" else []) + [15]
     assert r.next_seq == 16 and not r.held
     assert r.stats["gap_seqs_skipped"] == (0 if finish == "arrival" else 1)
-    assert r.stats["late"] == r.summary()["seq_dupes"] == 0
+    assert r.stats["late"] == 0 and len(set(m.received)) == len(m.received)
 
 
 def test_direct_batch_interleaves_committed_predecessors(m, monkeypatch):
@@ -440,14 +490,14 @@ def test_guest_protocol_rejects_legacy_tail_owner():
     assert lr.MODES["guest"] == 3
     ring = lr.LogRing(None, Mock(), "<")
     with pytest.raises(ValueError, match="unsupported log ring mode"):
-        ring.configured(1, 2, 64, 128, 256)
+        ring.configured(1, 2, 64, 128, SIZE)
     assert not ring.ctl_pa
 
 
 @pytest.mark.parametrize("endian", ["<", ">"])
 def test_guest_doorbell_and_direct_share_host_tail(endian, monkeypatch):
-    m = Machine(endian, mode="guest")
-    m.r.start_timer(50)
+    m = Machine(endian, mode="guest", period_ms=50)
+    m.r.start_timer()
     assert m.r._timer is not None  # gap expiry only
     m.publish(0, record(2))
     m.publish(1, record(1))
@@ -470,8 +520,9 @@ def test_guest_doorbell_failed_second_read_leaves_both_tails(monkeypatch):
     read = m.r.phys_read
     with monkeypatch.context() as patch:
         patch.setattr(m.r, "phys_read", lambda addr, n: b"" if addr == m.data(1) else read(addr, n))
-        with pytest.raises(ValueError, match="short physical ring read"):
-            m.r.drain("flush")
+        assert m.r.drain("flush") == 0  # never raised into the hypercall dispatcher
+    assert "short physical ring read" in repr(m.r.logger.error.call_args)
+    assert m.r.stats["drain_failed"] == 1
     assert not m.received and all(c["tail"] == 0 for c in m.r.read_ctl())
     m.r.final_drain()
     assert m.received == [1, 2]
@@ -479,33 +530,28 @@ def test_guest_doorbell_failed_second_read_leaves_both_tails(monkeypatch):
 
 # ---- reading guest memory: fences, torn and stale bytes ----
 
-def test_head_read_fenced_before_record_bytes(m):
-    order = []
-    read = m.cpu_physical_memory_read
-
-    def logged(addr, buf, n):
-        order.append("ctl" if buf is m.r._cbuf else f"data{(addr - 512) // 256}")
-        read(addr, buf, n)
-
-    m.cpu_physical_memory_read = logged
-    m.r._rmb = lambda: order.append("fence")
-    m.r.drain("doorbell")
-    m.publish(0, record(1))
-    m.publish(1, record(2))
-    m.r.drain("doorbell")
-    # Nothing to read: no fence. Otherwise one, after head, before any data.
-    assert order == ["ctl", "ctl", "fence", "data0", "data1"]
-    assert m.received == [1, 2]
-
-
 @pytest.mark.parametrize("machine,libatomic", [("x86_64", True), ("aarch64", True), ("aarch64", False)])
-def test_acquire_fence_on_each_host(monkeypatch, machine, libatomic):
+def test_acquire_fence_choice_on_each_host(monkeypatch, machine, libatomic):
+    """x86 needs no load-load fence; a weakly ordered host gets libatomic's
+    acquire fence, or a lock round trip without libatomic. (What the
+    hardware does with it cannot be observed in a unit test.)"""
     monkeypatch.setattr(lr.platform, "machine", lambda: machine)
-    if not libatomic:
-        def missing(name):
+    loaded, calls = [], []
+
+    def cdll(name):
+        loaded.append(name)
+        if not libatomic:
             raise OSError(name)
-        monkeypatch.setattr(lr.ctypes, "CDLL", missing)
-    lr._acquire_fence()()
+        return SimpleNamespace(atomic_thread_fence=lambda order: calls.append(order))
+    monkeypatch.setattr(lr.ctypes, "CDLL", cdll)
+    fence = lr._acquire_fence()
+    fence()
+    if machine == "x86_64":
+        assert loaded == [] and calls == []
+    elif libatomic:
+        assert loaded == ["libatomic.so.1"] and calls == [2]  # __ATOMIC_ACQUIRE
+    else:
+        assert loaded == ["libatomic.so.1"] and calls == []
 
 
 @pytest.mark.parametrize("heals", [True, False])
@@ -525,6 +571,7 @@ def test_torn_record_never_consumed_unparsed(m, heals):
     assert r.stats["framing_errors"] == 1
     if heals:
         m.ram[torn:torn + 2] = saved
+    m.now += r.retry_ns  # still failing a timer period later: skipped
     r.drain("doorbell")
     ctl = r.read_ctl()[0]
     assert ctl["tail"] == ctl["head"] == 96
@@ -567,6 +614,7 @@ def test_skipped_bytes_and_failed_reads_reach_on_loss(m, monkeypatch):
     m.r.logger.error = Mock()
     m.publish(0, b"\xff" * 32)
     m.r.drain("doorbell")
+    m.now += m.r.retry_ns
     m.r.drain("doorbell")
     m.r.on_loss.assert_called_once_with("unparsable_bytes", 0, 32)
     m.r.on_loss.reset_mock()
@@ -648,13 +696,14 @@ def test_previous_lap_record_fails_its_commit_word(clock):
     m.append(0, old)
     m.r.drain("doorbell")
     assert m.received == [1]
-    # The guest wraps once more: 256 bytes later the same offset is reused.
-    struct.pack_into("<II", m.ram, m.ctl(0), 256, 256)
-    m.write(0, 256, old + lr.commit_word(0, old))   # the old lap, unchanged
-    struct.pack_into("<I", m.ram, m.ctl(0), 256 + 40)
+    # The guest wraps once more: SIZE bytes later the same offset is reused.
+    struct.pack_into("<II", m.ram, m.ctl(0), SIZE, SIZE)
+    m.write(0, SIZE, old + lr.commit_word(0, old))   # the old lap, unchanged
+    struct.pack_into("<I", m.ram, m.ctl(0), SIZE + 40)
     m.r.drain("doorbell")
     assert m.received == [1] and m.r.stats["commit_failed"] == 1
     m.r.on_loss = Mock()
+    m.now += m.r.retry_ns
     m.r.drain("doorbell")   # still the old bytes: skipped and reported
     m.r.on_loss.assert_called_once_with("unparsable_bytes", 0, 40)
     assert m.received == [1]
@@ -670,31 +719,32 @@ def test_without_commit_flag_records_are_not_framed_with_words(clock):
 
 def test_stale_lap_bytes_are_retried_not_delivered(clock):
     m = _ordered(clock(Machine()))
-    for s in range(1, 9):
+    for s in range(1, LAP + 1):
         m.publish(0, record(s))
     m.r.drain("doorbell")
-    assert m.received == list(range(1, 9))
+    assert m.received == list(range(1, LAP + 1))
     pos = m.ctl(0)
     head, tail = struct.unpack_from("<II", m.ram, pos)
     struct.pack_into("<I", m.ram, pos, head + 32)  # record 9 not yet visible
     m.r.drain("doorbell")
-    assert m.received == list(range(1, 9)) and m.r.stats["stale_retries"] == 1
+    assert m.received == list(range(1, LAP + 1)) and m.r.stats["stale_retries"] == 1
     assert struct.unpack_from("<I", m.ram, pos + 4)[0] == tail  # tail kept
-    m.ram[m.data(0):m.data(0) + 32] = record(9)
+    m.ram[m.data(0):m.data(0) + 32] = record(LAP + 1)
     m.r.drain("doorbell")
-    assert m.received == list(range(1, 10)) and not m.r.stats["stale_records"]
+    assert m.received == list(range(1, LAP + 2)) and not m.r.stats["stale_records"]
 
 
 def test_stale_lap_that_never_heals_is_skipped_and_reported(clock):
     m = _ordered(clock(Machine()))
     m.r.on_loss = Mock()
-    for s in range(1, 9):
+    for s in range(1, LAP + 1):
         m.publish(0, record(s))
     m.r.drain("doorbell")
     struct.pack_into("<I", m.ram, m.ctl(0), struct.unpack_from("<I", m.ram, m.ctl(0))[0] + 64)
     m.r.drain("doorbell")
+    m.now += m.r.retry_ns
     m.r.drain("doorbell")
-    assert m.received == list(range(1, 9))
+    assert m.received == list(range(1, LAP + 1))
     assert m.r.stats["stale_records"] == 2
     m.r.on_loss.assert_called_once_with("stale", 0, 2)
     head, tail = struct.unpack_from("<II", m.ram, m.ctl(0))
@@ -722,7 +772,7 @@ def test_stale_cut_counts_commit_words(clock):
 
 def test_late_after_gap_expiry_is_not_stale(clock):
     m = _ordered(clock(Machine()))
-    m.r.start_timer(10)
+    m.r.start_timer()
     m.publish(0, record(1) + record(3))
     m.r.drain("exit")
     m.fire()
@@ -736,7 +786,7 @@ def test_late_after_gap_expiry_is_not_stale(clock):
 
 
 def test_without_driver_flag_the_guard_is_off(clock):
-    m = clock(Machine())  # an older driver: seqs taken before reserve
+    m = clock(Machine(period_ms=0))  # an older driver: seqs taken before reserve
     m.publish(0, record(3) + record(1))
     m.r.drain("doorbell")
     assert m.received == [1, 3] and not m.r.stats["stale_retries"]
@@ -750,7 +800,7 @@ def test_inplace_reset_without_doorbell_is_corruption_not_a_write(clock):
     (counted, persisted) and nothing is written."""
     m = clock(Machine())
     m.r.on_loss = Mock()
-    m.r.start_timer(10)
+    m.r.start_timer()
     m.publish(0, record(1))
     m.fire()
     assert m.received == [1]
@@ -790,7 +840,7 @@ def test_configured_rejects_a_bad_size_or_stride():
     with pytest.raises(ValueError, match="power of two"):
         ring.configured(2, 2, 64, 128, 0)
     with pytest.raises(ValueError, match="stride"):
-        ring.configured(2, 2, 72, 128, 256)
+        ring.configured(2, 2, 72, 128, SIZE)
     assert not ring.ctl_pa
 
 
@@ -798,7 +848,7 @@ def test_configured_rejects_a_bad_size_or_stride():
 
 def test_reboot_doorbell_flushes_then_never_touches_old_rings(clock):
     m = clock(Machine())
-    m.r.start_timer(10)
+    m.r.start_timer()
     m.publish(0, record(1))
     m.fire()
     m.publish(1, record(3))          # held behind missing seq 2
@@ -823,8 +873,361 @@ def test_reboot_then_new_configuration_starts_a_new_seq_space(clock):
     m.r.drain("exit")
     m.r.reset_after_reboot()
     for cpu in range(2):  # the next kernel's rings
-        m.r._ctl.pack_into(m.ram, m.ctl(cpu), 0, 0, 0, 256, m.data(cpu), 0, 0, 0, 0, 0)
-    m.r.configured(lr.MODES["host"], 2, 64, 128, 256)
+        m.new_ctl(cpu)
+    m.r.configured(lr.MODES["host"], 2, 64, 128, SIZE)
     m.publish(0, record(1))
     assert m.r.drain("exit") == 1 and m.received == [7, 1]
     assert m.r.stats["late"] == 0 and m.r.stats["reboots"] == 1
+
+
+# ---- review regressions: shutdown with live vCPUs ----
+
+def test_final_drain_pauses_the_vcpus_first_from_another_thread(clock):
+    """The timeout thread (no BQL) asks the main loop to stop the VM and
+    waits for the vm state handler: nothing is appended after the read."""
+    m = clock(Qemu(flags=lr.F_SEQ_AT_RESERVE | lr.F_COMMIT))
+    m.r.install_qemu_hooks(Mock())
+    m.append(0, record(1))
+    m.r.final_drain()
+    assert m.stop_requests == [lr.RUN_STATE_PAUSED] and m.paused
+    assert m.received == [1] and m.r.stats["final_vcpus_paused"] == 1
+    assert not m.bql  # never taken by this thread
+    m.r.logger.warning.assert_not_called()
+
+
+def test_final_drain_with_the_bql_pauses_directly(clock):
+    """PANDA pre-shutdown: the main thread holds the BQL, the main loop is
+    not running, so it pauses the vCPUs itself."""
+    m = clock(Qemu())
+    m.main_loop_up = False
+    m.bql = True
+    m.publish(0, record(1))
+    m.r.final_drain()
+    assert m.paused and not m.stop_requests and m.received == [1]
+
+
+def test_final_drain_waits_bounded_when_the_main_loop_is_gone(clock, monkeypatch):
+    monkeypatch.setattr(lr, "PAUSE_WAIT_S", 0.01)
+    m = clock(Qemu())
+    m.r.install_qemu_hooks(Mock())
+    m.main_loop_up = False
+    m.publish(0, record(1))
+    m.r.final_drain()
+    assert m.received == [1] and m.r.stats["final_vcpus_paused"] == 0
+    m.r.logger.warning.assert_called_once()
+
+
+def test_already_stopped_vm_and_vcpu_thread(clock):
+    m = clock(Qemu())
+    m.running = False
+    assert m.r.pause_vcpus() and not m.stop_requests
+    m.running, m.in_vcpu = True, True
+    assert not m.r.pause_vcpus() and not m.paused
+
+
+def test_records_after_an_unpaused_final_drain_are_counted_not_delivered(clock, monkeypatch):
+    """Without a pause (no QEMU support), anything the guest writes after
+    the final read is read and counted as after_final, never delivered and
+    never silently dropped. Direct records after the consumers unload too."""
+    m = clock(Machine(flags=lr.F_SEQ_AT_RESERVE | lr.F_COMMIT))
+    m.r.start_timer()
+    r = m.r
+    r.on_loss = Mock()
+    m.append(0, record(1))
+    r.final_drain()
+    assert m.received == [1]
+    m.append(0, record(2), record(3))     # guest still running
+    m.append(1, record(4))
+    assert r.drain("watermark") == 0      # doorbell: read and counted
+    r.drain_live()
+    _direct(r, monkeypatch, 5, 6)
+    assert m.received == [1]
+    assert [c.args for c in r.on_loss.call_args_list] == [
+        ("after_final", 0, 2), ("after_final", 1, 1), ("after_final", -1, 2)]
+    assert all(c["head"] == c["tail"] for c in r.read_ctl())  # space given back
+    m.publish(0, b"\xff" * 16)
+    r.drain("watermark")
+    r.on_loss.assert_called_with("unparsable_bytes", 0, 16)
+
+
+# ---- review regressions: unclean reset ----
+
+def test_system_reset_hook_forgets_the_rings_without_reading_or_writing(clock):
+    m = clock(Qemu(flags=lr.F_SEQ_AT_RESERVE | lr.F_COMMIT))
+    on_reset = Mock()
+    m.r.install_qemu_hooks(on_reset)
+    assert len(m.resets) == 1 and len(m.vm_handlers) == 1 and not m.bql
+    m.r.install_qemu_hooks(on_reset)      # once
+    assert len(m.resets) == 1
+    m.resets[0](None)
+    on_reset.assert_called_once_with()
+
+
+def test_reset_without_drain_never_touches_the_old_rings(clock):
+    """A panic or watchdog reset: the new kernel reuses CPU 0's ctl bytes
+    (head/tail only). The host must neither read them as records nor write
+    a tail there."""
+    m = clock(Machine(flags=lr.F_SEQ_AT_RESERVE | lr.F_COMMIT))
+    m.r.start_timer()
+    r = m.r
+    r.on_loss = Mock()
+    m.append(0, record(1))
+    m.append(1, record(3))
+    r.drain("timer")
+    assert m.received == [1]              # 3 held behind 2
+    assert r.reset(drain=False) == 1      # held records still delivered
+    assert m.received == [1, 3]
+    r.on_loss.assert_called_once_with("reset", -1, 0)
+    struct.pack_into("<II", m.ram, m.ctl(0), 0xC8, 0x08)
+    before = bytes(m.ram)
+    for why in ("timer", "exit", "watermark"):
+        assert r.drain(why) == 0
+    r.drain_live()
+    r.final_drain()
+    assert bytes(m.ram) == before and m.due is None
+    assert r.stats["resets"] == 1 and not r.stats["skipped_bytes"]
+    assert r.reset(drain=False) == 0 and r.stats["resets"] == 1   # idempotent
+
+
+# ---- review regressions: guest-supplied sizes ----
+
+@pytest.mark.parametrize("ncpus,size,requested,match", [
+    (2**32 - 1, SIZE, 0, "CPUs"),
+    (lr.MAX_CPUS + 1, SIZE, 0, "CPUs"),
+    (0, SIZE, 0, "CPUs"),
+    (2, 1 << 31, 0, "power of two"),
+    (2, 2048, 0, "power of two"),
+    (2, 3 * SIZE, 0, "power of two"),
+    (2, 128 << 10, 0, "power of two"),     # above the default asked for
+    (2, 16 << 10, 8 << 10, "power of two"),  # above the size asked for
+    (2, 2 << 20, 4 << 20, "power of two"),   # above the driver's maximum
+])
+def test_config_reply_sizes_are_bounded(ncpus, size, requested, match):
+    ring = lr.LogRing(None, Mock(), "<")
+    with pytest.raises(ValueError, match=match):
+        ring.configured(lr.MODES["host"], ncpus, 64, 0x1000, size, requested=requested)
+    assert not ring.ctl_pa and ring._layout == []
+
+
+def test_config_reply_accepts_the_drivers_range():
+    ring = lr.LogRing(None, Mock(), "<")
+    ring.configured(lr.MODES["host"], lr.MAX_CPUS, 64, 0x1000, lr.RING_MAX, requested=lr.RING_MAX)
+    assert ring.size == lr.RING_MAX and len(ring._layout) == lr.MAX_CPUS
+
+
+def test_ring_addresses_must_be_ram(clock):
+    m = clock(Qemu())
+    m.io_pages = {0}                       # the control array's page
+    with pytest.raises(ValueError, match="not RAM"):
+        m.r.configured(lr.MODES["host"], 2, 64, 128, SIZE)
+    m.io_pages = {m.data(1) // 4096}       # CPU 1's data
+    m.r.configured(lr.MODES["host"], 2, 64, 128, SIZE)
+    m.publish(0, record(1))
+    m.publish(1, record(2))
+    m.r.drain("exit")
+    assert m.received == [1] and m.r._layout[1] is False
+
+
+@pytest.mark.parametrize("n1,n2", [(1 << 62, 0), (lr.DIRECT_MAX + 1, 0), (lr.DIRECT_MAX, 8), (8, -1)])
+def test_direct_lengths_are_bounded(monkeypatch, n1, n2):
+    ring = lr.LogRing(None, Mock(), "<")
+    ring.on_loss = Mock()
+    args = (None, 512, n1, 0, n2)
+    ring.panda = SimpleNamespace(arch=SimpleNamespace(get_arg=lambda cpu, i, convention: args[i]))
+    read = Mock()
+    monkeypatch.setitem(sys.modules, "penguin", SimpleNamespace(
+        plugins=SimpleNamespace(mem=SimpleNamespace(read_bytes_panda=read))))
+    ring.on_records_hypercall(None)
+    read.assert_not_called()
+    ring.on_loss.assert_called_once_with("read_failed", -1, 1)
+
+
+@pytest.mark.parametrize("exc", [MemoryError, OverflowError, TypeError])
+def test_direct_read_errors_are_losses_not_fatal(monkeypatch, exc):
+    ring = lr.LogRing(None, Mock(), "<")
+    ring.on_loss = Mock()
+    args = (None, 512, 64, 0, 0)
+    ring.panda = SimpleNamespace(arch=SimpleNamespace(get_arg=lambda cpu, i, convention: args[i]))
+
+    def read(cpu, addr, n):
+        raise exc(n)
+    monkeypatch.setitem(sys.modules, "penguin", SimpleNamespace(
+        plugins=SimpleNamespace(mem=SimpleNamespace(read_bytes_panda=read))))
+    ring.on_records_hypercall(None)
+    ring.on_loss.assert_called_once_with("read_failed", -1, 1)
+
+
+def test_direct_framing_loss_is_persisted(monkeypatch):
+    ring = lr.LogRing(None, Mock(), "<")
+    ring.on_loss = Mock()
+    got = []
+    ring.consumers[lr.REC_SYSCALL] = lambda rs: got.extend(r.seq for r in rs)
+    buf = record(1) + b"\xff" * 32 + record(2)
+    args = (None, 512, len(buf), 0, 0)
+    ring.panda = SimpleNamespace(arch=SimpleNamespace(get_arg=lambda cpu, i, convention: args[i]))
+    monkeypatch.setitem(sys.modules, "penguin", SimpleNamespace(
+        plugins=SimpleNamespace(mem=SimpleNamespace(read_bytes_panda=lambda cpu, addr, n: buf))))
+    ring.on_records_hypercall(None)
+    assert got == [1] and ring.stats["framing_errors"] == 1
+    ring.on_loss.assert_called_once_with("unparsable_bytes", -1, 64)
+
+
+# ---- review regressions: consumers calling back in ----
+
+def test_consumer_may_release_claim_and_drain_without_deadlock(clock):
+    """Consumers run outside the ring's lock. A drain from inside one queues
+    behind the current delivery: order is kept."""
+    m = clock(Machine(period_ms=0))
+    r = m.r
+    got = []
+
+    def consumer(recs):
+        got.extend(x.seq for x in recs)
+        if recs[0].seq == 1:
+            m.publish(1, record(3))
+            assert r.drain("exit") == 1    # re-entrant drain
+            assert got == [1, 2]           # not delivered inside this call
+            r.consumers[OTHER] = got.extend  # claim
+        if recs[-1].seq == 3:
+            del r.consumers[lr.REC_SYSCALL]  # release
+    r.consumers[lr.REC_SYSCALL] = consumer
+    m.publish(0, record(1))
+    m.publish(1, record(2))
+
+    def vcpu():
+        r.drain("exit")
+    t = threading.Thread(target=vcpu, daemon=True)
+    t.start()
+    t.join(2)
+    assert not t.is_alive()
+    assert got == [1, 2, 3]
+
+
+def test_a_second_thread_waits_for_the_delivery_in_progress(clock):
+    """A live handler's predecessors are delivered before drain_live
+    returns, even while another thread is delivering."""
+    m = clock(Machine(period_ms=0))
+    r = m.r
+    inside, go, got = threading.Event(), threading.Event(), []
+
+    def slow(recs):
+        got.extend(x.seq for x in recs)
+        if recs[0].seq == 1:
+            inside.set()
+            go.wait(2)
+    r.consumers[lr.REC_SYSCALL] = slow
+    m.publish(0, record(1))
+    t = threading.Thread(target=r.drain, args=("exit",), daemon=True)
+    t.start()
+    assert inside.wait(2)
+    m.publish(1, record(2))
+    threading.Timer(0.05, go.set).start()
+    r.drain_live()
+    assert got == [1, 2]
+    t.join(2)
+
+
+def test_timer_never_waits_for_a_delivery(m):
+    r = m.r
+    r._deliver_lock.acquire()      # a vCPU is delivering
+    try:
+        m.publish(0, record(1))
+        m.fire()
+        assert m.received == [] and r._outbox
+    finally:
+        r._deliver_lock.release()
+    r.pump()
+    assert m.received == [1]
+
+
+# ---- review regressions: timing ----
+
+def test_gap_wait_is_set_by_configured_before_the_timer(clock):
+    m = clock(Machine())                 # configured, timer not yet started
+    m.publish(0, record(2))
+    m.r.drain("exit")
+    assert m.received == [] and m.r.gap_ns == 9 * MS
+    m.publish(1, record(1))
+    m.r.drain("exit")
+    assert m.received == [1, 2] and not m.r.stats["gaps_skipped"]
+
+
+@pytest.mark.parametrize("phase", [0.0, 0.05, 0.1, 0.11, 0.5, 0.99])
+def test_hold_bound_is_under_1_9_periods(clock, phase):
+    """A record held behind a missing seq is only checked when a merge runs:
+    at least gap_ns (0.9 P) and under 1.9 P after it was read, with the
+    timer on time and no other drains."""
+    m = clock(Machine())
+    m.r.start_timer()
+    period = 10 * MS
+    m.now = m.due - period + int(phase * period)    # phase into a timer period
+    m.publish(1, record(2))                          # seq 1 missing
+    m.r.drain("exit")
+    read_at = m.now
+    while not m.received:
+        m.fire()
+    waited = m.now - read_at
+    assert 0.9 * period <= waited < 1.9 * period
+
+
+# ---- review regressions: corrupt rings and skips ----
+
+def test_corrupt_ring_losses_are_counted_and_it_never_delays_others(clock):
+    m = clock(Machine())
+    m.r.on_loss = Mock()
+    m.r.start_timer()
+    m.publish(0, record(1))
+    m.r.drain("exit")
+    struct.pack_into("<I", m.ram, m.ctl(0) + 12, 2 * SIZE)   # size changed
+    m.r.drain("timer")
+    assert m.r._layout[0] is False
+    # The guest keeps appending to the stopped ring, and drops.
+    struct.pack_into("<III", m.ram, m.ctl(0), 32 + 96, 32, 4)
+    before = bytes(m.ram)
+    m.publish(1, record(5))              # seqs 2..4 were on CPU 0: never arrive
+    m.r.drain("exit")
+    assert m.received == [1, 5]          # no gap wait
+    assert bytes(m.ram)[:m.ctl(1)] == before[:m.ctl(1)]   # CPU 0's entry untouched
+    assert [c.args for c in m.r.on_loss.call_args_list] == [
+        ("ring_corrupt", 0, 1), ("ring_corrupt_bytes", 0, 96), ("ring_full", 0, 4)]
+
+
+def test_skip_waits_a_timer_period_after_the_first_failure(m):
+    r = m.r
+    m.publish(0, b"\xff" * 32)
+    for _ in range(5):                   # back-to-back drains: retries only
+        r.drain("exit")
+        m.now += MS
+    assert not r.stats["skipped_bytes"] and r.stats["unparsed_retries"] == 5
+    m.now += r.retry_ns
+    r.drain("exit")
+    assert r.stats["skipped_bytes"] == 32
+
+
+def test_commit_failure_skips_only_its_record(clock):
+    """With commit words, a well-formed header whose word keeps failing
+    loses only its slot: the records after it are delivered."""
+    m = _committed(clock)
+    m.r.on_loss = Mock()
+    m.append(0, record(1), record(2, body=b"\x11" * 8), record(3), record(4))
+    bad = m.data(0) + 40 + 32
+    m.ram[bad:bad + 8] = b"\x22" * 8     # record 2's body never arrives
+    m.r.drain("doorbell")
+    m.now += m.r.retry_ns
+    m.r.drain("doorbell")
+    m.r.on_loss.assert_called_once_with("unparsable_bytes", 0, 48)
+    m.r.drain("doorbell")
+    m.now += m.r.gap_ns                  # seq 2 is gone: its gap expires
+    m.r.drain("doorbell")
+    assert m.received == [1, 3, 4]
+    ctl = m.r.read_ctl()[0]
+    assert ctl["tail"] == ctl["head"] and m.r.stats["skipped_bytes"] == 48
+
+
+def test_without_commit_words_a_failure_skips_to_head(clock):
+    m = clock(Machine(flags=lr.F_SEQ_AT_RESERVE))
+    m.publish(0, record(1) + b"\xff" * 32 + record(3))
+    m.r.drain("doorbell")
+    m.now += m.r.retry_ns
+    m.r.drain("doorbell")
+    assert m.received == [1] and m.r.stats["skipped_bytes"] == 64
