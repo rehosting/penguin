@@ -29,12 +29,13 @@ Arguments
 - ring: ``off`` (default), ``host`` (the host drains on its timer and on
   exits) or ``guest`` (the guest rings doorbells, the host timer only bounds
   how long a record can wait behind a missing one).
-- ring_size: bytes per CPU (0: the driver's 64 KiB), a power of two.
+- ring_size: bytes per CPU (0: the driver's 64 KiB), a power of two from
+  4 KiB to 1 MiB.
 - ring_doorbell_pct: ring fill that rings the doorbell (0: 75; >100: never).
 - ring_timer_ms: the host timer period (must be positive). In guest mode
-  also the guest's drain period.
+  also the guest's drain period. See ``log_ring.py`` for the hold bound it
+  sets.
 - ring_guest_timer_ms: host mode: also a guest timer that rings the doorbell.
-- ring_test_flags, ring_tick_us: testing (``enum igloo_ring_test``).
 - ring_stats: write the counters to ``log_ring.json`` at shutdown.
 
 Consumers
@@ -50,8 +51,9 @@ Consumers
     plugins.log_records.claim(REC_SYSCALL, on_records)
 
 Claim before asking the driver for records of that type. Consumers are
-called with the transport's lock held, from a vCPU or the QEMU main loop:
-they must not wait on the guest.
+called one delivery at a time, in seq order, from a vCPU, the QEMU main loop
+or the shutdown thread, without the transport's lock: they may call
+``claim``/``release`` themselves, but must not wait on the guest.
 """
 
 import json
@@ -59,7 +61,7 @@ import struct
 from os.path import join
 from typing import Callable, Dict, List
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from penguin import Plugin, PluginArgs, plugins
 from hyper.consts import HYPER_OP as hop
@@ -67,7 +69,14 @@ from hyper.consts import igloo_hypercall_constants as iconsts
 from hyper.portal import PortalCmd
 
 from apis.log_ring import (CFG_FMT, DB_REBOOT, DOORBELLS, F_ALLOC_FAILED, F_COMMIT,
-                           F_SIZE_REDUCED, MODES, REC_TEST, LogRing, Record)
+                           F_SIZE_REDUCED, MODES, RING_MAX, RING_MIN, U32_MAX, LogRing, Record)
+
+
+def _check_ring_size(size: int) -> int:
+    if size and (size & (size - 1) or not RING_MIN <= size <= RING_MAX):
+        raise ValueError(f"log_records: ring_size {size} is not 0 or a power of two "
+                         f"from {RING_MIN} to {RING_MAX}")
+    return size
 
 
 class LogRecords(Plugin):
@@ -76,17 +85,22 @@ class LogRecords(Plugin):
     class Args(PluginArgs):
         ring: str = Field(default="off", pattern="^(off|host|guest)$",
                           description="off, host or guest (see the module docs)")
-        ring_size: int = Field(default=0, ge=0, description="log ring bytes per CPU (0: the driver's 64 KiB)")
-        ring_doorbell_pct: int = Field(default=0, ge=0,
+        ring_size: int = Field(default=0, ge=0, le=RING_MAX,
+                               description="log ring bytes per CPU: 0 (the driver's 64 KiB) or a power "
+                                           "of two from 4 KiB to 1 MiB")
+        ring_doorbell_pct: int = Field(default=0, ge=0, le=U32_MAX,
                                        description="ring fill that rings the doorbell (0: 75; >100: never)")
         ring_timer_ms: int = Field(
-            default=50, gt=0,
-            description="host timer period in ms, the bound on how long a committed record can wait")
-        ring_guest_timer_ms: int = Field(default=0, ge=0,
+            default=50, gt=0, le=U32_MAX,
+            description="host timer period in ms, which bounds how long a committed record can wait")
+        ring_guest_timer_ms: int = Field(default=0, ge=0, le=U32_MAX,
                                          description="host mode: also a guest timer that rings the doorbell")
-        ring_test_flags: int = Field(default=0, ge=0, description="testing: igloo_ring_test flags")
-        ring_tick_us: int = Field(default=0, ge=0, description="testing: TICK period")
         ring_stats: bool = Field(default=False, description="ring counters in log_ring.json at shutdown")
+
+        @field_validator("ring_size")
+        @classmethod
+        def _ring_size(cls, v):
+            return _check_ring_size(v)
 
     def __init__(self):
         self.outdir = self.get_arg("outdir")
@@ -95,13 +109,11 @@ class LogRecords(Plugin):
             raise ValueError(f"log_records: ring must be off, host or guest, not {mode!r}")
         timer_ms = self.get_arg("ring_timer_ms")
         timer_ms = 50 if timer_ms is None else int(timer_ms)
-        if timer_ms <= 0:
+        if not 0 < timer_ms <= U32_MAX:
             # The timer is the only time bound on a committed record in an
             # idle guest (and the gap expiry derives from it).
-            raise ValueError(f"log_records: ring_timer_ms must be positive, got {timer_ms}")
-        size = int(self.get_arg("ring_size") or 0)
-        if size and size & (size - 1):
-            raise ValueError(f"log_records: ring_size {size} is not a power of two")
+            raise ValueError(f"log_records: ring_timer_ms must be positive (and a u32), got {timer_ms}")
+        size = _check_ring_size(int(self.get_arg("ring_size") or 0))
         conf = self.get_arg("conf") or {}
         snap = (conf.get("core") or {}).get("snapshot") or {}
         if mode != "off" and (snap.get("save_at") is not None or snap.get("boot_from") is not None):
@@ -113,9 +125,11 @@ class LogRecords(Plugin):
         self.cfg = {
             "size": size, "doorbell_pct": int(self.get_arg("ring_doorbell_pct") or 0),
             "timer_ms": timer_ms, "guest_timer_ms": int(self.get_arg("ring_guest_timer_ms") or 0),
-            "test_flags": int(self.get_arg("ring_test_flags") or 0),
-            "tick_us": int(self.get_arg("ring_tick_us") or 0),
         }
+        for key in ("doorbell_pct", "guest_timer_ms"):
+            if not 0 <= self.cfg[key] <= U32_MAX:
+                # struct.pack would fail inside the portal interrupt instead
+                raise ValueError(f"log_records: ring_{key} must be a u32, got {self.cfg[key]}")
         self.write_stats = self.get_arg_bool("ring_stats")
         self.claimed: Dict[int, str] = {}
         self.ring = LogRing(self.panda, self.logger, plugins.mem.endian_format)
@@ -150,8 +164,6 @@ class LogRecords(Plugin):
         """Deliver every record of ``rec_type`` to ``consumer(records)``
         (in seq order, under the transport's lock). One consumer per type."""
         rec_type = int(rec_type)
-        if rec_type == REC_TEST:
-            raise ValueError("log_records: TEST records are checked by the transport itself")
         with self.ring.lock:
             if rec_type in self.ring.consumers:
                 raise ValueError(f"log_records: record type {rec_type} is already claimed by "
@@ -176,8 +188,26 @@ class LogRecords(Plugin):
     # ---- the ring ----
 
     def _on_portal_up(self, cpu) -> None:
-        if self.mode and not self._configured:
-            plugins.portal.queue_interrupt("log_records")
+        if not self.mode:
+            return
+        if self._configured:
+            # The driver enables portal interrupts once per load: this is a
+            # new kernel (or driver) whose rings we never saw, after a reset
+            # that went unnoticed. The old rings are not read again.
+            self.ring.stats["new_kernel_unannounced"] += 1
+            self._forget_rings(drain=False)
+        plugins.portal.queue_interrupt("log_records")
+
+    def _forget_rings(self, drain: bool) -> None:
+        self.ring.reset(drain=drain)
+        self._configured = False
+
+    def _on_system_reset(self) -> None:
+        """QEMU system reset (main loop, vCPUs paused): a panic or watchdog
+        reset rings no REBOOT doorbell. Tear down exactly as REBOOT does,
+        without reading memory that may already hold the reloaded images."""
+        if self._configured or self.ring.ctl_pa:
+            self._forget_rings(drain=False)
 
     def _send_config(self):
         """Portal interrupt: ask the driver for its rings (once per kernel)."""
@@ -188,8 +218,7 @@ class LogRecords(Plugin):
         mode = self.mode
         fmt = struct.Struct(plugins.mem.endian_format + CFG_FMT)
         guest_timer = cfg["timer_ms"] if mode == MODES["guest"] else cfg["guest_timer_ms"]
-        data = fmt.pack(mode, cfg["size"], cfg["doorbell_pct"], guest_timer,
-                        cfg["test_flags"], cfg["tick_us"], 0, 0, 0, 0, 0, 0)
+        data = fmt.pack(mode, cfg["size"], cfg["doorbell_pct"], guest_timer, 0, 0, 0, 0, 0, 0, 0, 0)
         reply = yield PortalCmd(hop.HYPER_OP_LOG_RING_CONFIG, size=len(data), data=data)
         if not reply or len(reply) < fmt.size:
             self.logger.error("log ring: the guest refused the config; records stay direct")
@@ -202,10 +231,19 @@ class LogRecords(Plugin):
             ring.loss("ring_unavailable", -1, 0)
             self.logger.error("log ring: the guest could not allocate its rings; records stay direct")
             return False
-        if got_mode != mode:
-            raise ValueError(f"log ring protocol mismatch: requested mode {mode}, received {got_mode}")
-        with ring.lock:
-            ring.configured(mode, ncpus, stride, ctl_pa, size, flags)
+        try:
+            if got_mode != mode:
+                raise ValueError(f"requested mode {mode}, received {got_mode}")
+            with ring.lock:
+                ring.configured(mode, ncpus, stride, ctl_pa, size, flags,
+                                period_ms=cfg["timer_ms"], requested=cfg["size"])
+        except ValueError as e:
+            # The guest now appends to rings the host will not read: visible.
+            ring.stats["ring_rejected"] += 1
+            ring.loss("ring_rejected", -1, 0)
+            self.logger.error(f"log ring: rejected the guest's config reply ({e}); its ring "
+                              "records are lost")
+            return False
         self.logger.info(f"log ring: mode {mode}, {ncpus} CPUs x {size} bytes at {ctl_pa:#x}, "
                          f"flags {flags:#x}")
         if flags & F_SIZE_REDUCED:
@@ -216,12 +254,20 @@ class LogRecords(Plugin):
                                 "unordered stores cannot be detected")
         if not self._pre_dispatch_on:
             # Once: a reconfiguration after a reboot reuses it. Doorbells
-            # and direct records drain (and order) by themselves.
+            # and direct records drain (and order) by themselves. A new
+            # kernel's first portal-interrupt enable must not read the old
+            # rings before _on_portal_up forgets them.
             self._pre_dispatch_on = True
             plugins.hypercall.add_pre_dispatch(
                 lambda cpu, nr: ring.drain_live(),
-                skip=(self._doorbell_nr, iconsts.IGLOO_HYP_LOG_RECORDS))
-        ring.start_timer(cfg["timer_ms"])
+                skip=(self._doorbell_nr, iconsts.IGLOO_HYP_LOG_RECORDS,
+                      iconsts.IGLOO_HYPER_ENABLE_PORTAL_INTERRUPT))
+        try:
+            ring.install_qemu_hooks(self._on_system_reset)
+        except Exception as e:
+            self.logger.warning(f"log ring: no QEMU reset hook ({e!r}); an unclean reset is only "
+                                "noticed when the next kernel enables portal interrupts")
+        ring.start_timer()
         return False
 
     def _on_doorbell(self, cpu) -> None:
@@ -231,8 +277,7 @@ class LogRecords(Plugin):
             # place and the next kernel reuses this memory. Never read or
             # write the old rings again: the next kernel's driver configures
             # new ones when it enables portal interrupts.
-            self.ring.reset_after_reboot()
-            self._configured = False
+            self._forget_rings(drain=True)
             return
         self.ring.drain(DOORBELLS.get(reason, f"r{reason}"))
 

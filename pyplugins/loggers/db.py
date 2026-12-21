@@ -82,6 +82,7 @@ class DB(Plugin):
         self.stop_event = Event()
         self.finished_worker = Event()
         self.initialized_db = False
+        self._on_demand_made = set()
 
         # Cache for SQLAlchemy reflection results
         # Key: TableClass, Value: (poly_identity, poly_col_name, child_cols_set)
@@ -147,9 +148,19 @@ class DB(Plugin):
         received a row yields ``[]`` instead of raising). Call :meth:`flush`
         beforehand if you need events buffered during the run to be visible.
         """
-        Base.metadata.create_all(self.engine)
+        self._create_schema()
+        table = table_cls.__table__
+        if table.info.get("on_demand") and not inspect(self.engine).has_table(table.name):
+            return []
         with Session(self.engine) as session:
             return list(session.query(table_cls).all())
+
+    def _create_schema(self) -> None:
+        """Create every table except on-demand ones (``info["on_demand"]``),
+        which _perform_flush creates with their first row: an opt-in
+        feature's table appears only in a database that has its rows."""
+        tables = [t for t in Base.metadata.sorted_tables if not t.info.get("on_demand")]
+        Base.metadata.create_all(self.engine, tables=tables)
 
     def _get_table_info(self, table_cls):
         """Cached introspection of table metadata"""
@@ -170,7 +181,7 @@ class DB(Plugin):
 
     def _perform_flush(self, events: list) -> None:
         if not self.initialized_db:
-            Base.metadata.create_all(self.engine)
+            self._create_schema()
             self.initialized_db = True
 
         # Group events by table to perform bulk inserts
@@ -180,6 +191,11 @@ class DB(Plugin):
             if table_cls not in batched:
                 batched[table_cls] = []
             batched[table_cls].append(data)
+        for table_cls in batched:
+            table = getattr(table_cls, "__table__", None)
+            if table is not None and table.info.get("on_demand") and table not in self._on_demand_made:
+                table.create(self.engine, checkfirst=True)
+                self._on_demand_made.add(table)
 
         start_t = time.time()
         # CONSTANTS for Integer Sanitization
