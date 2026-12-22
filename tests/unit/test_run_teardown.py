@@ -918,6 +918,8 @@ elif a[:1] == ["inspect"]:
     name, fmt = rest[0], opt("--format") or ""
     if name not in st["containers"]:
         rc = 1
+    elif "State.Running" in fmt:
+        out = ("false" if name in st.get("stopped", []) else "true") + "\n"
     elif "Config.Cmd" in fmt:
         out = st.get("cmds", {}).get(name, "penguin") + "\n"
     else:
@@ -1263,3 +1265,30 @@ def test_new_networks_are_labelled_with_their_container(tmp_path, name):
         assert f"--label penguin.container={name}" in create
     else:
         assert "penguin.container" not in create
+
+
+@needs_wrapper
+def test_down_accepts_the_full_name_with_the_ci_suffix(tmp_path):
+    # Review: the name `docker ps` shows got the suffix a second time, and the
+    # container that main's `down` removed was not found.
+    state = {"containers": {"proj-ctr-pod7": [], "proj-ctr": []}, "networks": {}}
+    after, out = _down(tmp_path, state, "--name", "proj-ctr-pod7", "down", PENGUIN_NAME_SUFFIX="pod7")
+    assert list(after["containers"]) == ["proj-ctr"]
+    assert "Removed container: proj-ctr-pod7" in out
+
+
+@needs_wrapper
+def test_down_rejects_a_path_that_does_not_exist(tmp_path):
+    # Review: a mistyped project path was ignored, and the current
+    # directory's run was stopped instead.
+    state = {"containers": {"proj-ctr": []}, "networks": {}}
+    with pytest.raises(AssertionError, match="down: no such file or directory: projcets/x"):
+        _down(tmp_path, state, "down", "projcets/x")
+
+
+@needs_wrapper
+def test_down_on_a_stopped_shell_session_prints_no_engine_error(tmp_path):
+    state = {"containers": {"shell-ctr": []}, "cmds": {"shell-ctr": "bash"}, "networks": {}, "stopped": ["shell-ctr"]}
+    after, out = _down(tmp_path, state, "--name", "shell-ctr", "down", PENGUIN_PROC_ROOT=str(tmp_path))
+    assert after["containers"] == {}
+    assert not any(c.startswith("exec") for c in after["log"])

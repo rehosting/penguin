@@ -1045,12 +1045,22 @@ penguin_run() {
                 -*)
                     echo "${BOLD}ERROR:${RESET} unknown option for down: ${cmd[$i]} (known: --all-dangling)" >&2
                     exit 2 ;;
+                *)
+                    # Not ignored: down would then act on the current directory's run.
+                    if [[ ! -e "${cmd[$i]}" ]]; then
+                        echo "${BOLD}ERROR:${RESET} down: no such file or directory: ${cmd[$i]}" >&2
+                        exit 2
+                    fi ;;
             esac
         done
         # The same CI suffix `run` appends to --name (see above), so
-        # `--name X down` finds the container `--name X run` started.
+        # `--name X down` finds the container `--name X run` started. A full
+        # name, as `docker ps` shows it, already has it.
         if [ -n "$down_name" ] && [ -n "${PENGUIN_NAME_SUFFIX:-}" ]; then
-            down_name="${down_name}-${PENGUIN_NAME_SUFFIX}"
+            case "$down_name" in
+                *-"$PENGUIN_NAME_SUFFIX") ;;
+                *) down_name="${down_name}-${PENGUIN_NAME_SUFFIX}" ;;
+            esac
         fi
 
         # If no --name, resolve via the penguin.root label of the target dir.
@@ -1101,7 +1111,11 @@ penguin_run() {
                                --format '{{index .Config.Cmd 0}}' 2>/dev/null) || down_cmd=""
                 case "${down_cmd##*/}" in
                     bash|sh)
-                        "$ENGINE" exec "$down_name" sh -c "$SHELL_DOWN_SCRIPT" sh "$stop_timeout" || true
+                        # Nothing to stop in one that never started or has exited.
+                        if [ "$("$ENGINE" inspect --type container "$down_name" \
+                                    --format '{{.State.Running}}' 2>/dev/null)" = "true" ]; then
+                            "$ENGINE" exec "$down_name" sh -c "$SHELL_DOWN_SCRIPT" sh "$stop_timeout" || true
+                        fi
                         ;;
                     *)
                         echo "Stopping container: $down_name (up to ${stop_timeout} s)..."
