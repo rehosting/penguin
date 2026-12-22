@@ -457,6 +457,12 @@ jobs:
         if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.kernel == '6.13' && (matrix.arch == 'x86_64' || matrix.arch == 'aarch64') && !matrix.fixture }}
         run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t sysfs_race_smp.yaml
 
+      # core.network: true for the whole guest. MIPS is the arch where the extra
+      # NIC can leave another virtio device without an interrupt line.
+      - name: Isolated fixture -- core_network (mipsel/4.10 only)
+        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'mipsel' && matrix.kernel == '4.10' && !matrix.fixture }}
+        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} --warn-report-only -t core_network.yaml
+
       # Guest-built syscall log rows (syscalls_logger guest_rows, on by
       # default) against the host's own rendering of the same events: the
       # fixture sets verify_guest_rows (see syscalls_logger._verify_row). The
