@@ -69,31 +69,57 @@ class MTD(Plugin):
         """
         Scans the legacy pseudofiles block for /dev/mtdX definitions and
         dynamically injects them into the native MTD devices configuration.
+
+        The result must not depend on the order of the entries, so they are
+        taken by MTD number, and a name used twice keeps both devices.
         """
-        for path, details in list(self.pseudofiles.items()):
+        found = []
+        for path, details in self.pseudofiles.items():
             match = re.match(r"^/dev/mtd(\d+)$", path)
             if match and not (details or {}).get("disabled"):
-                mtd_id = int(match.group(1))
-                name = details.get("name", f"mtd{mtd_id}")
-                read_model = details.get("read", {}).get("model", "zeros")
+                found.append((int(match.group(1)), path, details or {}))
 
-                dev_config = {
-                    "id": mtd_id,
-                    "name": name,
-                }
+        if found:
+            # The migrated entries are ours, not part of the user's config.
+            self.config = dict(self.config)
+        native = set(self.config)
+        for mtd_id, path, details in sorted(found, key=lambda f: f[0]):
+            name = details.get("name") or f"mtd{mtd_id}"
+            if name in native:
+                self.logger.warning(
+                    f"Ignoring pseudofile {path}: plugins.mtd.devices already "
+                    f"defines a device named '{name}'")
+                continue
+            read = details.get("read") or {}
+            read_model = read.get("model", "zero")
 
-                # Convert const_buf string payloads to byte arrays
-                if read_model in ("const_buf", "return_const"):
-                    dev_config["model"] = "const_buf"
-                    val = details["read"].get("val", b"")
-                    if isinstance(val, str):
-                        val = val.encode('utf-8')
-                    dev_config["val"] = val
-                else:
-                    dev_config["model"] = "zeros"
+            dev_config = {
+                "id": mtd_id,
+                "label": name,
+            }
 
-                # Merge into the native MTD configuration
-                self.config[name] = dev_config
+            # Convert const_buf string payloads to byte arrays
+            if read_model in ("const_buf", "return_const"):
+                dev_config["model"] = "const_buf"
+                val = read.get("val", b"")
+                if isinstance(val, str):
+                    val = val.encode('utf-8')
+                dev_config["val"] = val
+            else:
+                dev_config["model"] = "zeros"
+                if read_model not in ("zero", "zeros", "default", "empty"):
+                    self.logger.warning(
+                        f"{path}: read model '{read_model}' isn't supported for an MTD "
+                        "pseudofile, so the device reads as zeros. Define it under "
+                        "plugins.mtd.devices (e.g. model: backing_file) instead.")
+
+            key = name
+            if key in self.config:
+                self.logger.warning(
+                    f"Two MTD pseudofiles are named '{name}': a guest that looks "
+                    "the name up in /proc/mtd finds the lower-numbered one first")
+                key = path
+            self.config[key] = dev_config
 
     # -------------------------------------------------------------------------
     # Guest -> Host Callbacks
@@ -503,7 +529,9 @@ class MTD(Plugin):
                 personality["oob_size"] = int(raw_pers["oob_size"])
 
             device_list.append({
-                "name": name,
+                # "label" is set only by _migrate_pseudofiles, where two
+                # devices can share a name.
+                "name": dev.get("label", name),
                 "id": dev_id,
                 "model": model,
                 "mode": dev.get("mode", "rw"),

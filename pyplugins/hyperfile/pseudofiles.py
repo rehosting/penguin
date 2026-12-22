@@ -757,6 +757,11 @@ class Pseudofiles(Plugin):
             if filename.startswith("/dev/mtd") or filename == "/proc/mtd":
                 self.logger.debug(
                     f"Ignoring {filename} in pseudofiles (deferred to native MTD subsystem)")
+                if filename == "/proc/mtd" and details and not self._is_auto_default(details):
+                    self.logger.warning(
+                        "The /proc/mtd pseudofile is not used: the guest kernel generates "
+                        "/proc/mtd from its MTD devices. Define those under "
+                        "plugins.mtd.devices instead.")
                 plugins.mtd.ensure_init()
                 continue
 
