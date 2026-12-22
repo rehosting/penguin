@@ -31,6 +31,9 @@ pseudofiles:
   /dev/merr_struct:
     ioctl:
       0x1234: {model: write_data, data: "\x01\x80\xff\x02", val: 0}
+  # Two classes in one file share its module-level state.
+  /dev/merr_set: {plugin: "model_errors_test:Setter"}
+  /dev/merr_get: {plugin: "model_errors_test:Getter"}
 
 static_files:
   /tests/pseudofile_model_errors.py:
@@ -84,6 +87,11 @@ static_files:
       fcntl.ioctl(fd, 0x1234, buf, True)
       os.close(fd)
       check("bytes after the ioctl's struct", buf.tolist()[4:], [0xAA] * 12)
+
+      fd = os.open("/dev/merr_set", os.O_WRONLY)
+      os.write(fd, b"changed")
+      os.close(fd)
+      check("state shared by two devices", read("/dev/merr_get"), b"changed")
 
       if failed:
           raise SystemExit("FAIL: " + ", ".join(failed))

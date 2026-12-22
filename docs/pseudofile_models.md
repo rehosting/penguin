@@ -326,6 +326,12 @@ For a model that owns the *entire* file-operations surface in one class, use a
 backing class instead (`plugin: file:ClassName`) — see
 [plugins.md](plugins.md#pseudofiles).
 
+A backing file is imported once per run, so devices whose classes are in the
+same file share its module-level variables, and devices that use the same class
+share its class attributes. Keep state that belongs to one device in `self`. If
+the file is also loaded as a plugin, that is a second copy: share state between a
+plugin and a device through `plugins.<name>`.
+
 ## When a model raises
 
 If a plugin function or backing class raises an exception, the guest's call fails

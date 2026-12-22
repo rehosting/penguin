@@ -1,5 +1,8 @@
-"""Device models that raise (test_target's pseudofile_model_errors)."""
+"""Device models that raise, and two that share state (test_target's
+pseudofile_model_errors)."""
 from penguin import Plugin, plugins
+
+STATE = {"v": b"initial"}
 
 
 class ModelErrorsTest(Plugin):
@@ -28,3 +31,17 @@ class ModelErrorsTest(Plugin):
 class RaisingShow:
     def show(self, ptregs, kobj, attr, buf):
         raise RuntimeError("model bug")
+
+
+class Setter:
+    """What is written here is read back from Getter's device."""
+
+    def write(self, ptregs, file, user_buf, size, loff):
+        STATE["v"] = yield from plugins.mem.read_bytes(user_buf, int(size))
+        ptregs.retval = int(size)
+
+
+class Getter:
+    def read(self, ptregs, file, user_buf, size, loff):
+        yield from plugins.mem.write(user_buf, STATE["v"])
+        ptregs.retval = len(STATE["v"])
