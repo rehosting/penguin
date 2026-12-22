@@ -11,7 +11,7 @@ from collections import defaultdict
 from penguin import getColoredLogger
 from penguin.config_patchers import FileHelper, TarHelper
 from penguin.init_plugin import InitContext, InitPlugin
-from penguin.static_analyses import isfile_in_root, resolve_in_root
+from penguin.static_analyses import isfile_in_root, islink_in_root, resolve_in_root
 
 logger = getColoredLogger("penguin.init.static_files")
 
@@ -257,16 +257,29 @@ class GenerateMissingFiles(InitPlugin):
             },
         }
 
+        # A link whose target is missing here is not a missing file: firmware
+        # often links to a file it writes at boot (/etc/TZ -> /tmp/TZ). Only
+        # /bin/sh is replaced then, as no script could run to create its target.
         for fname, data in model.items():
-            if not isfile_in_root(self.extract_dir, fname):
-                result['static_files'][fname] = data
+            if isfile_in_root(self.extract_dir, fname):
+                continue
+            if fname != "/bin/sh" and islink_in_root(self.extract_dir, fname):
+                continue
+            result['static_files'][fname] = data
 
         # Ensure we have an entry for localhost in /etc/hosts. So long as we have an /etc/ directory
         hosts = ""
-        if isfile_in_root(self.extract_dir, "/etc/hosts"):
-            with open(resolve_in_root(self.extract_dir, "/etc/hosts"), "r",
-                      encoding="utf-8", errors="replace") as f:
+        hosts_path = "/etc/hosts"
+        is_link = islink_in_root(self.extract_dir, hosts_path)
+        if isfile_in_root(self.extract_dir, hosts_path):
+            real_path = resolve_in_root(self.extract_dir, hosts_path)
+            with open(real_path, "r", encoding="utf-8", errors="replace") as f:
                 hosts = f.read()
+            if is_link:
+                # Complete the file the link names, and keep the link
+                hosts_path = "/" + os.path.relpath(real_path, self.extract_dir)
+        elif is_link:
+            return result
 
         # if '127.0.0.1 localhost' not in hosts:
         # Regex with whitespace and newlines
@@ -275,7 +288,7 @@ class GenerateMissingFiles(InitPlugin):
                 hosts += "\n"
             hosts += "127.0.0.1 localhost\n"
 
-            result["static_files"]["/etc/hosts"] = {
+            result["static_files"][hosts_path] = {
                 "type": "inline_file",
                 "contents": hosts,
                 "mode": 0o755,

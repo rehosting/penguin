@@ -182,6 +182,14 @@ def isfile_in_root(fsroot: str, rel: str) -> bool:
     return full is not None and os.path.isfile(full)
 
 
+def islink_in_root(fsroot: str, rel: str) -> bool:
+    """os.path.islink() for a path inside the extracted filesystem: whether the
+    path itself is a link, dangling or not. Links in its directory are followed."""
+    parent, name = os.path.split(rel)
+    full = resolve_in_root(fsroot, parent)
+    return full is not None and os.path.islink(os.path.join(full, name))
+
+
 def is_kernel_version(name: str) -> bool:
     """
     Check if a string matches a kernel version pattern.

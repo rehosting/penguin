@@ -111,9 +111,35 @@ def test_hosts_is_the_firmwares(tmp_path):
     root = tmp_path / "root"
     write(root, "real/hosts", b"10.0.0.1 caf\xe9\n")
     link(root, "etc/hosts", "/real/hosts")
-    hosts = patch("static_files", "GenerateMissingFiles", root)["static_files"]["/etc/hosts"]
+    files = patch("static_files", "GenerateMissingFiles", root)["static_files"]
+    assert "/etc/hosts" not in files        # the link stays; the file it names is completed
+    hosts = files["/real/hosts"]
     assert hosts["contents"].startswith("10.0.0.1 caf")
     assert hosts["contents"].endswith("127.0.0.1 localhost\n")
+
+
+@pytest.mark.parametrize("path", ["etc/TZ", "var/run/nvramd.pid", "etc/hosts"])
+@pytest.mark.parametrize("target", ["/tmp/invented", "../nowhere/invented"])
+def test_link_to_a_file_made_at_boot_is_kept(tmp_path, path, target):
+    link(tmp_path, path, target)
+    files = patch("static_files", "GenerateMissingFiles", tmp_path)["static_files"]
+    assert "/" + path not in files
+    assert not any("invented" in f for f in files)
+
+
+def test_link_in_a_linked_directory_is_kept(tmp_path):
+    link(tmp_path, "etc", "/real")
+    link(tmp_path, "real/TZ", "/tmp/TZ")
+    assert "/etc/TZ" not in patch("static_files", "GenerateMissingFiles", tmp_path)["static_files"]
+
+
+def test_missing_files_are_still_added(tmp_path):
+    link(tmp_path, "var", "/tmp")           # the directory is a link, the file is missing
+    (tmp_path / "etc").mkdir()
+    files = patch("static_files", "GenerateMissingFiles", tmp_path)["static_files"]
+    assert set(files) == {"/bin/sh", "/etc/TZ", "/var/run/nvramd.pid", "/etc/hosts"}
+    assert files["/etc/TZ"]["contents"] == "EST5EDT"
+    assert files["/etc/hosts"]["contents"] == "127.0.0.1 localhost\n"
 
 
 def test_libc_behind_an_absolute_link(tmp_path):
