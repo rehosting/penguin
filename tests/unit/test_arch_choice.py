@@ -1,7 +1,7 @@
 """
 Switching between armel and aarch64 when a firmware can run as either
-(penguin.arch_choice): the comment in config.yaml and the loader's
-stale-arch warning.
+(penguin.arch_choice): the comment in config.yaml, the loader's stale-arch
+warning, and the hint after a run that failed like a wrong choice.
 """
 
 import tarfile
@@ -30,6 +30,7 @@ REPORT = {"arch": "armel", "alternative": "aarch64", "reason": "only modules are
 @pytest.fixture
 def warnings(monkeypatch):
     got = []
+    monkeypatch.setattr(arch_choice.logger, "warning", got.append)
     monkeypatch.setattr(pc.logger, "warning", got.append)
     pc._warned_overrides.clear()
     return got
@@ -96,6 +97,46 @@ def test_generated_base_patch_is_the_same_for_both(tmp_path, monkeypatch):
         assert gen_config.lift_config_values(patches)["core.arch"] == arch
         base[arch] = patches["base"][0]
     assert base["armel"] == base["aarch64"]
+
+
+def _run_hint(proj, arch, console="", crashes=()):
+    (proj / "results" / "console.log").write_text(console)
+    (proj / "results" / "crashes.yaml").write_text(yaml.safe_dump({"crashes": list(crashes)}))
+    return arch_choice.warn_if_arch_looks_wrong(str(proj), str(proj / "results"), arch)
+
+
+NOEXEC = "unshare: can't execute '/init': Exec format error\n"
+SIGILL = [{"proc": "httpd", "signal": 4, "signame": "SIGILL"}]
+
+
+@pytest.mark.parametrize("arch, console, crashes, other", [
+    ("armel", NOEXEC, (), "aarch64"),
+    ("armel", "", SIGILL, "aarch64"),
+    ("aarch64", "", SIGILL, "armel"),          # switched by hand: suggests going back
+])
+def test_run_hint(proj, warnings, arch, console, crashes, other):
+    assert _run_hint(proj, arch, console, crashes)
+    assert len(warnings) == 1
+    assert warnings[0].startswith("ARCH CHOICE: ")
+    assert f"change `arch: {arch}` to `arch: {other}`" in warnings[0]
+
+
+@pytest.mark.parametrize("arch, console, crashes", [
+    ("armel", "all fine\n", ()),
+    ("aarch64", NOEXEC, ()),                   # armel could not run it either
+    ("armel", "", [{"proc": "httpd", "signal": 11, "signame": "SIGSEGV"}]),
+    ("mipsel", NOEXEC, SIGILL),
+])
+def test_no_run_hint(proj, warnings, arch, console, crashes):
+    assert not _run_hint(proj, arch, console, crashes)
+    assert not warnings
+
+
+@pytest.mark.parametrize("report", [None, "", "[]", "arch: armel\n", "{", "\x00"])
+def test_no_run_hint_without_a_recorded_alternative(proj, warnings, report):
+    path = proj / "static" / "ArchIdReport.yaml"
+    path.unlink() if report is None else path.write_text(report)
+    assert not _run_hint(proj, "armel", NOEXEC, SIGILL)
 
 
 def test_refresh_keeps_the_recorded_alternative(proj):

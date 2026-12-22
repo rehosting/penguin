@@ -515,7 +515,7 @@ def test_suggest_empty_when_the_tracker_found_nothing(tmp_path):
 def test_run_checks_for_a_panic_whenever_there_is_a_console_log(tmp_path, monkeypatch, core, panic):
     import penguin.__main__ as penguin_main
 
-    config = {"core": {"kernel": "k", **core}, "env": {"igloo_init": "/init"}}
+    config = {"core": {"arch": "armel", "kernel": "k", **core}, "env": {"igloo_init": "/init"}}
     monkeypatch.setattr(penguin_main, "_validate_project", lambda *a: config)
 
     class Runner:

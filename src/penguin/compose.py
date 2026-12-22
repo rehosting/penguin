@@ -531,6 +531,7 @@ def _run_device(
     runtime.yaml, instance.yaml, qemu_stdout/err live.
     """
     from penguin.penguin_config import load_config
+    from .arch_choice import warn_if_arch_looks_wrong
     from .manager import PandaRunner, calculate_score
     from .run_summary import write_run_summary
     from .common import get_inits_from_proj
@@ -591,6 +592,7 @@ def _run_device(
     except Exception as e:
         logger.warning(f"Device '{device.name}' score calculation failed: {e}")
         return {}, end_reason
+    warn_if_arch_looks_wrong(device.proj_dir, device_out_dir, config["core"]["arch"])
     if scores:
         try:
             # calculate_score above used its have_console default (True);

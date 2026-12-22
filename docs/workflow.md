@@ -70,7 +70,9 @@ Some 32-bit ARM firmware can run as either `armel` or `aarch64`. Then
 `penguin init` picks one and prints a line starting with `ARCH CHOICE` that
 names the other, and a comment above `arch:` in `config.yaml` says the same.
 Everything else init generates is the same for both, so to switch you only
-change that line; no refresh is needed.
+change that line; no refresh is needed. If a run then fails the way a wrong
+choice does (`Exec format error` on the console, or an illegal instruction),
+penguin prints another `ARCH CHOICE` line with the change to make.
 
 ### Static analysis outputs
 
