@@ -327,8 +327,8 @@ def make_shims(files, shim_targets: dict[str, str]) -> dict:
                 "Unexpected /igloo/utils present in input filesystem archive"
             )
 
-        # It's a guest file/symlink. If it's one of our targets and executable, we want to shim!
-        if not (fname.isfile() or fname.issym()) or not fname.mode & (
+        # It's a guest file/symlink/hard link. If it's one of our targets and executable, we want to shim!
+        if not (fname.isfile() or fname.issym() or fname.islnk()) or not fname.mode & (
             stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
         ):
             # Skip if it's not a file or non-executable
