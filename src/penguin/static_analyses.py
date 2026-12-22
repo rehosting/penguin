@@ -189,29 +189,100 @@ def select_best_kernel(kernel_versions: set[str]) -> str:
     return best_str
 
 
+# Limits for the searches find_kernel_versions() falls back to.
+MODULE_TREE_MAX_DEPTH = 6     # directories above a nested lib/modules
+VERMAGIC_MAX_MODULES = 50     # .ko files read for a vermagic string
+
+
+def _version_dirs(modules_dir: str) -> set[str]:
+    """Subdirectories of a lib/modules directory that are named as kernel versions."""
+    try:
+        return {
+            e.name for e in os.scandir(modules_dir)
+            if e.is_dir() and is_kernel_version(e.name)
+        }
+    except OSError:
+        return set()
+
+
+def _vermagic_version(module_path: str) -> str | None:
+    """
+    The kernel version in a module's ``vermagic=`` string, or None. A suffix
+    :func:`is_kernel_version` doesn't accept (``4.4.60+``) is dropped.
+    """
+    try:
+        with open(module_path, "rb") as f:
+            match = re.search(rb"vermagic=(\d+\.\d+\.\d+)([^\s\0]*)", f.read())
+    except OSError:
+        return None
+    if match is None:
+        return None
+    base, suffix = (g.decode("ascii", "replace") for g in match.groups())
+    return base + suffix if is_kernel_version(base + suffix) else base
+
+
+def _search_module_trees(extract_dir: str) -> tuple[set[str], set[str]]:
+    """
+    Look for kernel versions outside ``/lib/modules``.
+
+    :return: Versions named by nested ``lib/modules/<version>`` directories,
+        and versions in the vermagic of the .ko files found.
+    """
+    nested: set[str] = set()
+    modules: list[str] = []
+    for root, dirs, files in os.walk(extract_dir):
+        dirs.sort()
+        rel = os.path.relpath(root, extract_dir)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        if rel.endswith(os.path.join("lib", "modules")) and depth <= MODULE_TREE_MAX_DEPTH + 2:
+            nested |= _version_dirs(root)
+        modules += [os.path.join(root, f) for f in sorted(files) if f.endswith(".ko")]
+    vermagic = {_vermagic_version(m) for m in modules[:VERMAGIC_MAX_MODULES]}
+    return nested, vermagic - {None}
+
+
+def _major_minor(version: str) -> tuple[int, ...]:
+    return tuple(int(t) for t in version.split("-", 1)[0].split(".")[:2])
+
+
 def find_kernel_versions(extract_dir: str) -> dict[str, list[str] | str]:
     """
-    Find kernel versions under ``<extract_dir>/lib/modules`` and select the
+    Find the kernel versions a filesystem was built for and select the
     best-matching available kernel. Shared by the KernelVersionFinder init
     plugin and runtime kernel resolution (penguin.utils).
 
+    ``/lib/modules/<version>`` directories are used if there are any. If not,
+    ``lib/modules/<version>`` directories elsewhere in the tree are, and then
+    the vermagic strings of kernel modules.
+
     :param extract_dir: Directory containing an extracted filesystem.
-    :return: Dict with potential and selected kernel versions.
+    :return: Dict with ``potential_kernels`` (versions found in the
+        filesystem), ``source`` (where: ``lib/modules``, ``nested
+        lib/modules``, ``vermagic`` or ``none``) and ``selected_kernel`` (the
+        kernel the guest will run).
     """
-    potential_kernels = set()
+    source = "lib/modules"
+    potential_kernels = _version_dirs(os.path.join(extract_dir, "lib/modules"))
+    if not potential_kernels:
+        nested, vermagic = _search_module_trees(extract_dir)
+        if nested:
+            source, potential_kernels = "nested lib/modules", nested
+        elif vermagic:
+            source, potential_kernels = "vermagic", vermagic
+        else:
+            source = "none"
 
-    # Only look at the top-level directories in extract_dir / lib / modules
-    modules_path = os.path.join(extract_dir, "lib/modules")
-    if os.path.exists(modules_path):
-        for d in os.listdir(modules_path):
-            d_path = os.path.join(modules_path, d)
-            if os.path.isdir(d_path):
-                potential_kernels.add(d)
-
-    # Filter potential kernels to match the expected version pattern
-    potential_kernels = {d for d in potential_kernels if is_kernel_version(d)}
     selected_kernel = select_best_kernel(potential_kernels)
+    if potential_kernels:
+        newest = max(potential_kernels, key=_major_minor)
+        if _major_minor(newest) > _major_minor(selected_kernel):
+            logger.warning(
+                f"The firmware has modules for kernel {newest}, but the guest will run "
+                f"{selected_kernel}, the closest one available. Programs that need "
+                "features of the newer kernel can fail."
+            )
     return {
         "potential_kernels": sorted(potential_kernels),
+        "source": source,
         "selected_kernel": selected_kernel,
     }
