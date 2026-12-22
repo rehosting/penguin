@@ -88,6 +88,7 @@ patches:
   - ./patches/tests/nvram.yaml
   - ./patches/tests/static_fs.yaml
   - ./patches/tests/sysfs_test.yaml
+  - ./patches/tests/sysfs_models.yaml
   - ./patches/tests/sysfs_netns.yaml
   - ./patches/tests/sysfs_runtime_iface.yaml
   - ./patches/tests/sysfs_netdev_order.yaml

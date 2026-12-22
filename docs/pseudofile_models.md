@@ -146,6 +146,23 @@ plugin function takes that op's native VFS arguments.
   compat_ioctl: {model: same_as_ioctl}   # 32-bit callers get the same handlers
 ```
 
+### Models on `/sys`
+
+`read` and `write` models work on `/sys` nodes, with these differences from
+`/dev` and `/proc`:
+
+- A guest read returns at most 4095 bytes; the rest of a longer buffer can't be
+  read. The kernel asks the model once and serves the whole open file from that
+  answer, so `sequence` moves on once per open (or rewind), however small the
+  guest's `read()` calls are.
+- Each write replaces the value: `stateful` then reads back only the last write,
+  and `to_file` appends every write to the host file.
+- `from_plugin` functions get `file=None` and always start at offset 0. An
+  exception in the plugin reaches the guest as `EIO`.
+- A node with no read model (or `default`) reads as empty instead of failing.
+- `read: cycle` and any `poll` model are rejected when the config loads. An
+  `ioctl` model is accepted but never called.
+
 ## MTD flash devices
 
 MTD nodes (`/dev/mtdN`, `/proc/mtd`) are **not** modeled through `pseudofiles`
