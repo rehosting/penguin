@@ -148,10 +148,8 @@ class ReadFromFile:
             self.readfile_path = os.path.join(self.proj_dir, fname)
         else:
             self.readfile_path = fname
-        # /sys nodes are served by SysfsBridge.show(), not by read() below; it
-        # takes the host file from this attribute.
-        self.filename = self.readfile_path
         self._read_failed = False
+        self._cut_warned = False
 
         super().__init__(**kwargs)
 
@@ -168,6 +166,12 @@ class ReadFromFile:
                 try:
                     f.seek(offset)
                     chunk = f.read(size_val)
+                    cut = getattr(self, "WHOLE_VALUE_IO", False) and f.read(1)
+                    if cut and not self._cut_warned:
+                        self._cut_warned = True
+                        self.logger.warning(
+                            f"from_file: {self.readfile_path} is cut to {size_val} "
+                            "bytes, the most a /sys file can hold")
                 except OSError as e:
                     if e.errno != errno.EINVAL:
                         raise
@@ -394,6 +398,10 @@ class ReadSequence:
             else:
                 idx = len(self._seq) - 1
         data_bytes = self._seq[idx]
+        if getattr(self, "WHOLE_VALUE_IO", False):
+            # /sys: what doesn't fit can't be read later. Drop it, or an entry
+            # longer than a page would never be finished.
+            data_bytes = data_bytes[:size_val]
         data_len = len(data_bytes)
 
         if offset >= data_len:
@@ -470,6 +478,10 @@ class ReadExternalLegacy:
         if write_data:
             if isinstance(write_data, str):
                 write_data = write_data.encode("utf-8")
+            if getattr(self, "WHOLE_VALUE_IO", False) and len(write_data) > size_val:
+                # /sys: user_buf is a kernel page, don't write past it.
+                write_data = write_data[:size_val]
+                retval = min(retval, size_val)
             yield from plugins.mem.write(user_buf, write_data)
             yield from plugins.mem.write(loff, offset + len(write_data))
 

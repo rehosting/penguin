@@ -330,15 +330,32 @@ class SysFile(BaseFile):
 
 class SysfsBridge(SysFile):
     """
-    Bridging class that handles SysFS show/store natively.
-    Bypasses VFS read/write mixins to safely read/write directly
-    to the kernel PAGE_SIZE buffer.
+    Runs a node's read/write models behind sysfs show/store.
+
+    show()/store() differ from read()/write() in three ways:
+
+      - There is no file offset. The kernel calls show() once for a read from
+        the start of the file, keeps the result, and serves the rest of that
+        open file from it. So the model's read() is called once per show(), at
+        offset 0. Rewinding the file (lseek or pread) calls show() again.
+      - A model is asked for at most SHOW_MAX bytes; anything after that
+        can't be read.
+      - Each store() is a new value, at most a page, also at offset 0.
+
+    There is no struct file either: models get ``file=None``, as on /proc/sys.
+
+    A class with no read()/write() of its own serves ``data`` or ``filename``,
+    and appends writes to ``write_filepath`` (or drops them).
     """
+    # Models check this: each read or write is one whole value at offset 0.
+    WHOLE_VALUE_IO = True
+
     _data = None
     filename = None
     write_filepath = None
     _discard_logged = False
     _show_warned = False
+    _free_offsets = None  # guest loff_t's not in use, see _call_model
     # A show() that returns a whole page makes the kernel log "returned bad
     # count" on every read and drop the last byte.
     SHOW_MAX = 4095
@@ -354,7 +371,44 @@ class SysfsBridge(SysFile):
         # Pass remaining kwargs up the MRO (eventually hitting BaseFile's sink)
         super().__init__(**kwargs)
 
+    def _call_model(self, op: str, ptregs: PtRegsWrapper, buf: CharPtr, size: SizeT):
+        """
+        Call this node's VFS-style read() or write() at offset 0.
+
+        Models read and advance the offset through a guest pointer, so it needs
+        real guest memory. Calls on one node can overlap: each takes its own
+        loff_t, and they are reused rather than allocated per call.
+        """
+        if self._free_offsets is None:
+            self._free_offsets = []
+        if self._free_offsets:
+            offset_ptr = self._free_offsets.pop()
+        else:
+            addr = yield from plugins.kffi.kmalloc(8)
+            if not addr:
+                self.logger.error(f"{op}: no guest memory for the file offset")
+                return -errno.ENOMEM
+            offset_ptr = plugins.kffi.ffi.cast("loff_t *", addr)
+
+        try:
+            yield from plugins.mem.write(offset_ptr.address, bytes(8))
+            # Models report through ptregs.retval; the register still holds
+            # an argument, which must not be taken for a byte count.
+            ptregs.retval = 0
+            res = getattr(self, op)(ptregs, None, buf, size, offset_ptr)
+            if inspect.isgenerator(res):
+                res = yield from res
+            return res
+        except Exception as e:
+            self.logger.error(f"{op} model failed: {type(e).__name__}: {e}")
+            return -errno.EIO
+        finally:
+            self._free_offsets.append(offset_ptr)
+
     def show(self, ptregs: PtRegsWrapper, kobj: KobjPtr, attr: AttrPtr, buf: CharPtr):
+        if self._is_overridden("read"):
+            return (yield from self._call_model("read", ptregs, buf, self.SHOW_MAX))
+
         data = None
 
         # Priority 1: In-memory data
@@ -391,6 +445,9 @@ class SysfsBridge(SysFile):
         count_val = int(count)
         if count_val <= 0:
             return 0
+
+        if self._is_overridden("write"):
+            return (yield from self._call_model("write", ptregs, buf, count_val))
 
         # Read the data the guest wrote to the kernel buffer
         # Using fmt=bytes to explicitly request raw bytes instead of attempting string interpretation

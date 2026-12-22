@@ -365,26 +365,49 @@ def test_modeled_proc_mtd_is_reported_as_unused(details, warns):
 
 
 # --------------------------------------------------------------------------- #
-# /sys nodes: served by SysfsBridge.show()/store(), not by the read/write models
+# /sys nodes: from_file limits (test_sysfs_bridge.py covers the other models)
 # --------------------------------------------------------------------------- #
 class _SysMem:
+    """Records what is written to the show() buffer."""
+    BUF = 0x1000
+
     def __init__(self):
         self.writes = []
 
     def write(self, addr, data):
         yield from ()
-        self.writes.append(data)
+        if addr == self.BUF:
+            self.writes.append(data)
 
     def read(self, addr, size=None, fmt=None):
         yield from ()
         return b"1\n"
 
 
+class _SysKffi:
+    """kffi double: every model call starts at offset 0."""
+    ffi = SimpleNamespace(cast=lambda ctype, addr: SimpleNamespace(address=addr))
+
+    def kmalloc(self, size):
+        yield from ()
+        return 0x9000
+
+    def deref(self, ptr):
+        yield from ()
+        return 0
+
+
+def _show(node):
+    regs = SimpleNamespace(retval=None)
+    ret = drive(node.show(regs, None, None, _SysMem.BUF))
+    return regs.retval if ret is None else ret
+
+
 @pytest.fixture
 def sys_node(tmp_path, monkeypatch):
     mem = _SysMem()
     lp = load_pyplugin(PSEUDOFILES, call_init=False, class_name="Pseudofiles",
-                       doubles={"mem": mem, "get_arg": {"proj_dir": str(tmp_path)}.get})
+                       doubles={"mem": mem, "kffi": _SysKffi(), "get_arg": {"proj_dir": str(tmp_path)}.get})
     # The model modules may be cached from an earlier load, bound to its doubles.
     for name in ("read", "write", "base"):
         monkeypatch.setattr(sys.modules[f"hyperfile.models.{name}"], "plugins", lp.manager)
@@ -400,12 +423,14 @@ def sys_node(tmp_path, monkeypatch):
 def test_sysfs_from_file_serves_the_project_relative_file(sys_node, tmp_path):
     (tmp_path / "attr.txt").write_text("42\n")
     node, mem = sys_node({"read": {"model": "from_file", "filename": "attr.txt"}})
-    assert drive(node.show(None, None, None, 0x1000)) == 3
+    assert _show(node) == 3
     assert mem.writes == [b"42\n"]
 
 
 def test_sysfs_discard_is_logged_at_info_once(sys_node):
-    node, _ = sys_node({"write": {"model": "discard"}})
+    # A node class with no write model of its own
+    sys_node({})
+    node = sys.modules["hyperfile.models.base"].SysfsBridge(path="/sys/a/b")
     lines = []
     node._logger = SimpleNamespace(info=lambda m: lines.append(("info", m)),
                                    debug=lambda m: lines.append(("debug", m)))
@@ -423,7 +448,7 @@ def test_sysfs_from_file_stays_below_a_page(sys_node, tmp_path, size, served, wa
     warnings = []
     node._logger = SimpleNamespace(warning=warnings.append)
     for _ in range(2):
-        assert drive(node.show(None, None, None, 0x1000)) == served
+        assert _show(node) == served
     assert [len(w) for w in mem.writes] == [served, served]
     assert len(warnings) == warned
 
@@ -435,5 +460,5 @@ def test_sysfs_from_file_missing_reads_empty_and_warns_once(sys_node):
     warnings = []
     node._logger = SimpleNamespace(warning=warnings.append)
     for _ in range(2):
-        assert drive(node.show(None, None, None, 0x1000)) == 0
+        assert _show(node) == 0
     assert len(warnings) == 1 and "absent" in warnings[0]

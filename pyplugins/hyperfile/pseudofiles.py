@@ -602,6 +602,10 @@ class Pseudofiles(Plugin):
 
         # Resolve Classes
         R_Mixin = self._resolve_mixin("read", read_conf)
+        if BaseClass is SysFile and R_Mixin is ReadDefault:
+            # An unmodeled read is empty on /sys, not -EINVAL as on /dev and
+            # /proc.
+            R_Mixin = ReadEmpty
         W_Mixin = self._resolve_mixin("write", write_conf)
         P_Mixin, p_kwargs = self._resolve_poll_mixin(filename, details)
 
@@ -781,9 +785,8 @@ class Pseudofiles(Plugin):
                 BaseClass = DevFile
                 registrar = plugins.devfs.register_devfs
             elif filename.startswith("/sys/"):
-                # Sysfs uses show/store, so read/write mixins might need
-                # the SysfsAdapterMixin we discussed earlier, or SysFile needs
-                # to map read->show internally.
+                # Sysfs uses show/store; SysfsBridge calls the read/write
+                # models from them.
                 BaseClass = SysFile
                 registrar = plugins.sysfs.register_sysfs
             else:

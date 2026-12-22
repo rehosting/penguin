@@ -82,6 +82,12 @@ class WriteRecord:
         if report:
             yield from report("write", {"payload": buf[:64].hex(), "len": size_val})
 
+        if getattr(self, "WHOLE_VALUE_IO", False):
+            # /sys: each write is a new value, not a patch to the old one.
+            self.written_data = buf
+            ptregs.retval = size_val
+            return
+
         offset = yield from plugins.kffi.deref(offset_ptr)
         previous = self.written_data[:offset]
         if len(previous) < offset:
@@ -140,7 +146,9 @@ class WriteToFile:
         flags = 0
         if file is not None:  # sysctl nodes have no struct file to pass
             flags = yield from plugins.kffi.read_field(file, "struct file", "f_flags")
-        append = int(flags) & self._append_flag
+        # /sys writes have no offset, so the host file is a log of them.
+        append = (int(flags) & self._append_flag
+                  or getattr(self, "WHOLE_VALUE_IO", False))
         offset = 0 if append else (yield from plugins.kffi.deref(offset_ptr))
 
         # No guest access from here to the end of the write, so another
