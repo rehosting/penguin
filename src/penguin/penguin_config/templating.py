@@ -36,11 +36,16 @@ def _env():
         undefined=jinja2.StrictUndefined,
         autoescape=False,
         keep_trailing_newline=True,
+        # Jinja comments are effectively off: "{#" is common in shell text
+        # (${#var}). Jinja needs some delimiter, so use one that starts with
+        # "{%" and is not valid template syntax otherwise.
+        comment_start_string="{%#",
+        comment_end_string="#%}",
     )
 
 
 def _looks_templated(s):
-    return "{{" in s or "{%" in s or "{#" in s
+    return "{{" in s or "{%" in s
 
 
 def _render_str(s, ctx, env, where):

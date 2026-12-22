@@ -40,3 +40,11 @@ def test_ordinary_expressions_still_work():
     assert render("{{ core.mem }} {{ arch | upper }}") == "1G ARMEL"
     assert render("{% if arch == 'armel' %}a{% else %}b{% endif %}") == "a"
     assert render("{% for p in core.strace %}{{ p }};{% endfor %}") == "httpd;"
+
+
+# ------------------------------------------------------------ "{#" is plain text
+
+@pytest.mark.parametrize("text", ["echo ${#v}", "a {# b #} c", "x{#y", "#} {#"])
+def test_comment_delimiters_are_plain_text(text):
+    assert render(text) == text
+    assert render(text + " {{ arch }}") == text + " armel"
