@@ -118,6 +118,7 @@ patches:
   - ./patches/tests/kprobe_user_writes.yaml
   - ./patches/tests/probe_context_ops.yaml
   - ./patches/tests/pid_lookup_context.yaml
+  - ./patches/tests/proc_pid_files.yaml
   - ./patches/tests/tramp_window.yaml
   # Stress tests for igloo_driver paths that a crash would otherwise hide
   # in. Kernel crashes and warnings fail the run through test.py's console
