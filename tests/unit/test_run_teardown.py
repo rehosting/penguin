@@ -1268,6 +1268,23 @@ def test_new_networks_are_labelled_with_their_container(tmp_path, name):
 
 
 @needs_wrapper
+def test_all_dangling_leaves_containers_alone(tmp_path):
+    # Review: the hint after a failed `run --subnet` says to use it, from the
+    # directory whose own run may be what holds the subnet. It stopped that run.
+    state = {"containers": {"proj-ctr": ["nw_1"]}, "networks": {"nw_1": dict(OWNED), "nw_2": dict(OWNED)}}
+    after, out = _down(tmp_path, state, "--name", "proj-ctr", "down", "--all-dangling")
+    assert list(after["containers"]) == ["proj-ctr"]
+    assert list(after["networks"]) == ["nw_1"]
+    assert "Reaped 1 dangling penguin network(s)." in out
+
+
+@needs_wrapper
+def test_all_dangling_says_when_there_are_none(tmp_path):
+    _, out = _down(tmp_path, {"containers": {}, "networks": {}}, "down", "--all-dangling")
+    assert "No dangling penguin networks." in out
+
+
+@needs_wrapper
 def test_down_accepts_the_full_name_with_the_ci_suffix(tmp_path):
     # Review: the name `docker ps` shows got the suffix a second time, and the
     # container that main's `down` removed was not found.

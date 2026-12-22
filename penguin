@@ -345,8 +345,8 @@ penguin_run() {
                 echo "       container via --name or the penguin.root label of the current directory. Idempotent."
                 echo "       For a 'penguin shell' session, penguin processes running in it are stopped gracefully"
                 echo "       (same timeout) and the session is then removed at once."
-                echo "       down --all-dangling: also remove every penguin network with no attached container (a network"
-                echo "       another run has just created and not yet attached counts as dangling)."
+                echo "       down --all-dangling: instead, stop nothing and remove every penguin network with no attached"
+                echo "       container, whoever made it (one that another run has just created and not yet attached counts)."
                 echo "       Run containers started by the wrapper also get PENGUIN_STOP_TIMEOUT as their stop timeout, so a"
                 echo "       plain \`docker stop\` allows the same grace period."
                 echo ""
@@ -1033,7 +1033,12 @@ penguin_run() {
     # container is already gone). Other runs' networks are not touched: one
     # that a concurrent run has created but not yet attached has no
     # containers, so a sweep of "dangling" networks would remove it. That
-    # sweep is only done on request (--all-dangling).
+    # sweep is a separate request (--all-dangling), which stops no run.
+    #
+    # The labels are read by later wrappers, so their meaning is fixed:
+    # penguin.network (any value) marks a network as penguin's, and
+    # penguin.container is the full name of the container it was made for.
+    # A network without the second is from an older wrapper or an unnamed run.
     if [[ ${#cmd[@]} -gt 0 && ( "${cmd[0]}" == "down" || "${cmd[0]}" == "clean" || "${cmd[0]}" == "teardown" ) ]]; then
         local down_name="$container_name"
         local stop_timeout
@@ -1053,6 +1058,22 @@ penguin_run() {
                     fi ;;
             esac
         done
+
+        # The sweep is on its own: it never stops a run, not even this
+        # directory's.
+        if $all_dangling; then
+            local nw reaped=0
+            for nw in $(dangling_penguin_networks); do
+                "$ENGINE" network rm "$nw" >/dev/null 2>&1 && reaped=$((reaped + 1))
+            done
+            if [ "$reaped" -gt 0 ]; then
+                echo "Reaped $reaped dangling penguin network(s)."
+            else
+                echo "No dangling penguin networks."
+            fi
+            exit 0
+        fi
+
         # The same CI suffix `run` appends to --name (see above), so
         # `--name X down` finds the container `--name X run` started. A full
         # name, as `docker ps` shows it, already has it.
@@ -1135,15 +1156,7 @@ penguin_run() {
             echo "No penguin container found to remove."
         fi
 
-        if $all_dangling; then
-            local nw reaped=0
-            for nw in $(dangling_penguin_networks); do
-                "$ENGINE" network rm "$nw" >/dev/null 2>&1 && reaped=$((reaped + 1))
-            done
-            [ "$reaped" -gt 0 ] && echo "Reaped $reaped dangling penguin network(s)."
-        else
-            dangling_networks_hint
-        fi
+        dangling_networks_hint
         exit 0
     fi
 
