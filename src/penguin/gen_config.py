@@ -400,7 +400,8 @@ def refresh_project(
     The user's config.yaml is never rewritten wholesale: only the `patches:`
     and `init_plugins:` sections are updated, after backing the file up to
     config.yaml.bak. Patch files the user edited since generation are
-    preserved (new content lands in <name>.yaml.new).
+    preserved (new content lands in <name>.yaml.new), and so are files with no
+    record of what penguin generated.
 
     core.arch, core.kernel and env.igloo_init that config.yaml sets are left
     out of the regenerated base.yaml (projects from ``penguin init`` keep them
@@ -548,8 +549,8 @@ def _report_config_values(
             was = old_base[key]
             if base_preserved:
                 logger.warning(
-                    f"{key}: {base_rel} was edited, so refresh wrote the new "
-                    f"version to {base_rel}.new and {base_rel} still sets "
+                    f"{key}: {base_rel} was edited (or its origin is not "
+                    f"recorded), so refresh wrote the new version to {base_rel}.new and {base_rel} still sets "
                     f"{was!r}, overriding {current!r} from {name}. Merge "
                     f"{base_rel}.new (it leaves {key} out) or delete {key} "
                     f"from {base_rel}."

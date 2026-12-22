@@ -385,15 +385,19 @@ def test_old_layout_refresh_keeps_values_in_base_yaml(tmp_path):
 def test_old_layout_refresh_moves_a_value_config_yaml_sets(tmp_path, warnings):
     """
     An older project where the user set env.igloo_init in config.yaml (which
-    base.yaml overrides, with a warning): refresh leaves it out of base.yaml,
-    so the config.yaml value applies.
+    base.yaml overrides, with a warning): refresh leaves it out of base.yaml.
+    The project has no record of what penguin generated, so base.yaml may hold
+    edits: the new one goes to base.yaml.new, and applies once it is taken.
     """
     proj = _old_layout_project(tmp_path, {"env": {"igloo_init": "/bin/mine"}})
     assert _load(proj)["env"]["igloo_init"] == "/sbin/init"
     hint = [w for w in warnings if "env.igloo_init" in w]
     assert hint and "penguin refresh" in hint[0]
 
+    old = (proj / "static_patches" / "base.yaml").read_bytes()
     assert gen_config.refresh_project(str(proj), jobs=1)
+    assert (proj / "static_patches" / "base.yaml").read_bytes() == old
+    (proj / "static_patches" / "base.yaml.new").rename(proj / "static_patches" / "base.yaml")
     base = _read(proj / "static_patches" / "base.yaml")
     assert "igloo_init" not in base.get("env", {})
     assert base["core"]["arch"] == "mips64eb"  # not set in config.yaml: stays

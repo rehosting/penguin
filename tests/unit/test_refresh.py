@@ -120,6 +120,64 @@ class TestRenderOwnership(unittest.TestCase):
             self.assertEqual(target.read_text(), edited)  # untouched
             self.assertTrue((ctx.patch_dir / "owned.yaml.new").exists())
 
+    def _refresh(self, ctx, plugin):
+        """One `penguin refresh`, as gen_config.refresh_config does it."""
+        prev = load_manifest(ctx.static_dir)
+        runner = InitPluginRunner([plugin], ctx, manager=fresh_manager(), jobs=1)
+        patches = runner.run()
+        runner.merge_previous_manifest(prev)
+        return runner.render_patches(patches, previous_manifest=prev)
+
+    def test_edited_patch_survives_every_refresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, Owned = self._run_once(tmp)
+            target = ctx.patch_dir / "owned.yaml"
+            target.write_text("core: {v: 99}\n")
+            for _ in range(3):
+                self.assertEqual(self._refresh(ctx, Owned)["preserved"], ["owned"])
+                self.assertEqual(target.read_text(), "core: {v: 99}\n")
+
+    def test_edited_patch_survives_a_failed_plugin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, Owned = self._run_once(tmp)
+            target = ctx.patch_dir / "owned.yaml"
+            target.write_text("core: {v: 99}\n")
+
+            def boom(self, ctx):
+                raise RuntimeError("boom")
+
+            works, Owned.patch = Owned.patch, boom
+            self._refresh(ctx, Owned)
+            self.assertEqual(load_manifest(ctx.static_dir)["Owned"]["status"], "failed")
+            Owned.patch = works
+            self.assertEqual(self._refresh(ctx, Owned)["preserved"], ["owned"])
+            self.assertEqual(target.read_text(), "core: {v: 99}\n")
+
+    def test_patch_without_a_record_is_kept_unless_it_is_the_same(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, Owned = self._run_once(tmp)
+            target = ctx.patch_dir / "owned.yaml"
+            generated = target.read_text()
+            manifest = ctx.static_dir / "manifest.yaml"
+
+            manifest.unlink()
+            self.assertEqual(self._refresh(ctx, Owned)["written"], ["owned"])
+
+            manifest.unlink()
+            target.write_text("core: {v: 99}\n")
+            for _ in range(2):
+                self.assertEqual(self._refresh(ctx, Owned)["preserved"], ["owned"])
+                self.assertEqual(target.read_text(), "core: {v: 99}\n")
+            new = ctx.patch_dir / "owned.yaml.new"
+            self.assertEqual(new.read_text(), generated)
+
+            # Taking the new version makes the file penguin's again
+            new.rename(target)
+            self.assertEqual(self._refresh(ctx, Owned)["written"], ["owned"])
+            Owned.patch = lambda self, ctx: {"core": {"v": 2}}
+            self.assertEqual(self._refresh(ctx, Owned)["written"], ["owned"])
+            self.assertEqual(yaml.safe_load(target.read_text()), {"core": {"v": 2}})
+
 
 class TestReconcileConfig(unittest.TestCase):
     def _setup(self, tmp, patches_list):
