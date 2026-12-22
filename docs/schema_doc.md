@@ -248,17 +248,13 @@ firmware.
 
 |||
 |-|-|
-|__Type__|`"internal"` or `"file"`|
+|__Type__|`"internal"`|
 |__Default__|`internal`|
 
-'internal' stores the snapshot inside the qcow2 overlay (savevm/loadvm). 'file' (not yet implemented) writes a standalone migration file bundle.
+'internal' stores the snapshot inside the qcow2 overlay (savevm/loadvm). It is the only backend.
 
 ```yaml
 internal
-```
-
-```yaml
-file
 ```
 
 #### `core.snapshot.tag` Snapshot tag
