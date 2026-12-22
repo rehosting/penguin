@@ -106,6 +106,7 @@ patches:
   - ./patches/tests/crashes.yaml
   - ./patches/tests/vfs_read.yaml
   - ./patches/tests/proctree.yaml
+  - ./patches/tests/task_report.yaml
   - ./patches/tests/entropy.yaml
   # Needs a driver whose probe handlers never sleep (rehosting/igloo_driver#113).
   # With the pinned one, a probe handler can sleep while it is the CPU's running
