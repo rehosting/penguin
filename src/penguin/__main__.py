@@ -12,11 +12,13 @@ from os.path import join
 from pathlib import Path
 import sys
 import hashlib
+import json
 import tempfile
 import time
 import art
 
 from penguin import VERSION, getColoredLogger, yaml
+from yamlcore import CoreLoader
 
 from .common import get_inits_from_proj
 from .gen_config import fakeroot_gen_config, fakeroot_refresh
@@ -325,6 +327,43 @@ def _stage_snapshots(project_dir_abs, tags, temp_dir):
                     "its base image and sidecars for packaging")
 
 
+def _path_nodes(root):
+    """The YAML nodes of a config or patch that name files the project needs."""
+    def children(node, *keys):
+        """Values under ``keys`` ("*": any) of the mapping ``node``."""
+        if not keys:
+            yield node
+        elif isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                if keys[0] in ("*", key.value):
+                    yield from children(value, *keys[1:])
+
+    yield from children(root, "core", "fs")
+    yield from children(root, "core", "kernel")
+    yield from children(root, "static_files", "*", "host_path")
+    for patches in (*children(root, "patches"), *children(root, "patches", "root")):
+        if isinstance(patches, yaml.SequenceNode):
+            yield from patches.value
+
+
+def _relocate_paths(text, relocate):
+    """Replace the file names in the text of a config or patch for which
+    ``relocate(name)`` returns a new one. Everything else, comments included,
+    stays as it is."""
+    root = yaml.compose(text, Loader=CoreLoader)
+    changes = {}
+    for node in _path_nodes(root):
+        # A node with an anchor or a tag starts with that: leave it alone
+        if isinstance(node, yaml.ScalarNode) and text[node.start_mark.index] not in "&!":
+            new = relocate(node.value)
+            if new is not None:
+                changes[node.start_mark.index] = (node.end_mark.index, new)
+    for start in sorted(changes, reverse=True):
+        end, new = changes[start]
+        text = text[:start] + json.dumps(new) + text[end:]
+    return text
+
+
 def _do_package(project_dir, output_path, with_snapshots=()):
     project_dir_abs = os.path.abspath(project_dir)
     config_path = os.path.join(project_dir_abs, "config.yaml")
@@ -355,33 +394,49 @@ def _do_package(project_dir, output_path, with_snapshots=()):
         logger.info(f"Ensuring local plugin is included: {os.path.relpath(lp, project_dir_abs)}")
 
     added_project_files = set()
-    external_files_to_copy = set()
+    external_files = {}  # path -> name in the archive
+    not_packable = []
     project_files_list = []
 
-    def _add_file(file_path):
+    def _in_project(abs_path):
+        return os.path.commonpath([abs_path, project_dir_abs]) == project_dir_abs
+
+    def _add_external(abs_path):
+        if abs_path in external_files:
+            return
+        stem, ext = os.path.splitext(os.path.basename(abs_path))
+        name, n = f"external_files/{stem}{ext}", 0
+        while name in external_files.values() or os.path.lexists(os.path.join(project_dir_abs, name)):
+            n += 1
+            name = f"external_files/{stem}_{n}{ext}"
+        external_files[abs_path] = name
+
+    def _add_file(file_path, absolute_is_container=True):
         if not file_path:
             return
 
         file_path_str = str(file_path)
 
-        # Treat absolute paths not starting with project_dir as container paths and skip
+        # Treat absolute paths outside the project as container paths and skip
         if os.path.isabs(file_path_str):
-            if file_path_str.startswith(project_dir_abs):
-                abs_path = file_path_str
-            else:
+            abs_path = os.path.normpath(file_path_str)
+            if absolute_is_container and not _in_project(abs_path):
                 logger.debug(f"Skipping absolute (container) path: {file_path_str}")
                 return
         else:
             abs_path = os.path.abspath(os.path.join(project_dir_abs, file_path_str))
 
         if not os.path.exists(abs_path):
+            if not _in_project(abs_path) and glob.glob(abs_path):
+                not_packable.append(file_path_str)
+                return
             logger.warning(f"File referenced in config not found: {abs_path}")
             return
 
         # If it's outside the project dir, scoop it into external_files staging
-        if not abs_path.startswith(project_dir_abs):
+        if not _in_project(abs_path):
             logger.info(f"Pulling in external local file into archive: {file_path_str}")
-            external_files_to_copy.add(abs_path)
+            _add_external(abs_path)
         else:
             rel_path = os.path.relpath(abs_path, project_dir_abs)
             if rel_path not in added_project_files:
@@ -429,7 +484,9 @@ def _do_package(project_dir, output_path, with_snapshots=()):
 
     if isinstance(raw_patches, list):
         for patch in raw_patches:
-            _add_file(patch)
+            _add_file(patch, absolute_is_container=False)
+
+    patch_paths = [os.path.normpath(os.path.join(project_dir_abs, p)) for p in raw_patches or []]
 
     # Include auto-patching files exactly as PENGUIN computes them
     raw_core = raw_config.get("core", {})
@@ -444,6 +501,7 @@ def _do_package(project_dir, output_path, with_snapshots=()):
 
         for pf in patch_files:
             _add_file(pf)
+            patch_paths.append(str(pf))
 
         # Catch loose .patch or .diff files too just in case
         for root_file in sorted(os.listdir(project_dir_abs)):
@@ -454,13 +512,43 @@ def _do_package(project_dir, output_path, with_snapshots=()):
     for lp in local_plugins:
         _add_file(lp)
 
+    # The archive has its own copies of files from outside the project: make
+    # the config and the patches name those.
+    named = set()
+
+    def _relocate(name):
+        path = os.path.normpath(os.path.join(project_dir_abs, name))
+        if path in external_files:
+            named.add(path)
+            return external_files[path]
+        if os.path.isabs(name) and _in_project(path):
+            return os.path.relpath(path, project_dir_abs)
+        return None
+
+    rewritten = {}
+    for path in dict.fromkeys([config_path, *patch_paths]):
+        if os.path.isfile(path):
+            with open(path) as f:
+                text = f.read()
+            new_text = _relocate_paths(text, _relocate)
+            if new_text != text:
+                rewritten[path] = new_text
+    # Named some other way, such as with a {{ template }} or by a plugin
+    not_packable += sorted(set(external_files) - named)
+    if not_packable:
+        raise click.ClickException(
+            "Cannot pack: the project uses files outside its directory that the unpacked "
+            "project would not find. Copy them into the project and change the config to "
+            "match:\n  " + "\n  ".join(not_packable))
+
     # Build the package using tar and pigz
     with tempfile.TemporaryDirectory() as temp_dir:
         # Write the project files list
         files_list_path = os.path.join(temp_dir, "files.txt")
         with open(files_list_path, "w") as f:
             for pf in project_files_list:
-                f.write(f"{pf}\n")
+                if os.path.join(project_dir_abs, pf) not in rewritten:
+                    f.write(f"{pf}\n")
 
         # Write the version file as structured YAML
         version_file_path = os.path.join(temp_dir, ".penguin_packaged_version")
@@ -472,15 +560,21 @@ def _do_package(project_dir, output_path, with_snapshots=()):
         with open(version_file_path, "w") as f:
             yaml.dump(package_metadata, f, default_flow_style=False, sort_keys=False)
 
-        # Handle external files by copying them into the temp directory
-        has_external = False
-        if external_files_to_copy:
-            has_external = True
-            ext_dir = os.path.join(temp_dir, "external_files")
-            os.makedirs(ext_dir)
-            for ext_f in external_files_to_copy:
-                # copy2 preserves file metadata
-                shutil.copy2(ext_f, os.path.join(ext_dir, os.path.basename(ext_f)))
+        # Stage the external files, and the config files that changed
+        staged = []
+        for path in {**external_files, **rewritten}:
+            name = external_files.get(path) or os.path.relpath(path, project_dir_abs)
+            dest = os.path.join(temp_dir, "staged", name)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            if os.path.isdir(path):
+                shutil.copytree(path, dest)
+            elif path in rewritten:
+                with open(dest, "w") as f:
+                    f.write(rewritten[path])
+                shutil.copystat(path, dest)
+            else:
+                shutil.copy2(path, dest)  # preserves file metadata
+            staged.append(name)
 
         # Optionally stage portable snapshot bundles (overlay + base + sidecars)
         # into temp_dir/qcows so they travel with the project for 'capture & share'.
@@ -504,13 +598,12 @@ def _do_package(project_dir, output_path, with_snapshots=()):
             ".penguin_packaged_version"
         ]
 
-        # Append external_files directory if we copied anything into it
-        if has_external:
-            tar_cmd.append("external_files")
-
         # Append staged snapshot bundle (qcows/) if present
         if has_snapshots:
             tar_cmd.append("qcows")
+
+        if staged:
+            tar_cmd += ["-C", os.path.join(temp_dir, "staged"), "--", *staged]
 
         logger.debug(f"Running packaging command: {' '.join(tar_cmd)}")
         try:
