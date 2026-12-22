@@ -266,35 +266,39 @@ class Symbols(Plugin):
         -------
         Tuple[str, int] or (None, None)
         """
+        if '*' in path:
+            return self._scan_json(path, symbol)
+
         # 1. Resolve Symlinks
-        resolved_path = path
-        if '*' not in path:
-            resolved_path = self._resolve_staticfs_symlink(path)
+        resolved_path = self._resolve_staticfs_symlink(path)
 
-        # 2. Check JSON/Runtime Database (Fastest)
-        res_path, res_offset = self._scan_json(resolved_path, symbol)
-        if res_offset is not None:
-            return res_path, res_offset
-
-        # Retry with original path if resolved was different
-        if resolved_path != path:
-            res_path, res_offset = self._scan_json(path, symbol)
-            if res_offset is not None:
-                return res_path, res_offset
+        # 2. Check JSON/Runtime Database for this very file (Fastest)
+        for candidate in dict.fromkeys((resolved_path, path)):
+            offset = self._lookup_in_db(candidate, symbol)
+            if offset is not None:
+                return candidate, offset
 
         # 3. Native `nm` Lookup (Fast)
-        if self.nm_path and '*' not in resolved_path:
+        if self.nm_path:
             res_path, res_offset = self._scan_nm(resolved_path, symbol)
             if res_offset is not None:
                 return res_path, res_offset
 
         # 4. Fallback: PyELFtools / Manual Raw / Readelf (Kitchen Sink)
-        if '*' not in resolved_path:
-            self.logger.debug(
-                f"[Fallback] Attempting robust fallback for {resolved_path}")
-            return self._scan_file_fallback(resolved_path, symbol)
+        self.logger.debug(
+            f"[Fallback] Attempting robust fallback for {resolved_path}")
+        res_path, res_offset = self._scan_file_fallback(resolved_path, symbol)
+        if res_offset is not None:
+            return res_path, res_offset
 
-        return None, None
+        # 5. The file is known and does not have the symbol: another file with
+        # a similar name is not what was asked for.
+        db = self._load_symbols_db() or {}
+        if resolved_path in db or path in db or plugins.static_fs.exists(path):
+            return None, None
+
+        # 6. Not a path in the filesystem ("libc", "libssl.so"): go by name.
+        return self._scan_json(path, symbol)
 
     def find_all(self, symbol: str) -> List[Tuple[str, int]]:
         """
@@ -308,28 +312,22 @@ class Symbols(Plugin):
         Returns
         -------
         List[Tuple[str, int]]
-            A list of (library_path, file_offset) for every occurrence of the symbol.
+            A list of (library_path, file_offset), one for each file that has
+            the symbol. A file with several names (symlinks) is listed once.
         """
-        results = []
         db = self._load_symbols_db()
         if not db:
-            return results
+            return []
 
-        # Pre-calculate demangled name once
-        demangled_target = None
-        if symbol.startswith('_Z'):
-            try:
-                demangled_target = cxxfilt.demangle(symbol)
-            except Exception:
-                pass
-
+        demangled_target = self._demangled(symbol)
+        results = []
         for lib_path, lib_symbols in db.items():
             offset = self._resolve_symbol_in_dict(
                 lib_symbols, symbol, demangled_target)
             if offset is not None:
                 results.append((lib_path, offset))
 
-        return results
+        return self._distinct_files(results)
 
     def get_offset(self, path: str, symbol: str) -> Optional[int]:
         _, offset = self.lookup(path, symbol)
@@ -367,41 +365,77 @@ class Symbols(Plugin):
                     f"[Cache] Updating cache for {path} with {len(new_symbols)} symbols")
             db[path] = new_symbols
 
+    @staticmethod
+    def _demangled(symbol: str) -> Optional[str]:
+        if symbol.startswith('_Z'):
+            try:
+                return cxxfilt.demangle(symbol)
+            except Exception:
+                pass
+        return None
+
+    def _lookup_in_db(self, path: str, symbol: str) -> Optional[int]:
+        """Offset of ``symbol`` in the database entry for exactly ``path``."""
+        symbols = (self._load_symbols_db() or {}).get(path)
+        if not symbols:
+            return None
+        return self._resolve_symbol_in_dict(symbols, symbol, self._demangled(symbol))
+
+    def _distinct_files(self, matches: List[Tuple[str, int]]) -> List[Tuple[str, int]]:
+        """Drop matches that are another name (symlink) of an earlier one."""
+        distinct = {}
+        for path, offset in matches:
+            real_path, _ = plugins.static_fs._resolve_path(path)
+            distinct.setdefault((real_path or path, offset), (path, offset))
+        return list(distinct.values())
+
+    @staticmethod
+    def _name_matches(name: str, lib_basename: str) -> bool:
+        """
+        Whether a library's file name is ``name``, or ``name`` followed by a
+        suffix: "libc" and "libc-" match "libc.so.6" and "libc-2.31.so", but
+        not "libcrypt.so".
+        """
+        stem = name.rstrip('-.')
+        return name == lib_basename or (
+            bool(stem) and lib_basename.startswith((stem + '.', stem + '-')))
+
     def _scan_json(self, path: str, symbol: str) -> Tuple[Optional[str], Optional[int]]:
+        """Look for ``symbol`` by library name: a wildcard or a file name."""
         db = self._load_symbols_db()
         if not db:
             return None, None
 
-        demangled_target = None
-        if symbol.startswith('_Z'):
-            try:
-                demangled_target = cxxfilt.demangle(symbol)
-            except Exception:
-                pass
-
         if '*' in path:
             pattern = path.replace('*', '')
-            for lib_path, lib_symbols in db.items():
-                if pattern in lib_path or pattern in os.path.basename(lib_path):
-                    offset = self._resolve_symbol_in_dict(
-                        lib_symbols, symbol, demangled_target)
-                    if offset is not None:
-                        return lib_path, offset
+            names = [p for p in db if pattern in p]
+        else:
+            name = os.path.basename(path)
+            # A library of exactly this name comes before longer names.
+            names = sorted((p for p in db if self._name_matches(name, os.path.basename(p))),
+                           key=lambda p: os.path.basename(p) != name)
+
+        demangled_target = self._demangled(symbol)
+        matches = []
+        for lib_path in names:
+            offset = self._resolve_symbol_in_dict(
+                db[lib_path], symbol, demangled_target)
+            if offset is not None:
+                matches.append((lib_path, offset))
+
+        matches = self._distinct_files(matches)
+        if not matches:
             return None, None
-
-        norm_path = os.path.basename(path)
-        for lib_path, lib_symbols in db.items():
-            lib_basename = os.path.basename(lib_path)
-            is_match = (path == lib_path or
-                        norm_path == lib_basename or
-                        (norm_path.rstrip('-') and lib_basename.startswith(norm_path.rstrip('-'))))
-
-            if is_match:
-                offset = self._resolve_symbol_in_dict(
-                    lib_symbols, symbol, demangled_target)
-                if offset is not None:
-                    return lib_path, offset
-        return None, None
+        if len(matches) > 1:
+            self.logger.warning(
+                f"'{path}' matches several files with symbol '{symbol}': "
+                f"{', '.join(p for p, _ in matches)}. Using {matches[0][0]}; "
+                "give the full path to choose another.")
+        elif '*' not in path and '/' in path:
+            self.logger.warning(
+                f"{path} is not in the firmware's filesystem; using '{symbol}' "
+                f"from {matches[0][0]}, which has a similar name.")
+        return matches[0]
 
     def _resolve_symbol_in_dict(self, symbols_dict: Dict[str, int], target: str, demangled_target: Optional[str]) -> Optional[int]:
         if target in symbols_dict:
