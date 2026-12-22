@@ -25,7 +25,6 @@ from . import snapshots
 from penguin.penguin_config import load_config
 
 from .plugin_manager import find_local_plugins
-from .utils import hash_image_inputs
 from .compose import run_compose, scaffold_compose
 from .utils_cli import utils as _utils_group
 
@@ -283,50 +282,46 @@ def _startup_checks(verbose):
             )
 
 
-def _stage_snapshots(project_dir_abs, config, tags, temp_dir):
+def _stage_snapshots(project_dir_abs, tags, temp_dir):
     """Stage portable copies of snapshot bundles for packaging.
 
     Snapshots live in qcows/ (omitted from a normal pack). For each tag we copy
-    the overlay + base image + sidecars into temp_dir/qcows and rebase the
-    overlay COPY to a *relative* backing file (qemu-img rebase -u), so the
-    bundle is self-contained and portable — the live project is never touched.
-    Returns True if anything was staged.
+    the overlay that holds it + its base image + sidecars into temp_dir/qcows
+    and rebase the overlay COPY to a *relative* backing file (qemu-img rebase
+    -u), so the bundle is self-contained and portable — the live project is
+    never touched. Raises SnapshotError if a tag can't be included.
     """
     qcow_dir = os.path.join(project_dir_abs, "qcows")
-    base_name = f"image_{hash_image_inputs(project_dir_abs, config)}.qcow2"
-    base_path = os.path.join(qcow_dir, base_name)
-    staged = False
     stage_dir = os.path.join(temp_dir, "qcows")
 
-    for tag in tags:
-        overlay = os.path.join(qcow_dir, f"snapshot_{tag}.qcow2")
-        if not os.path.isfile(overlay):
-            logger.warning(f"No snapshot overlay for tag '{tag}' ({overlay}); skipping")
-            continue
+    # A file can hold several tags; it is packed whole, once.
+    for name in dict.fromkeys(snapshots.find(qcow_dir, tag) for tag in tags):
+        overlay = snapshots.snapshot_path(qcow_dir, name)
+        # The image the overlay was made over. Not the one the current config
+        # would use: with another base the snapshot's disk would be garbage.
+        base_name = os.path.basename(snapshots.image_info(overlay).get("backing-filename", ""))
+        base_path = os.path.join(qcow_dir, base_name)
+        if not base_name or not os.path.isfile(base_path):
+            raise snapshots.SnapshotError(
+                f"The base image {base_name or '(none recorded)'} of {overlay} is missing")
         os.makedirs(stage_dir, exist_ok=True)
-        # Base image must travel so the overlay's disk resolves.
-        if os.path.isfile(base_path) and not os.path.isfile(os.path.join(stage_dir, base_name)):
+        if not os.path.isfile(os.path.join(stage_dir, base_name)):
             shutil.copy2(base_path, os.path.join(stage_dir, base_name))
-        staged_overlay = os.path.join(stage_dir, f"snapshot_{tag}.qcow2")
+        staged_overlay = os.path.join(stage_dir, os.path.basename(overlay))
         shutil.copy2(overlay, staged_overlay)
         # Point the COPY at a relative backing so it resolves wherever qcows/
         # lands on unpack. -u is unsafe (metadata-only); no data is rewritten.
-        try:
-            subprocess.run(
-                ["qemu-img", "rebase", "-u", "-b", base_name, "-F", "qcow2", staged_overlay],
-                check=True)
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Failed to rebase staged snapshot '{tag}': {e}")
-            exit(1)
-        for side in (f"snapshot_{tag}.meta.json", f"snapshot_{tag}.host.json",
-                     f"snapshot_{tag}.config.yaml"):
-            src = os.path.join(qcow_dir, side)
+        subprocess.run(
+            ["qemu-img", "rebase", "-u", "-b", base_name, "-F", "qcow2", staged_overlay],
+            check=True)
+        held = snapshots.tags_in(overlay)
+        for src in (snapshots.snapshot_path(qcow_dir, name, ".meta.json"),
+                    snapshots.snapshot_path(qcow_dir, name, ".config.yaml"),
+                    *(snapshots.host_state_path(qcow_dir, t) for t in held)):
             if os.path.isfile(src):
-                shutil.copy2(src, os.path.join(stage_dir, side))
-        logger.info(f"Staged snapshot '{tag}' (overlay + base + sidecars) for packaging")
-        staged = True
-
-    return staged
+                shutil.copy2(src, stage_dir)
+        logger.info(f"Staged {os.path.basename(overlay)} (snapshots: {', '.join(held)}), "
+                    "its base image and sidecars for packaging")
 
 
 def _do_package(project_dir, output_path, with_snapshots=()):
@@ -490,8 +485,12 @@ def _do_package(project_dir, output_path, with_snapshots=()):
         # into temp_dir/qcows so they travel with the project for 'capture & share'.
         has_snapshots = False
         if with_snapshots:
-            has_snapshots = _stage_snapshots(project_dir_abs, config,
-                                             with_snapshots, temp_dir)
+            try:
+                _stage_snapshots(project_dir_abs, with_snapshots, temp_dir)
+            except (snapshots.SnapshotError, subprocess.CalledProcessError) as e:
+                logger.error(f"Can't include the snapshot: {e}")
+                exit(1)
+            has_snapshots = True
 
         # Construct the tar command using -I pigz
         tar_cmd = [
