@@ -127,11 +127,9 @@ Ordered most-valuable first. Percentages are current host coverage.
    no-subscription case, plus the `kill` syscall-send **generator** interception
    via the pump + a `_Proto` double with `arg_value`); `nvram2.py` ✅ done
    (`test_nvram2.py`, 18→31% — get-hit/miss, set, clear, tmpfs-key
-   normalization, logging-mask query). Nvram2's `__init__` compiles lib_inject
-   via `clang-20` (host-impossible), so it loads with the new **`call_init=False`**
-   seam and the test sets the handful of attributes the handlers use; the ~140
-   `add_lib_inject_*`/`prep_config` lines it calls (now in
-   `src/penguin/penguin_prep.py`) are genuinely out of host scope (needs the toolchain image / a
+   normalization, logging-mask query). It loads with the **`call_init=False`**
+   seam and the test sets the handful of attributes the handlers use; the
+   `add_lib_inject_*`/`prep_config` build in `src/penguin/penguin_prep.py` is out of host scope (needs the toolchain image / a
    `tests/integration/` fixture). Note the syscall-**return** hooks (e.g. mount's
    `post_mount`) also run through the pump now via `dispatch_syscall(...,
    on_return=True)`.

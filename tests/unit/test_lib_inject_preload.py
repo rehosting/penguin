@@ -14,13 +14,7 @@ symlinks placed next to each ``libc.so``, matching the env
 per ABI (impossible host-side without the toolchain image), so we stub the
 per-ABI builder and exercise only the static-file wiring.
 """
-from pathlib import Path
-
 from penguin import penguin_prep
-from penguin.testing import load_module
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-NVRAM2 = REPO_ROOT / "pyplugins" / "interventions" / "nvram2.py"
 
 # aarch64 is genuinely multi-ABI: default (64-bit) + soft_float/hard_float
 # (32-bit ARM), which is exactly the mixed-ABI case this guards.
@@ -29,12 +23,6 @@ MULTI_ABI_ARCH = "aarch64"
 
 def _base_conf():
     return {"core": {"arch": MULTI_ABI_ARCH}, "static_files": {}}
-
-
-def test_nvram2_uses_penguin_prep():
-    """The plugin must not grow its own copy of the lib_inject setup again."""
-    mod, _mgr = load_module(str(NVRAM2))
-    assert mod.prep_config is penguin_prep.prep_config
 
 
 def test_ld_so_preload_is_bare_soname(monkeypatch):

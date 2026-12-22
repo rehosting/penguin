@@ -16,17 +16,14 @@ test_artifact_link_never_carries_trace_flags pins that.
 the linker calls are faked and real, captured --trace-symbol output is replayed.
 """
 import os
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from penguin import penguin_prep
 from penguin.abi_info import arch_abi_info
-from penguin.testing import load_pyplugin
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-NVRAM2 = REPO_ROOT / "pyplugins" / "interventions" / "nvram2.py"
 
 ARCH = "armel"
 
@@ -48,10 +45,9 @@ FAKE_SO = b"\x7fELF fake shared object"
 
 
 @pytest.fixture
-def nvram2(tmp_path):
-    """The namespace of the lib_inject build the nvram2 plugin calls."""
-    lp = load_pyplugin(str(NVRAM2), outdir=tmp_path, call_init=False)
-    return type(lp.plugin).__init__.__globals__["prep_config"].__globals__
+def prep():
+    """penguin_prep's namespace."""
+    return vars(penguin_prep)
 
 
 def _project(tmp_path, dropin_source=None):
@@ -62,7 +58,7 @@ def _project(tmp_path, dropin_source=None):
     return proj
 
 
-def _build(nvram2, proj, tmp_path, trace=b"", trace_stream="stdout", stubs=None):
+def _build(prep, proj, tmp_path, trace=b"", trace_stream="stdout", stubs=None):
     """Run the lib_inject build with faked linker calls.
 
     Returns (links, build_log) where `links` is every argv the build ran, in
@@ -90,16 +86,16 @@ def _build(nvram2, proj, tmp_path, trace=b"", trace_stream="stdout", stubs=None)
     abi = list(arch_abi_info(ARCH)["abis"])[0]
     # The build uses the shared subprocess module, so patching it there is enough.
     with patch("subprocess.run", fake_run):
-        nvram2["add_lib_inject_for_abi"](
+        prep["add_lib_inject_for_abi"](
             config, abi, str(tmp_path / "cache"),
             proj_dir=str(proj), build_log_path=str(log),
         )
     return links, (log.read_text() if log.exists() else ""), config
 
 
-def test_conflict_is_reported(nvram2, tmp_path, capsys):
+def test_conflict_is_reported(prep, tmp_path, capsys):
     proj = _project(tmp_path, "long nvram_get(long a) { return 1; }\n")
-    _, build_log, _ = _build(nvram2, proj, tmp_path, TRACE_CONFLICT)
+    _, build_log, _ = _build(prep, proj, tmp_path, TRACE_CONFLICT)
 
     for sink in (capsys.readouterr().out, build_log):
         assert "nvram_get" in sink
@@ -107,24 +103,24 @@ def test_conflict_is_reported(nvram2, tmp_path, capsys):
         assert "dead code" in sink
 
 
-def test_conflict_reported_from_stderr_too(nvram2, tmp_path, capsys):
+def test_conflict_reported_from_stderr_too(prep, tmp_path, capsys):
     """GNU ld writes the trace to stderr rather than stdout."""
     proj = _project(tmp_path, "long nvram_get(long a) { return 1; }\n")
-    _, build_log, _ = _build(nvram2, proj, tmp_path, GNU_TRACE_CONFLICT,
+    _, build_log, _ = _build(prep, proj, tmp_path, GNU_TRACE_CONFLICT,
                              trace_stream="stderr")
     assert "nvram_get" in build_log
     assert "dead code" in capsys.readouterr().out
 
 
-def test_clean_build_says_nothing(nvram2, tmp_path, capsys):
+def test_clean_build_says_nothing(prep, tmp_path, capsys):
     proj = _project(tmp_path, "long unrelated(void) { return 1; }\n")
-    _, build_log, _ = _build(nvram2, proj, tmp_path, TRACE_CLEAN)
+    _, build_log, _ = _build(prep, proj, tmp_path, TRACE_CLEAN)
 
     assert "WARNING" not in capsys.readouterr().out
     assert "WARNING" not in build_log
 
 
-def test_artifact_link_never_carries_trace_flags(nvram2, tmp_path):
+def test_artifact_link_never_carries_trace_flags(prep, tmp_path):
     """The regression guard.
 
     The artifact link writes the .so to stdout, and lld writes --trace-symbol
@@ -132,7 +128,7 @@ def test_artifact_link_never_carries_trace_flags(nvram2, tmp_path):
     library. That silently broke LD_PRELOAD on every architecture.
     """
     proj = _project(tmp_path, "long nvram_get(long a) { return 1; }\n")
-    links, _, config = _build(nvram2, proj, tmp_path, TRACE_CONFLICT)
+    links, _, config = _build(prep, proj, tmp_path, TRACE_CONFLICT)
 
     artifact_link = links[0]
     assert not [a for a in artifact_link if "trace-symbol" in a]
@@ -144,9 +140,9 @@ def test_artifact_link_never_carries_trace_flags(nvram2, tmp_path):
     assert stored == FAKE_SO
 
 
-def test_trace_link_is_separate_and_discards_its_output(nvram2, tmp_path):
+def test_trace_link_is_separate_and_discards_its_output(prep, tmp_path):
     proj = _project(tmp_path, "long nvram_get(long a) { return 1; }\n")
-    links, _, _ = _build(nvram2, proj, tmp_path, TRACE_CONFLICT)
+    links, _, _ = _build(prep, proj, tmp_path, TRACE_CONFLICT)
 
     assert len(links) == 2
     trace_link = links[1]
@@ -157,37 +153,37 @@ def test_trace_link_is_separate_and_discards_its_output(nvram2, tmp_path):
     assert "-" not in trace_link[trace_link.index("-o") + 1:]
 
 
-def test_no_extra_link_without_dropins(nvram2, tmp_path):
+def test_no_extra_link_without_dropins(prep, tmp_path):
     """Nothing can collide, so only the artifact link runs."""
     proj = _project(tmp_path)
-    links, _, _ = _build(nvram2, proj, tmp_path, TRACE_CLEAN)
+    links, _, _ = _build(prep, proj, tmp_path, TRACE_CLEAN)
     assert len(links) == 1
 
 
-def test_no_extra_link_without_stubs(nvram2, tmp_path):
+def test_no_extra_link_without_stubs(prep, tmp_path):
     proj = _project(tmp_path, "long nvram_get(long a) { return 1; }\n")
-    links, _, _ = _build(nvram2, proj, tmp_path, TRACE_CLEAN, stubs={})
+    links, _, _ = _build(prep, proj, tmp_path, TRACE_CLEAN, stubs={})
     assert len(links) == 1
 
 
-def test_artifact_link_cache_key_is_unaffected(nvram2, tmp_path):
+def test_artifact_link_cache_key_is_unaffected(prep, tmp_path):
     """The trace flags must not perturb the cached .so's identity."""
     proj_with = _project(tmp_path / "a", "long nvram_get(long a) { return 1; }\n")
-    links_with, _, _ = _build(nvram2, proj_with, tmp_path / "a", TRACE_CONFLICT)
+    links_with, _, _ = _build(prep, proj_with, tmp_path / "a", TRACE_CONFLICT)
     # The artifact link's argv is what feeds the cache key; it must contain no
     # trace flags regardless of drop-ins. (Match on "trace-symbol", not
     # "trace": the build legitimately compiles inject_ltrace.c.)
     assert not [a for a in links_with[0] if "trace-symbol" in a]
 
 
-def test_cached_build_is_not_reused_with_other_headers(nvram2, tmp_path, monkeypatch):
+def test_cached_build_is_not_reused_with_other_headers(prep, tmp_path, monkeypatch):
     """A project's cached .so must be rebuilt when the image's musl headers
     change: they supply the syscall numbers and types compiled into it."""
     proj = _project(tmp_path, "long nvram_get(long a) { return 1; }\n")
     builds = []
     for digest in ("old", "old", "new"):
-        monkeypatch.setitem(nvram2, "headers_digest", lambda d, digest=digest: digest)
-        links, _, _ = _build(nvram2, proj, tmp_path, TRACE_CLEAN, stubs={})
+        monkeypatch.setitem(prep, "headers_digest", lambda d, digest=digest: digest)
+        links, _, _ = _build(prep, proj, tmp_path, TRACE_CLEAN, stubs={})
         builds.append(len(links))
     assert builds == [1, 0, 1]
 

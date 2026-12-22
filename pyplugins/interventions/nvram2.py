@@ -51,12 +51,10 @@ If logging is enabled, NVRAM operations are logged to `nvram.csv` in the specifi
 """
 
 from penguin import Plugin, plugins, PluginArgs
-from penguin.penguin_prep import prep_config
 from pydantic import Field
 import os
 import shutil
 import yaml
-from pathlib import Path
 
 log = "nvram.csv"
 
@@ -148,10 +146,6 @@ class Nvram2(Plugin):
             config["nvram"] = {k: v for k, v in {**config_nvram, **self.state}.items()
                                if k not in self.removed}
 
-        cache_dir = Path(proj_dir).resolve() / "qcows" / "cache" if proj_dir else Path(os.path.dirname(os.path.abspath(__file__))).resolve() / "qcows" / "cache"
-        os.makedirs(cache_dir, exist_ok=True)
-        build_log_path = os.path.join(self.outdir, "lib_inject_build.log")
-        prep_config(config, cache_dir, proj_dir=proj_dir, build_log_path=build_log_path)
         # Even at debug level, logging every nvram get/clear can be very verbose.
         # As such, we only debug log nvram sets
 

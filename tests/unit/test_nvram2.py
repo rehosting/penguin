@@ -1,11 +1,9 @@
 """In-place harness coverage for the Nvram2 intervention plugin
 (pyplugins/interventions/nvram2.py), driven host-side with no PANDA/guest.
 
-Nvram2's ``__init__`` shells out to ``clang-20`` to compile lib_inject for every
-ABI — host-impossible without the toolchain image — so we load with
-``call_init=False`` (the class still imports, so its class-body
-``@plugins.subscribe`` decorators register) and set the handful of attributes the
-get/set/clear handlers actually use. The event handlers themselves are plain host
+Most tests load with ``call_init=False`` (the class still imports, so its
+class-body ``@plugins.subscribe`` decorators register) and set the handful of
+attributes the get/set/clear handlers actually use. The event handlers themselves are plain host
 logic: normalize the tmpfs key, append a CSV row, and mutate the set-value state.
 """
 from pathlib import Path
@@ -75,16 +73,13 @@ def test_logging_enabled_returns_mask(tmp_path):
 
 
 def _boot(tmp_path, monkeypatch, nvram, **args):
-    """Load nvram2 as a run does, __init__ included, minus the lib_inject build.
+    """Load nvram2 as a run does, __init__ included.
     Returns the plugin and the nvram values its guest would start with."""
     lp = load_pyplugin(str(NVRAM2), outdir=tmp_path, call_init=False, args={
         "conf": {"nvram": dict(nvram)}, "proj_dir": str(tmp_path),
         "statedir": str(tmp_path), "persist": True, **args})
-    seen = {}
-    monkeypatch.setitem(type(lp.plugin).__init__.__globals__, "prep_config",
-                        lambda conf, *a, **k: seen.update(conf["nvram"]))
     lp.plugin.__init__()
-    return lp, seen
+    return lp, lp.plugin.get_arg("conf")["nvram"]
 
 
 def test_persisted_sets_reach_the_next_boot(tmp_path, monkeypatch):

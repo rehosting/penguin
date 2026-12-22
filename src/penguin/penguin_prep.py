@@ -3,7 +3,7 @@ Set up ``lib_inject``, the library Penguin preloads into every guest process.
 
 ``prep_config`` compiles it for each ABI of the guest's architecture and adds
 it, its preload entry and the initial NVRAM values to the config's
-``static_files``. ``pyplugins/interventions/nvram2.py`` calls it at startup.
+``static_files``. ``penguin_run`` calls it once per run, after the plugins load.
 """
 import glob
 import hashlib
