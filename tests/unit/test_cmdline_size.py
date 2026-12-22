@@ -22,6 +22,7 @@ from penguin.penguin_run import (
     render_kernel_append,
     check_cmdline_size,
     timing_cmdline_args,
+    watchdog_acpi_cmdline_args,
 )
 
 
@@ -182,6 +183,19 @@ def test_non_x86_default_cmdline_has_no_tsc_arg():
         args = timing_cmdline_args(arch).split()
         assert "clocksource=jiffies" in args
         assert not any(a.startswith("tsc=") for a in args), arch
+
+
+@pytest.mark.parametrize("pkversion,smp,acpi_off", [
+    ((4, 10), 1, True), ((4, 10), 2, False), ((6, 13), 1, False), ((6, 13), 2, False),
+])
+def test_idle_guests_halt_unless_the_project_asks_for_polling(pkversion, smp, acpi_off):
+    """No idle=poll by default (it keeps a host CPU busy on x86_64);
+    core.kernel_cmdline_append brings it back. The other args are as before."""
+    default = watchdog_acpi_cmdline_args(pkversion, smp)
+    assert default.split() == ["acpi=off"] * acpi_off + ["nosoftlockup"]
+    parts = ("root=/dev/vda init=/igloo/boot/preinit panic=1" + default).split()
+    assert "idle=poll" not in render_kernel_append(parts, {}, "").split()
+    assert "idle=poll" in render_kernel_append(parts, {}, "idle=poll").split()
 
 
 if __name__ == "__main__":
