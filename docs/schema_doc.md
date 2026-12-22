@@ -405,7 +405,7 @@ true
 |__Type__|boolean|
 |__Default__|`false`|
 
-Whether to connect the guest to the network
+Whether to connect the guest to the network. armel, aarch64 and loongarch64 guests get this NIC even when false, unless core.extra_qemu_args or network.external sets up another one; pass `-nic none` in core.extra_qemu_args to have none.
 
 ```yaml
 false
@@ -3761,9 +3761,9 @@ Configuration for NAT for external connections
 |||
 |-|-|
 |__Type__|string or null|
-|__Default__|`'52:54:00:12:34:56'`|
+|__Default__|`null`|
 
-MAC Address for external network interface
+MAC Address for external network interface. If unset, it is derived from the project's directory name, so it is the same on every run.
 
 #### `network.external.pcap` pcap file name
 
