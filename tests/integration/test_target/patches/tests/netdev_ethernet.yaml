@@ -1,0 +1,108 @@
+# A netdev Penguin creates should look like an ordinary Ethernet port with the
+# cable plugged in: BROADCAST/MULTICAST flags and ARP on, carrier up, and the
+# ethtool queries firmware uses to classify and monitor its ports answered.
+plugins:
+  verifier:
+    conditions:
+      netdev_ethernet:
+        type: file_contains
+        file: console.log
+        string: "/tests/netdev_ethernet.sh PASS"
+
+netdevs:
+  - ethtest0
+
+static_files:
+  /tests/netdev_ethernet.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/python3
+      import array
+      import fcntl
+      import socket
+      import struct
+      import sys
+
+      DEV = "ethtest0"
+      SIOCGIFFLAGS, SIOCSIFFLAGS, SIOCSIFHWADDR = 0x8913, 0x8914, 0x8924
+      SIOCETHTOOL = 0x8946
+      ETHTOOL_GDRVINFO, ETHTOOL_GLINK = 0x3, 0xa
+      IFF_UP, IFF_BROADCAST, IFF_NOARP, IFF_MULTICAST = 0x1, 0x2, 0x80, 0x1000
+
+      ctl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+      failed = []
+
+      def check(name, got, want):
+          ok = got == want
+          print("netdev_ethernet: %s %s: %r%s" % (
+              "ok" if ok else "FAIL", name, got,
+              "" if ok else " (want %r)" % (want,)))
+          if not ok:
+              failed.append(name)
+
+      def ifreq(payload):
+          return struct.pack("16s", DEV.encode()) + payload.ljust(24, b"\0")
+
+      def flags():
+          r = fcntl.ioctl(ctl, SIOCGIFFLAGS, ifreq(b""))
+          return struct.unpack_from("H", r, 16)[0]
+
+      def set_flags(value):
+          fcntl.ioctl(ctl, SIOCSIFFLAGS, ifreq(struct.pack("H", value)))
+
+      def ethtool(cmd, size):
+          buf = array.array("B", struct.pack("I", cmd).ljust(size, b"\0"))
+          req = ifreq(struct.pack("P", buf.buffer_info()[0]))
+          try:
+              fcntl.ioctl(ctl, SIOCETHTOOL, req)
+          except OSError as e:
+              return "errno %d" % e.errno
+          return buf.tobytes()
+
+      def glink():
+          r = ethtool(ETHTOOL_GLINK, 8)
+          return r if isinstance(r, str) else struct.unpack_from("I", r, 4)[0]
+
+      def sysfs(name):
+          with open("/sys/class/net/%s/%s" % (DEV, name)) as f:
+              return f.read().strip()
+
+      check("flags up", bool(flags() & IFF_UP), True)
+      check("flags broadcast", bool(flags() & IFF_BROADCAST), True)
+      check("flags multicast", bool(flags() & IFF_MULTICAST), True)
+      check("flags noarp", bool(flags() & IFF_NOARP), False)
+      check("carrier", sysfs("carrier"), "1")
+      check("ethtool link", glink(), 1)
+      r = ethtool(ETHTOOL_GDRVINFO, 196)
+      check("ethtool driver",
+            r if isinstance(r, str) else r[4:36].split(b"\0")[0], b"igloonet")
+
+      # Down and up again keeps the carrier and can still send.
+      set_flags(flags() & ~IFF_UP)
+      set_flags(flags() | IFF_UP)
+      check("carrier after down/up", sysfs("carrier"), "1")
+      before = int(sysfs("statistics/tx_packets"))
+      pkt = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+      pkt.bind((DEV, 0))
+      pkt.send(b"\xff" * 6 + b"\x02\0\0\0\0\1" + b"\x88\xb5" + b"\0" * 46)
+      check("sent a frame", int(sysfs("statistics/tx_packets")) > before, True)
+
+      # The MAC can be changed while the interface is up.
+      mac = b"\x02\x11\x22\x33\x44\x55"
+      try:
+          fcntl.ioctl(ctl, SIOCSIFHWADDR,
+                      ifreq(struct.pack("H", 1) + mac))
+      except OSError as e:
+          print("SIOCSIFHWADDR: errno %d" % e.errno)
+      check("set MAC while up", sysfs("address"), "02:11:22:33:44:55")
+
+      # A model or the firmware can still take the link down.
+      with open("/sys/class/net/%s/carrier" % DEV, "w") as f:
+          f.write("0")
+      check("ethtool link, carrier off", glink(), 0)
+      with open("/sys/class/net/%s/carrier" % DEV, "w") as f:
+          f.write("1")
+      check("ethtool link, carrier back on", glink(), 1)
+
+      sys.exit(1 if failed else 0)
+    mode: 73

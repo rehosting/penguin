@@ -37,6 +37,12 @@ host can read whatever the guest can -- which requires the model to define read.
 read_iter alone is -EIO here.
 
 Both kernels, therefore: a model must define BOTH.
+
+That is the rule for ``kernel_read()``. From igloo_driver's fix for its issue
+#103, the sequential op (``read_file_seq``) no longer goes through it for a
+procfs file penguin models: it calls the model's own ``read``, so a read-only
+model is host-readable on both kernels that way. The rule still holds for the
+stateless op. ``testing/vfs_read_verify.py`` checks the real thing on a guest.
 """
 import importlib
 import inspect
@@ -205,13 +211,12 @@ def test_no_modelled_pseudofile_is_host_readable_on_6_13_yet():
 
     Every read mixin is read-only, so this is currently true of the whole tree.
     When the first mixin gains a read_iter this test fails, which is the point:
-    the claim in KNOWN_GAPS and in fs.py's hint stops being true at that moment
+    the claim here and in fs.py's hint stops being true at that moment
     and both need updating.
     """
     mixins = _read_mixins()
     readable = [n for n, has_iter in mixins.items() if has_iter]
     assert not readable, (
-        f"{readable} now define read_iter, so modelled pseudofiles are "
-        f"host-readable on 5.6+. Update the /proc/large_file entry in "
-        f"pyplugins/testing/vfs_read_verify.py KNOWN_GAPS and the hint in "
-        f"pyplugins/apis/fs.py, which both still say they are not.")
+        f"{readable} now define read_iter, so kernel_read() accepts their "
+        f"files on 5.6+. Update this module and the hint in "
+        f"pyplugins/apis/fs.py, which say it does not.")

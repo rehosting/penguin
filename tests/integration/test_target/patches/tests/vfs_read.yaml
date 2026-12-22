@@ -9,6 +9,9 @@
 # pass cannot come from a cached blob or a modelled pseudofile.
 plugins:
   vfs_read_verify: {}
+  # These model the /proc and /proc/sys files that the check reads back.
+  procfs_test: {}
+  sysctl_test: {}
   verifier:
     conditions:
       vfs_read+procfs_readable:
