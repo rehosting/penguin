@@ -47,6 +47,23 @@ from penguin import Plugin, plugins
 from penguin.snapshots import FAILED_FILE, SnapshotError, check_tag, host_state_path
 
 
+#: Where the hook APIs keep what was registered but not yet installed in the
+#: guest. In a restored run that is everything, see Snapshot._lost_by_restore.
+_HOOKS = (("syscall hooks", "Syscalls", "_pending_hooks"),
+          ("uprobes", "Uprobes", "_pending_uprobes"),
+          ("kprobes", "Kprobes", "_pending_kprobes"))
+_FILE_MODELS = (("Proc", "_pending_procs"), ("Devfs", "_pending_devfs"),
+                ("Sysctl", "_pending_sysctls"), ("Sysfs", "_pending_sysfs"))
+
+
+def _owner(handler) -> str:
+    """Name of the plugin a hook's handler belongs to."""
+    func = getattr(handler, "_original_func", handler)
+    if hasattr(func, "__self__"):
+        return type(func.__self__).__name__
+    return getattr(func, "__qualname__", repr(func)).split(".")[0]
+
+
 class _Save:
     """One save request."""
 
@@ -116,8 +133,53 @@ class Snapshot(Plugin):
         if not self.boot_from:
             return
         self._restore_host_state(self.boot_from)
+        self._warn_about_lost_hooks()
         self._dispatch_lifecycle("on_restore", self.boot_from)
         plugins.publish(self, "on_restore", self.boot_from)
+
+    def _lost_by_restore(self) -> list[str]:
+        """What this run's plugins set up that doesn't work after a restore.
+
+        Hooks and modelled files are in the restored guest, but their ids lead
+        to handlers in the process that saved it. The guest doesn't ask for
+        this run's either: it is past the point where it does.
+        """
+        loaded = {p.name: p for p in self._iter_plugins()}
+        lost, owners = [], set()
+        for what, api, attr in _HOOKS:
+            handlers = [handler for config, handler in getattr(loaded.get(api), attr, ())
+                        if config != "unregister"]
+            if names := {_owner(h) for h in handlers}:
+                lost.append(f"{what}: {', '.join(sorted(names))}")
+                owners |= names
+        # Plugins that get their data from those, such as Processes from Execs.
+        followers, todo = set(), [loaded[n] for n in owners if n in loaded]
+        while todo:
+            for callbacks in self.plugins.plugin_cbs.get(todo.pop(), {}).values():
+                for name in {_owner(cb) for cb in callbacks} - owners - followers:
+                    followers.add(name)
+                    if name in loaded:
+                        todo.append(loaded[name])
+        if followers:
+            lost.append(f"events from those plugins: {', '.join(sorted(followers))}")
+        files = sorted(entry[0] for api, attr in _FILE_MODELS
+                       for entry in getattr(loaded.get(api), attr, ()))
+        if files:
+            shown = ("such as " if len(files) > 8 else "") + ", ".join(files[:8])
+            lost.append(f"all {len(files)} modelled files: {shown}")
+        core = (self.get_arg("conf") or {}).get("core") or {}
+        used = [f"core.{key}" for key in ("shared_dir", "core_dumps") if core.get(key)]
+        if used:
+            lost.append(f"/igloo/shared ({', '.join(used)}): the guest gets 'Protocol error'")
+        return lost
+
+    def _warn_about_lost_hooks(self) -> None:
+        if lost := self._lost_by_restore():
+            self.logger.warning(
+                "This run is restored from snapshot '%s'. The guest runs, but the following "
+                "belonged to the run that saved it and does not work in this one (hooks don't "
+                "fire, modelled files return errors or wrong data). See docs/snapshots.md.\n  %s",
+                self.boot_from, "\n  ".join(lost))
 
     # --- triggers -----------------------------------------------------------
 
@@ -203,6 +265,11 @@ class Snapshot(Plugin):
         on each event, so a nested closure would be misdetected as a method that
         doesn't exist on the instance. Only one save is armed at a time.
         """
+        if self.boot_from:
+            # See _lost_by_restore: the save would never happen.
+            self.logger.error("Hooks don't work in a restored run, so a save can't wait for a "
+                              "%s; use when=now", kind)
+            return False
         if self._pending and not self._pending.get("fired"):
             self.logger.warning("A snapshot is already armed; replacing it")
             self._disarm()
