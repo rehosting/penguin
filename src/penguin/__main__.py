@@ -17,7 +17,7 @@ import art
 
 from penguin import VERSION, getColoredLogger, yaml
 
-from .common import get_inits_from_proj
+from .common import FAILURE_REASONS, get_inits_from_proj
 from .gen_config import fakeroot_gen_config, fakeroot_refresh
 from .manager import GRACEFUL_STOP, PandaRunner, calculate_score, stop_exit_code
 from .run_summary import write_run_summary
@@ -156,8 +156,9 @@ def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=Fal
             extra_env=extra_env,
         )
     except RuntimeError:
-        logger.error("No post-run analysis since there was no .run file")
+        logger.error("No post-run analysis since there was no .ran file")
         return getattr(runner, "end_reason", None)
+    error = getattr(runner, "error", None)
     wallclock_s = time.time() - run_start
 
     # Single iteration: there is no best - don't report that
@@ -171,7 +172,7 @@ def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=Fal
     # the console and still writes the log.
     have_console = not config["core"].get("graphics", False)
     try:
-        best_scores = calculate_score(output_dir, have_console=have_console)
+        best_scores = calculate_score(output_dir, have_console=have_console, end_reason=end_reason)
     except RuntimeError as e:
         logger.error(f"Failed to calculate scores: {e}")
         return end_reason
@@ -186,7 +187,7 @@ def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=Fal
     try:
         write_run_summary(
             output_dir, best_scores, wallclock_s=wallclock_s,
-            have_console=have_console, end_reason=end_reason,
+            have_console=have_console, end_reason=end_reason, error=error,
         )
     except Exception as e:
         # Never let a summary failure (I/O or serialization) kill run teardown.
@@ -198,15 +199,16 @@ def _exit_status(*end_reasons):
     """Exit status of ``penguin run`` and ``penguin compose``: 128 + the
     signal when the run was stopped by one (143 for SIGTERM and its
     deprecated alias SIGUSR1, 130 for Ctrl+C), even when its results were
-    written, so a script can tell it from a run that ended by itself. 0
-    otherwise.
+    written, so a script can tell it from a run that ended by itself. 1 when a
+    run failed (:data:`penguin.common.FAILURE_REASONS`). 0 otherwise.
 
     The signal penguin received comes first. A stop signal sent to an
     emulation process directly is known from its ``end_reason``; compose
     passes one per device, and the first stopped device counts."""
     if GRACEFUL_STOP.exit_code:
         return GRACEFUL_STOP.exit_code
-    return next((code for code in map(stop_exit_code, end_reasons) if code), 0)
+    failed = any(reason in FAILURE_REASONS for reason in end_reasons)
+    return next((code for code in map(stop_exit_code, end_reasons) if code), int(failed))
 
 
 def _run_then_exit(work, what):
@@ -217,15 +219,19 @@ def _run_then_exit(work, what):
     # emulation runs it becomes a graceful stop.
     GRACEFUL_STOP.install()
     try:
-        end_reasons = work()
+        end_reasons = list(work())
     except KeyboardInterrupt:
         # Ctrl+C with no emulation running (preparing, or scoring). Exit like
         # a process stopped by SIGINT, not click's "Aborted!" with status 1.
         logger.warning("Interrupted")
         sys.exit(128 + signal.SIGINT)
     status = _exit_status(*end_reasons)
-    if status:
+    if status == 1:
+        reasons = sorted({r for r in end_reasons if r in FAILURE_REASONS})
+        logger.error(f"The {what} failed ({', '.join(reasons)}); exiting with status 1")
+    elif status:
         logger.info(f"The {what} was stopped by a signal; exiting with status {status}")
+    if status:
         sys.exit(status)
 
 

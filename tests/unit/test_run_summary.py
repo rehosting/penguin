@@ -177,8 +177,9 @@ def test_summary_records_how_the_run_ended(tmp_path):
     path = write_run_summary(str(tmp_path), SCORES, end_reason="sigterm")
     with open(path) as f:
         summary = json.load(f)
-    assert SUMMARY_SCHEMA_VERSION == 4
+    assert SUMMARY_SCHEMA_VERSION == 5
     assert summary["end_reason"] == "sigterm"
+    assert summary["error"] is None
 
 
 # --------------------------------------------------------------------------- #
