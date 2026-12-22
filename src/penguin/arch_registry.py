@@ -39,6 +39,12 @@ class ArchSpec:
     qemu_arch: Optional[str] = None         # q_config "arch" / panda arch (defaults to canonical)
     qemu_machine: Optional[str] = None      # None => not runnable (load_q_config raises)
     cpu: Optional[str] = None
+    # Most vCPUs the guest can boot with; None means no limit. Malta only starts
+    # secondary vCPUs in reset (waiting for the kernel) if the CPU model has the
+    # MT ASE or a CPS. Ours have neither, so with -smp 2 every vCPU enters the
+    # kernel's entry point at once, on the same boot stack, and the guest dies
+    # during kernel boot (how far it gets varies), with UP and SMP kernels alike.
+    max_smp: Optional[int] = None
     _kconf_group: Optional[str] = None      # defaults to canonical
     kernel_fmt: str = "vmlinux"
     _kernel_whole: Optional[str] = None     # defaults to f"vmlinux.{qemu_arch}"
@@ -129,6 +135,7 @@ _SPECS = (
         dylib_subdir="mipsel",
         qemu_arch="mipsel",
         qemu_machine="malta",
+        max_smp=1,
         serial=(4, 65),
         endianness="little",
     ),
@@ -139,6 +146,7 @@ _SPECS = (
         dylib_subdir="mipseb",
         qemu_arch="mips",
         qemu_machine="malta",
+        max_smp=1,
         _kernel_whole="vmlinux.mipseb",
         serial=(4, 65),
         endianness="big",
@@ -149,6 +157,7 @@ _SPECS = (
         dylib_subdir="mips64el",
         qemu_arch="mips64el",
         qemu_machine="malta",
+        max_smp=1,
         cpu="MIPS64R2-generic",
         _kernel_whole="vmlinux.mips64el",
         serial=(4, 65),
@@ -161,6 +170,7 @@ _SPECS = (
         dylib_subdir="mips64eb",
         qemu_arch="mips64",
         qemu_machine="malta",
+        max_smp=1,
         cpu="MIPS64R2-generic",
         _kernel_whole="vmlinux.mips64eb",
         serial=(4, 65),
@@ -179,6 +189,7 @@ _SPECS = (
         _kmod_subdir="mips64eb",
         qemu_arch="mips64",
         qemu_machine="malta",
+        max_smp=1,
         cpu="Octeon68XX",
         _kconf_group="mips64eb",
         _kernel_whole="vmlinux.mips64eb",
@@ -195,6 +206,7 @@ _SPECS = (
         _kmod_subdir="mips64el",
         qemu_arch="mips64el",
         qemu_machine="malta",
+        max_smp=1,
         cpu="Octeon68XX",
         _kconf_group="mips64el",
         _kernel_whole="vmlinux.mips64el",

@@ -618,7 +618,7 @@ class Core(PartialModelMixin, BaseModel):
         Field(
             1,
             title="Number of CPUs",
-            description="Number of CPUs to emulate in the guest (Warning: This can break things)",
+            description="Number of CPUs to emulate in the guest (Warning: This can break things). MIPS guests always run with 1: a larger value is reduced, with a warning",
             examples=[1, 2, 4],
         ),
     ]

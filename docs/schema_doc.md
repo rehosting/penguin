@@ -682,7 +682,7 @@ true
 |__Type__|integer or null|
 |__Default__|`1`|
 
-Number of CPUs to emulate in the guest (Warning: This can break things)
+Number of CPUs to emulate in the guest (Warning: This can break things). MIPS guests always run with 1: a larger value is reduced, with a warning
 
 ```yaml
 1
