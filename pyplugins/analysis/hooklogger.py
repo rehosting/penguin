@@ -262,6 +262,11 @@ class HookLogger(Plugin):
                 )(exit_handler)
                 hook_data['handles'].append(('uprobe', h))
 
+        # uprobe() returns the handler itself when it could not place a probe.
+        if not all(hasattr(h, '_original_func') for _, h in hook_data['handles']):
+            del self.hooks_by_id[hook_id]
+            raise ValueError(f"Could not find {symbol} in {path}")
+
         target_log = logfile if logfile else "Logger"
         self.logger.info(
             f"HookLogger: Attached at {hook_data['target_desc']} -> {target_log}")

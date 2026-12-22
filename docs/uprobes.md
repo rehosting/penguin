@@ -58,11 +58,13 @@ def my_handler(pt_regs):
 
 #### `path` (str or None)
 
-Path to the executable or library file. Supports wildcards (`*`). If `None`, will search all known libraries for the symbol.
+Path to the executable or library file. If `None`, places a probe in every known library that has the symbol, once per file even if the file has several names (symlinks).
+
+A full path means that file only. A bare name (`libssl` or `libssl.so`) or a wildcard (`libssl*`) uses the first library that matches and has the symbol; penguin logs a warning when there is more than one.
 
 #### `symbol` (str or int)
 
-Function name (string) or file offset (integer) at which to place the probe.
+Function name (string) or file offset (integer) at which to place the probe. If the symbol is not found, no probe is placed and an error is logged.
 
 #### `process_filter` (Optional[str])
 
@@ -101,7 +103,7 @@ Control when the probe triggers:
 
 #### `fail_register_ok` (bool)
 
-If True, do not raise an error if the symbol is not found.
+If True, do not log an error if the symbol is not found.
 
 ### Handler Function Signature
 
@@ -215,11 +217,11 @@ def filtered_handler(pt_regs):
 
 ### Dynamic Control
 
-Enable/disable probes at runtime:
+Remove a probe with the value the decorator returned, the handler function, or its name:
 
 ```python
-# Unregister a probe by ID
-yield from uprobes.unregister(probe_id)
+handle = uprobes.uprobe("/usr/bin/myapp", "main")(on_main)
+uprobes.unregister(handle)
 ```
 
 ### Probe Information
@@ -259,6 +261,11 @@ def test_probe(pt_regs):
 ```
 
 ## Troubleshooting
+
+### Functions that never fire
+
+- **`strcmp`, `strncmp`, `getenv`, `strstr` and other functions listed in `lib_inject.aliases`.** Penguin preloads its own versions of these into dynamically linked programs, so libc's copies are not called. `penguin init` adds the four string functions in `static_patches/lib_inject.string_introspection.yaml`; take that file out of `patches` in `config.yaml`, or the function out of the file, to probe libc's copy. Penguin logs a warning when you probe one of these.
+- **Thumb functions on 32-bit ARM.** The kernel can only place uprobes in ARM code. Penguin logs a warning.
 
 ### Common Issues
 

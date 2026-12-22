@@ -1,0 +1,50 @@
+plugins:
+  uprobe_targets_test: {}
+  verifier:
+    conditions:
+      # Same file name in two directories: each probe goes to its own file
+      uprobe_targets_a:
+        type: file_contains
+        file: uprobe_targets.txt
+        string: "main of a/prog: passed"
+      uprobe_targets_b:
+        type: file_contains
+        file: uprobe_targets.txt
+        string: "main of b/prog: passed"
+      # A file with two names gets one probe
+      uprobe_targets_every_file:
+        type: file_contains
+        file: uprobe_targets.txt
+        string: "test_add in every file: passed"
+      # Unregistered before the guest has registered it
+      uprobe_targets_removed_at_once:
+        type: file_contains
+        file: uprobe_targets.txt
+        string: "removed at once: passed"
+      uprobe_targets_missing_symbol:
+        type: file_contains
+        file: uprobe_targets.txt
+        string: "missing symbol: passed"
+
+static_files:
+  /uprobe_targets/a/prog:
+    type: host_file
+    host_path: "/igloo_static/utils.bin/test_executable.{{ arch }}"
+    mode: 0o755
+  /uprobe_targets/b/prog:
+    type: host_file
+    host_path: "/igloo_static/utils.bin/busybox.{{ arch }}"
+    mode: 0o755
+  /uprobe_targets/link:
+    type: symlink
+    target: /uprobe_targets/a/prog
+  /tests/uprobe_targets.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      for i in 1 2 3; do /uprobe_targets/a/prog 3 5; done
+      # busybox under a name it doesn't know: main runs, then it gives up
+      for i in 1 2; do /uprobe_targets/b/prog 2> /dev/null; done
+      /igloo/utils/busybox cat /tmp/uprobe_targets_done > /dev/null 2>&1
+      exit 0
+    mode: 73

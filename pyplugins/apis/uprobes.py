@@ -37,6 +37,8 @@ class Uprobes(Plugin):
         self._hooks: Dict[int, tuple] = {}
         self._hook_info = {}
         self._pending_uprobes = []
+        # Taken from _pending_uprobes, waiting for the guest's answer
+        self._registering = []
 
         # Mappings for unregistering
         self._handle_to_probe_ids: Dict[Callable,
@@ -171,11 +173,9 @@ class Uprobes(Plugin):
         if not self._pending_uprobes:
             return False
 
-        pending_uprobes = self._pending_uprobes[:]
-        self._pending_uprobes = []
-
-        while pending_uprobes:
-            item = pending_uprobes.pop(0)
+        # Taken one at a time: unregister() can still withdraw the ones left.
+        while self._pending_uprobes:
+            item = self._pending_uprobes.pop(0)
 
             # Handle unregister
             if isinstance(item, tuple) and item[0] == 'unregister':
@@ -187,9 +187,16 @@ class Uprobes(Plugin):
             uprobe_config, handle = item
             original_func = getattr(handle, '_original_func', handle)
 
-            probe_id = yield from self._register_uprobe(uprobe_config)
+            self._registering.append(item)
+            try:
+                probe_id = yield from self._register_uprobe(uprobe_config)
+            finally:
+                self._registering.remove(item)
 
-            if probe_id:
+            if probe_id and uprobe_config.get("withdrawn"):
+                # unregister() was called while the guest was placing it.
+                yield PortalCmd(hop.HYPER_OP_UNREGISTER_UPROBE, addr=probe_id)
+            elif probe_id:
                 is_method = uprobe_config.get("is_method", False)
                 read_only = uprobe_config.get("read_only", False)
 
@@ -275,6 +282,53 @@ class Uprobes(Plugin):
             if probe_id in self._hook_info:
                 del self._hook_info[probe_id]
 
+    def _warn_never_fires(self, uprobe_configs):
+        """Warn about probes that are placed but that the guest won't hit."""
+        conf = self.get_arg("conf") or {}
+        aliases = (conf.get("lib_inject") or {}).get("aliases") or {}
+        arm = (conf.get("core") or {}).get("arch") == "armel"
+        for path, offset, symbol in {
+                (c["path"], c["offset"], c["symbol"]) for c in uprobe_configs}:
+            # The replaced copy in a program that has its own (a static
+            # binary) is still the one that runs, so only warn for libraries.
+            if symbol in aliases and ".so" in path and not path.startswith("/igloo/"):
+                self.logger.warning(
+                    f"lib_inject replaces '{symbol}' ({aliases[symbol]}) in dynamically "
+                    f"linked programs, so a uprobe on it in {path} misses their calls. "
+                    f"To trace it, take '{symbol}' out of lib_inject.aliases; see docs/uprobes.md.")
+            if arm and offset & 1:
+                self.logger.warning(
+                    f"'{symbol}' in {path} is Thumb code. The kernel can't place "
+                    "uprobes in Thumb code, so this probe never fires.")
+
+    def _withdraw_pending(self, target: Union[Callable, str]) -> bool:
+        """Drop matching probes that the guest has not registered yet."""
+        # A handle (maybe bound to its plugin) names one probe; a function or a
+        # name, every probe on it.
+        is_handle = hasattr(target, '_original_func')
+        func = getattr(target, '__func__', target)
+
+        def matches(item):
+            if item[0] == 'unregister':
+                return False
+            _, handle = item
+            if is_handle:
+                return handle is func
+            original = handle._original_func
+            if isinstance(target, str):
+                return getattr(original, "__name__", None) == target
+            return original in (target, func)
+
+        kept = [i for i in self._pending_uprobes if not matches(i)]
+        found = len(kept) != len(self._pending_uprobes)
+        # In place: the interrupt handler may be going through this list.
+        self._pending_uprobes[:] = kept
+        for item in self._registering:
+            if matches(item):
+                item[0]["withdrawn"] = True
+                found = True
+        return found
+
     def uprobe(
         self,
         path: Optional[str] = None,
@@ -324,6 +378,8 @@ class Uprobes(Plugin):
             Decorator function that registers the uprobe.
         """
         def _register_decorator(uprobe_configs):
+            self._warn_never_fires(uprobe_configs)
+
             def decorator(func):
                 # Wrapper to act as a unique handle
                 @functools.wraps(func)
@@ -378,9 +434,9 @@ class Uprobes(Plugin):
                     return _no_op_decorator
                 self.logger.error(
                     f"Could not resolve address {address:#x} in {path} to a file offset. "
-                    "Defaulting to offset 0."
+                    "The probe is not placed."
                 )
-                offset = 0
+                return _no_op_decorator
 
             cfg = base_config.copy()
             cfg.update({
@@ -446,8 +502,8 @@ class Uprobes(Plugin):
                                 offset = resolved
                             else:
                                 self.logger.error(
-                                    f"Could not resolve address {offset:#x} to a valid file offset. Defaulting to offset 0.")
-                                offset = 0
+                                    f"Could not resolve address {offset:#x} to a valid file offset. The probe is not placed.")
+                                return _no_op_decorator
                 except Exception as e:
                     self.logger.debug(
                         f"Could not verify offset vs file size: {e}")
@@ -461,10 +517,9 @@ class Uprobes(Plugin):
             if offset is None:
                 if fail_register_ok:
                     return _no_op_decorator
-                self.logger.warning(
-                    f"Symbol '{symbol}' not found in '{path}'. Defaulting to offset 0.")
-                offset = 0
-                resolved_path = path
+                self.logger.error(
+                    f"Symbol '{symbol}' not found in '{path}'. The probe is not placed.")
+                return _no_op_decorator
 
         cfg = base_config.copy()
         cfg.update(
@@ -516,8 +571,10 @@ class Uprobes(Plugin):
                     if pid not in probe_ids:
                         probe_ids.append(pid)
 
+        withdrawn = self._withdraw_pending(target)
         if not probe_ids:
-            self.logger.warning(f"No uprobes found for target {target}")
+            if not withdrawn:
+                self.logger.warning(f"No uprobes found for target {target}")
             return
 
         for pid in probe_ids:
