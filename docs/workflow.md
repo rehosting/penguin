@@ -66,6 +66,18 @@ is not enough; penguin warns when `core.arch` differs from the arch in
 `static/ArchId.yaml`. Refresh uses `core.arch` instead of detecting one and
 regenerates `static/` and `static_patches/` to match.
 
+### Regenerating a project
+
+* `penguin refresh projects/stride` re-runs the analyses on the filesystem the
+  project already has. It keeps your `config.yaml` and your edits to
+  `static_patches/`.
+* `penguin init --force NEW.rootfs.tar.gz --output projects/stride` starts again
+  from a different filesystem. It writes a new `config.yaml`, `static/` and
+  `static_patches/`, and moves the old ones to `old_init/<n>/`. Everything else
+  in the project stays, so your `patch_*.yaml` files, `patches/` and
+  `plugins.d/` still apply to the new config. Delete the directory yourself if
+  you want an empty project.
+
 ### Static analysis outputs
 
 `./projects/stride/base/` holds `fs.tar.gz`, a copy of the input filesystem

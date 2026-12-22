@@ -624,10 +624,44 @@ def cli(ctx, verbose, wrapper_help):
         ctx.exit()
 
 
+# What `penguin init` writes at the top of a project, apart from base/ (whose
+# fs.tar.gz is overwritten in place). Everything else there is the user's.
+_INIT_OUTPUTS = ("config.yaml", "static", "static_patches")
+
+
+def _set_aside_generated(project: str) -> str | None:
+    """
+    Move the files a previous ``penguin init`` generated in ``project`` to
+    ``old_init/<n>/``, so init can run there again. They are moved, not
+    deleted, because users edit config.yaml and static_patches/.
+
+    :return: The backup directory, or None if there was nothing to move.
+    """
+    present = [n for n in _INIT_OUTPUTS if os.path.lexists(os.path.join(project, n))]
+    # Left behind if an earlier init or refresh was killed; init needs it gone.
+    for leftover in ("extracted", "extracted.refresh"):
+        path = os.path.join(project, "base", leftover)
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+    if not present:
+        return None
+
+    n = 0
+    while os.path.lexists(os.path.join(project, "old_init", str(n))):
+        n += 1
+    backup = os.path.join(project, "old_init", str(n))
+    os.makedirs(backup)
+    for name in present:
+        os.rename(os.path.join(project, name), os.path.join(backup, name))
+    return backup
+
+
 @cli.command()
 @click.argument("rootfs", type=str)
 @click.option("--output", type=str, default=None, help="Optional argument specifying the path where the project will be created. Default is projects/<basename of firmware file>.")
-@click.option("--force", is_flag=True, default=False, help="Forcefully delete project directory if it exists")
+@click.option("--force", is_flag=True, default=False,
+              help="Regenerate an existing project. The old config.yaml, static/ and static_patches/ are moved to "
+                   "old_init/<n>/; your own files (patch_*.yaml, plugins.d/, results/, ...) stay where they are.")
 @click.option("--output_base", type=str, default="projects", help="Default project directory base. Default is 'projects'")
 @click.option("--jobs", type=int, default=None, help="Init plugin thread pool size (default: cpu count)")
 @click.option("--init-plugin-path", multiple=True, help="Extra directory to search for init plugins (repeatable)")
@@ -695,11 +729,15 @@ def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable
         or os.path.exists(os.path.join(output, "base"))
     ):
         if force:
-            logger.info(f"Deleting existing project directory: {output}")
-            shutil.rmtree(output, ignore_errors=True)
+            backup = _set_aside_generated(output)
+            if backup:
+                logger.info(f"Regenerating {output}; the previous generated files are in {backup}")
         else:
             raise ValueError(
-                f"Project directory already exists: {output}. Use --force to delete."
+                f"Project directory already exists: {output}. To redo the analyses on "
+                f"the same filesystem, run `penguin refresh {output}`. To start again "
+                "from this rootfs, pass --force: the old generated files are moved to "
+                "old_init/ and your own files are kept."
             )
 
     _ensure_parent_dir(output)

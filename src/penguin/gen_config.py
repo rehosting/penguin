@@ -152,7 +152,10 @@ class ConfigBuilder:
         base_dir = Path(output_dir, "base")
         base_dir.mkdir(exist_ok=True, parents=True)
         archive_fs = Path(base_dir, "fs.tar.gz")
-        shutil.copy(fs_archive, archive_fs)
+        # `init proj/base/fs.tar.gz --output proj --force` reuses the archive
+        # already in place.
+        if not (archive_fs.exists() and os.path.samefile(fs_archive, archive_fs)):
+            shutil.copy(fs_archive, archive_fs)
 
         # Extract the filesystem into base_dir/fs
         extracted_fs = base_dir / "extracted"
