@@ -740,8 +740,11 @@ penguin_run() {
                         fi
                     fi
 
-                    # Filter out any non alpha numeric characters
-                    potential_name=$(echo "$potential_name" | tr -cd '[:alnum:]')
+                    # Filter out any non alpha numeric characters. Not with
+                    # [:alnum:]: in macOS's tr that keeps accented letters,
+                    # which the engine refuses in a name, and some busybox
+                    # builds' tr takes it literally.
+                    potential_name=$(echo "$potential_name" | LC_ALL=C tr -cd 'A-Za-z0-9')
 
                     # If potential name is empty after filtering, skip
                     if [ -z "$potential_name" ]; then
