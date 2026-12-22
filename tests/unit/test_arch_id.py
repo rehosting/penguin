@@ -307,32 +307,57 @@ def test_plugin_one_aarch64_library_still_selects_aarch64(tmp_path):
     assert arch == "aarch64"
 
 
-def test_arm_attributes_after_an_unknown_tag_are_optional():
-    # pyelftools raises on a tag it doesn't know; what came before still counts.
-    info = arch_filter(ELFFile(io.BytesIO(arm_elf(10, [28, 1, 99, 3]))))   # Tag_ABI_VFP_args
-    assert (info.arch, info.abi, info.arm_cpu_arch) == ("armel", "hard_float", 10)
+# ---------------------------------------------- when armel and aarch64 both fit
+
+MODULES = many("lib/modules/5.4.1/m", 3, AARCH64)
+MODULES = {f"{k}.ko": v for k, v in MODULES.items()}
 
 
-MODULES = {f"{k}.ko": v for k, v in many("lib/modules/5.4.1/m", 3, AARCH64).items()}
+@pytest.mark.parametrize("armv8, shell, user64, expected", [
+    (0, "armel", 0, ("armel", "aarch64")),
+    (2, "armel", 0, ("aarch64", "armel")),
+    (0, "armel", 1, ("aarch64", "armel")),     # a stray 64-bit program
+    (0, "aarch64", 1, ("aarch64", None)),
+    (0, "armel", 100, ("aarch64", None)),      # mostly 64-bit
+])
+def test_alternative(armv8, shell, user64, expected):
+    sel = select_arch({"armel": 50}, {"aarch64": 3 + user64}, shell_arch=shell,
+                      module_counts64={"aarch64": 3}, armv8_32bit=armv8)
+    assert (sel.arch, sel.alternative) == expected
+    assert sel.ambiguous == bool(sel.alternative) == bool(sel.reason)
+
+
+def test_no_alternative_for_plain_firmware():
+    for counts in (({"armel": 50}, {}), ({}, {"aarch64": 50}), ({"mipseb": 50}, {"mips64eb": 3})):
+        sel = select_arch(*counts, shell_arch="armel" if "armel" in counts[0] else None)
+        assert sel.alternative is None
+        assert "alternative" not in sel.report()
 
 
 @pytest.mark.parametrize("path", ["init", "opt/vendor/bin/daemon", "usr/libexec/helper"])
 def test_plugin_aarch64_program_outside_the_usual_directories(tmp_path, path):
     # An armel guest could not run it.
     files = {**many("bin/tool", 5, ARM32), **MODULES, path: AARCH64}
-    arch, _, _ = run_arch_id(tmp_path, files)
+    arch, report, _ = run_arch_id(tmp_path, files, symlinks={"bin/sh": "tool0"})
     assert arch == "aarch64"
+    assert f"(1: /{path})" in report["reason"]
 
 
 def test_plugin_armv8_32bit_program_outside_the_usual_directories(tmp_path):
     files = {**many("bin/tool", 5, ARM32), **MODULES, "opt/daemon": arm_elf(14)}
-    arch, _, _ = run_arch_id(tmp_path, files)
-    assert arch == "aarch64"
+    arch, report, _ = run_arch_id(tmp_path, files)
+    assert (arch, report["alternative"]) == ("aarch64", "armel")
 
 
 def test_plugin_vendor_kernel_files_are_not_programs(tmp_path):
     files = {**many("bin/tool", 5, ARM32), **MODULES,
              "lib/modules/5.4.1/vdso/vdso.so": AARCH64,
              "lib/firmware/dsp.elf": AARCH64, "boot/vmlinux-5.4.1": AARCH64}
-    arch, _, _ = run_arch_id(tmp_path, files)
-    assert arch == "armel"
+    arch, report, _ = run_arch_id(tmp_path, files)
+    assert (arch, report["alternative"]) == ("armel", "aarch64")
+
+
+def test_arm_attributes_after_an_unknown_tag_are_optional():
+    # pyelftools raises on a tag it doesn't know; what came before still counts.
+    info = arch_filter(ELFFile(io.BytesIO(arm_elf(10, [28, 1, 99, 3]))))   # Tag_ABI_VFP_args
+    assert (info.arch, info.abi, info.arm_cpu_arch) == ("armel", "hard_float", 10)

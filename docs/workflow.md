@@ -66,6 +66,12 @@ is not enough; penguin warns when `core.arch` differs from the arch in
 `static/ArchId.yaml`. Refresh uses `core.arch` instead of detecting one and
 regenerates `static/` and `static_patches/` to match.
 
+Some 32-bit ARM firmware can run as either `armel` or `aarch64`. Then
+`penguin init` picks one and prints a line starting with `ARCH CHOICE` that
+names the other, and a comment above `arch:` in `config.yaml` says the same.
+Everything else init generates is the same for both, so to switch you only
+change that line; no refresh is needed.
+
 ### Static analysis outputs
 
 `./projects/stride/base/` holds `fs.tar.gz`, a copy of the input filesystem
@@ -92,7 +98,8 @@ name of the analysis that produced it:
   ISA). The family with the most binaries wins; within it a 64-bit arch is
   preferred, since its kernel also runs the 32-bit binaries. The exception is
   32-bit ARM firmware whose only `aarch64` files are kernel modules: that gets
-  `armel`, unless some of its programs need an ARMv8 CPU.
+  `armel`, unless some of its programs need an ARMv8 CPU. When another
+  architecture could also work it is listed as `alternative` (see below).
 * `LibrarySymbols.json.xz`: Every exported library function with its name and offset.
 * `manifest.yaml`: What each analysis produced, including any that failed.
 
