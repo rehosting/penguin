@@ -293,17 +293,21 @@ def _default_answers(result_dir: str):
     if data is None:
         return None
     rows = []
-    for name, ops in data.items():
-        for op, rec in ops.items():
-            # ioctl records are one level deeper, keyed by command
-            for cmd, r in [(None, rec)] if "count" in rec else rec.items():
-                span = r["last"] - r["first"]
-                rows.append({
-                    "path": name, "op": op, "cmd": cmd,
-                    "provenance": r["provenance"], "hits": r["count"],
-                    "per_s": round(r["count"] / span, 1) if span > 0 else None,
-                    "callers": r["callers"],
-                })
+    try:
+        for name, ops in data.items():
+            for op, rec in ops.items():
+                # ioctl records are one level deeper, keyed by command
+                for cmd, r in [(None, rec)] if "count" in rec else rec.items():
+                    span = r["last"] - r["first"]
+                    rows.append({
+                        "path": name, "op": op, "cmd": cmd,
+                        "provenance": r["provenance"], "hits": r["count"],
+                        "per_s": round(r["count"] / span, 1) if span > 0 else None,
+                        "callers": r["callers"],
+                    })
+    except (AttributeError, KeyError, TypeError) as e:  # cut short, but still YAML
+        logger.warning(f"pseudofiles_defaults.yaml is malformed: {type(e).__name__}: {e}")
+        return None
     rows.sort(key=lambda r: r["hits"], reverse=True)
     return {"paths": len(data), "hits": sum(r["hits"] for r in rows), "top": rows[:5]}
 

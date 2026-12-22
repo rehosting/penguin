@@ -267,7 +267,8 @@ def test_default_answers_digest(tmp_path):
     path.write_text("# header only\n{}\n")
     assert build_run_summary(str(tmp_path), SCORES)["default_answers"] == {
         "paths": 0, "hits": 0, "top": []}
-    for unusable in ("", "/dev/a: {read: {count"):  # empty, cut short
+    # Empty, then cut short: not YAML, or YAML with parts missing.
+    for unusable in ("", "/dev/a: {read: {count", "/dev/a:", "/dev/a:\n  read:\n    count: 5\n"):
         path.write_text(unusable)
         assert build_run_summary(str(tmp_path), SCORES)["default_answers"] is None
     path.write_text(
