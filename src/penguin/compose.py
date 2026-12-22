@@ -285,16 +285,6 @@ def _generate_mac(compose_path: str, device_name: str, network_name: str) -> str
     return ":".join(f"{b:02x}" for b in [b0, *digest[1:6]])
 
 
-def _deep_merge(base: dict, override: dict) -> dict:
-    """Recursively merge override into base in-place and return base."""
-    for key, val in override.items():
-        if key in base and isinstance(base[key], dict) and isinstance(val, dict):
-            _deep_merge(base[key], val)
-        else:
-            base[key] = val
-    return base
-
-
 # Runs in the guest before the firmware. Penguin has given each NIC its name by
 # now (guest_nics.plan_renames), but only the MAC says for certain which network
 # an interface is on: Penguin also creates interfaces that are connected to
@@ -371,10 +361,6 @@ def _build_compose_patch(
             }
         }
 
-    # config_overrides from compose.yaml are the final layer
-    if device.config_overrides:
-        _deep_merge(patch, device.config_overrides)
-
     return patch
 
 
@@ -388,32 +374,37 @@ def _prepare_device_run(
     device_meta_dir: str,
 ) -> str:
     """
-    Write the compose patch and a derived config for this device.
-    The derived config is a copy of the project's config.yaml with the compose
-    patch appended to its patches list (using an absolute path so load_config
-    can find it regardless of proj_dir).
+    Write the compose patches and a derived config for this device.
+    The derived config is a copy of the project's config.yaml with the network
+    patch, and one with the device's config_overrides, appended to its patches
+    list (using absolute paths so load_config can find them regardless of
+    proj_dir). config_overrides is its own patch so that it merges like any
+    other one: core.extra_qemu_args is added to the network's, for example.
     Returns the path to the derived config.
 
-    All bookkeeping artifacts (patch, derived_config) are written to
+    All bookkeeping artifacts (patches, derived_config) are written to
     device_meta_dir, which lives under `<run>/.compose/<device_name>/`.
     """
     os.makedirs(device_meta_dir, exist_ok=True)
 
-    # Write the compose networking patch
-    patch = _build_compose_patch(device, networks)
-    patch_path = os.path.join(device_meta_dir, "patch_compose_net.yaml")
-    with open(patch_path, "w") as f:
-        yaml.dump(patch, f, default_flow_style=False)
+    patches = {"patch_compose_net.yaml": _build_compose_patch(device, networks)}
+    if device.config_overrides:
+        patches["patch_config_overrides.yaml"] = device.config_overrides
+    patch_paths = []
+    for name, patch in patches.items():
+        patch_paths.append(os.path.join(device_meta_dir, name))
+        with open(patch_paths[-1], "w") as f:
+            yaml.dump(patch, f, default_flow_style=False)
 
     # Read the project's original config
     with open(device.config_path) as f:
         original = yaml.safe_load(f) or {}
 
-    # Append our patch using an absolute path.
+    # Append our patches using absolute paths.
     # load_config resolves patches via Path(proj_dir, patch); when patch is
     # absolute, Path ignores proj_dir and returns the absolute path unchanged.
     patches_list = list(original.get("patches") or [])
-    patches_list.append(patch_path)
+    patches_list += patch_paths
     original["patches"] = patches_list
 
     derived_path = os.path.join(device_meta_dir, "derived_config.yaml")

@@ -19,7 +19,6 @@ from penguin.compose import (
     DeviceNetAttachment,
     NetworkSpec,
     _build_compose_patch,
-    _deep_merge,
     _generate_mac,
     _prepare_device_run,
     _runtime_endpoint_spec,
@@ -104,23 +103,6 @@ class TestGenerateMac(unittest.TestCase):
         self.assertNotEqual(a, b)
 
 
-class TestDeepMerge(unittest.TestCase):
-    def test_simple_override(self):
-        base = {"a": 1, "b": 2}
-        result = _deep_merge(base, {"b": 99, "c": 3})
-        self.assertEqual(result, {"a": 1, "b": 99, "c": 3})
-
-    def test_nested_merge(self):
-        base = {"core": {"arch": "mipsel", "timeout": 60}}
-        result = _deep_merge(base, {"core": {"timeout": 120}})
-        self.assertEqual(result["core"], {"arch": "mipsel", "timeout": 120})
-
-    def test_non_dict_replaces(self):
-        base = {"a": [1, 2, 3]}
-        result = _deep_merge(base, {"a": [4, 5]})
-        self.assertEqual(result["a"], [4, 5])
-
-
 class TestRuntimeEndpointSpec(unittest.TestCase):
     def test_default_endpoint_blocks_are_unique(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -203,14 +185,6 @@ class TestBuildComposePatch(unittest.TestCase):
     def test_script_checks_a_nic_without_an_address(self):
         patch = _build_compose_patch(self._make_device(), self._make_networks())
         self.assertTrue(self._script(patch).endswith("\nconnect lan eth0 52:54:00:aa:01:01\n"))
-
-    def test_config_overrides_applied(self):
-        device = self._make_device()
-        device.config_overrides = {"core": {"timeout": 999}}
-        patch = _build_compose_patch(device, self._make_networks())
-        self.assertEqual(patch["core"]["timeout"], 999)
-        # extra_qemu_args should still be present alongside timeout
-        self.assertIn("extra_qemu_args", patch["core"])
 
     def test_multiple_networks(self):
         networks = {
@@ -876,6 +850,31 @@ class TestFlattenedDeviceLayout(unittest.TestCase):
         self.assertFalse(os.path.exists(
             os.path.join(device_out_dir, "derived_config.yaml")
         ))
+
+    def _config(self, overrides):
+        """The device's config as Penguin loads it."""
+        from penguin.penguin_config import load_config
+        device = DeviceConfig(
+            "router", self.proj_dir, os.path.join(self.proj_dir, "config.yaml"),
+            networks=[DeviceNetAttachment("lan", "eth0", "52:54:00:aa:01:01", "192.168.1.1/24")],
+            config_overrides=overrides)
+        derived = _prepare_device_run(device, {"lan": NetworkSpec("lan", port=MCAST_BASE_PORT)},
+                                      os.path.join(self.tmpdir, "meta"))
+        return load_config(self.proj_dir, derived, validate=False, resolved_kernel="vmlinux")
+
+    def test_config_overrides_add_to_the_qemu_args(self):
+        config = self._config({"core": {"extra_qemu_args": "-name test", "guest_cmd": True}})
+        args = config["core"]["extra_qemu_args"]
+        self.assertIn("-device virtio-net-pci,netdev=compose.0,id=compose.0.eth0,", args)
+        self.assertTrue(args.endswith(" -name test"), args)
+        self.assertIs(config["core"]["guest_cmd"], True)
+
+    def test_config_overrides_replace_and_extend_other_options(self):
+        config = self._config({
+            "core": {"mem": "512M"},
+            "static_files": {"/x": {"type": "inline_file", "contents": "x", "mode": 0o644}}})
+        self.assertEqual(config["core"]["mem"], "512M")
+        self.assertEqual({"/x", "/igloo/init.d/zz_compose_net"} - config["static_files"].keys(), set())
 
     def test_instance_yaml_records_a_generated_mac(self):
         import yaml as _yaml

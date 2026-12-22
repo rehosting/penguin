@@ -92,7 +92,7 @@ devices:
         iface: eth0              # guest interface name (required)
         ip: 192.168.1.1/24       # optional: static IP via startup script
         mac: "52:54:00:aa:01:01" # optional: auto-generated if omitted
-    config_overrides:            # optional: merged as a final patch layer
+    config_overrides:            # optional: a patch for this device
       core:
         guest_cmd_timeout: 120
 
@@ -127,8 +127,11 @@ Field notes:
 - **`mac`** — if omitted, a stable locally-administered MAC is derived
   from `(compose path, device name, network name)`. `instance.yaml` in the
   results records the MAC each NIC has.
-- **`config_overrides`** — merged as the final patch layer on top of the
-  device project's own `config.yaml` and any `patch_*.yaml` files.
+- **`config_overrides`** — a patch for this device, applied after the
+  network's patch and merged by the same rules as any patch. An option that
+  patches add to keeps what was there: `core.extra_qemu_args` here does not
+  remove the device's networks. The project's own `patch_*.yaml` and
+  `patches/*.yaml` files, which Penguin finds by itself, are applied later.
 - **`output.base_dir`** — base directory for numbered runs, resolved
   relative to `compose.yaml`.
 
@@ -157,6 +160,7 @@ The authoritative schema lives in `src/penguin/compose.py` (`load_compose`,
         server/
           derived_config.yaml       # device config + injected compose patch
           patch_compose_net.yaml    # auto-generated net patch
+          patch_config_overrides.yaml  # the device's config_overrides, if any
           instance.yaml             # planned metadata (endpoints, networks)
           runtime.yaml              # actual runtime metadata from the runner
           qemu_stdout.txt
