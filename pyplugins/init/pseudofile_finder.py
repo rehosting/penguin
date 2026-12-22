@@ -337,12 +337,16 @@ class PseudofileFinder(InitPlugin):
         """
         Whether a scraped /proc sub-path is worth modeling. Caps depth and
         component length to drop runaway/glued captures; mount-backed subtrees
-        are already dropped via PROC_IGNORE.
+        are already dropped via PROC_IGNORE. Per-process directories
+        (/proc/1/ns/net) belong to the kernel, like the "self" and "PID"
+        entries in PROC_IGNORE.
         """
         sub = sub.strip("/")
         if not sub:
             return False
         parts = sub.split("/")
+        if parts[0].isdigit():
+            return False
         if len(parts) > self.MAX_PSEUDO_DEPTH:
             return False
         if any(len(p) > self.MAX_PSEUDO_COMPONENT for p in parts):

@@ -134,6 +134,21 @@ class TestPseudofileFinder(unittest.TestCase):
             self.assertNotIn(dev, result["dev"])
         self.assertIn("/dev/vendor_knob", result["dev"])
 
+    def test_drops_per_process_directories(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "script.sh").write_text(
+                "ls /proc/1/ns/net\n"
+                "cat /proc/123/status\n"
+                "ls /proc/1\n"
+                "cat /proc/100base/speed\n"
+                "cat /proc/vendor/1/knob\n"
+            )
+
+            result = make_plugin(PseudofileFinder, tmpdir).pseudofiles
+
+        self.assertEqual(
+            result["proc"], ["/proc/100base/speed", "/proc/vendor/1/knob"])
+
     def test_drops_binfmt_misc_mount_children(self):
         """penguin#830: a scraped sysctl under the binfmt_misc fs mount crashes
         register_sysctl() on old kernels; never model children of fs mounts."""
