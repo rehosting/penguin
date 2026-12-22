@@ -59,6 +59,10 @@ static_files:
       $bb mount -t tmpfs a /mount_test/skip || fail "skipped mount returned an error"
       $bb mount -t tmpfs a //mount_test/skip || fail "skipped mount returned an error"
       [ -e /mount_test/skip/configured ] || fail "skipped mount happened"
+      # The umounts of the two are skipped too. The third one is real.
+      $bb umount /mount_test/skip || fail "umount of a skipped mount failed"
+      $bb umount /mount_test/skip || fail "second umount of a skipped mount failed"
+      $bb umount /mount_test/skip && fail "umount with nothing mounted succeeded"
 
       # Faked: tried, failed, reported as a success.
       $bb mount -t nosuchfs b /mount_test/fake || fail "faked mount returned an error"

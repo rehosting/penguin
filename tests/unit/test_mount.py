@@ -75,6 +75,12 @@ def _mount(lp, retval, src="none", tgt="/mnt", fs="tmpfs", flags=0, on_return=Tr
     return sc
 
 
+def _umount(lp, tgt):
+    sc = SimpleNamespace(retval=-38, skip_syscall=False)
+    lp.dispatch_syscall("umount", None, None, sc, tgt, 0, on_return=False)
+    return sc.skip_syscall, sc.retval
+
+
 def _rows(tmp_path):
     with open(tmp_path / "mounts.csv", newline="") as f:
         return list(csv.reader(f))
@@ -146,6 +152,16 @@ def test_failure_then_success_are_both_logged(tmp_path):
     for retval in (-2, 0, -2, 0):
         _mount(lp, retval)
     assert [r[3:] for r in _rows(tmp_path)] == [["-2", "real"], ["0", "real"]]
+
+
+def test_umount_of_a_skipped_mount(tmp_path):
+    lp = _load(tmp_path, skip_mounts=["/dev"])
+    assert _umount(lp, "/dev") == (False, -38)      # nothing skipped yet
+    _mount(lp, -38, tgt="/dev", on_return=False)
+    _mount(lp, -38, tgt="/dev", flags=1 << 5, on_return=False)  # a remount adds none
+    assert _umount(lp, "/dev/pts") == (False, -38)
+    assert _umount(lp, "//dev/") == (True, 0)
+    assert _umount(lp, "/dev") == (False, -38)      # one umount per mount
 
 
 def test_bind_with_propagation_flag_is_a_new_mount(tmp_path):

@@ -22,8 +22,8 @@ Usage
 The plugin can be configured with the following arguments:
 - `outdir`: Output directory for logs.
 - `fake_mounts`: List of mount targets to report as successful when the mount fails.
-- `skip_mounts`: List of mount targets that are never mounted. The firmware is told the mount succeeded.
-  Every kind of mount on the target is skipped, including bind mounts and remounts.
+- `skip_mounts`: List of mount targets that are never mounted. The firmware is told the mount succeeded, and so
+  is a later unmount. Every kind of mount on the target is skipped, including bind mounts and remounts.
 - `all_succeed`: If set, all mount attempts are faked as successful. This also hides failures the firmware
   needs to know about, such as a bind mount it relies on. Prefer `fake_mounts`.
 - `verbose`: Enables debug logging.
@@ -48,6 +48,7 @@ chroot are not resolved. Only the `mount` system call is seen, not `fsopen`/`mov
 """
 
 import csv
+from collections import Counter
 from os.path import join as pjoin, normpath
 from typing import List
 
@@ -113,7 +114,7 @@ class MountTracker(Plugin):
     --------
     - Subscribes to exec events to detect `/bin/mount` invocations.
     - Hooks the mount syscall return to log and optionally fake mount results.
-    - Hooks the mount syscall entry to skip mounts, only if `skip_mounts` is set.
+    - Hooks the mount and umount syscall entries to skip mounts, only if `skip_mounts` is set.
     """
 
     class Args(PluginArgs):
@@ -152,11 +153,13 @@ class MountTracker(Plugin):
             self.logger.setLevel("DEBUG")
 
         self.skip_mounts = {norm(t) for t in self.get_arg("skip_mounts") or []}
+        self.skipped = Counter()  # skipped mounts the firmware has not unmounted yet
         self.configured_paths = self._configured_paths()
         self.hidden = {}
 
         if self.skip_mounts:
             plugins.syscalls.syscall("on_sys_mount_enter")(self.pre_mount)
+            plugins.syscalls.syscall("on_sys_umount_enter")(self.pre_umount)
         plugins.syscalls.syscall("on_sys_mount_return")(self.post_mount)
 
     def _configured_paths(self) -> list:
@@ -184,11 +187,27 @@ class MountTracker(Plugin):
         fs_type_str = yield from plugins.mem.read_str(fs_type)
         syscall.skip_syscall = True
         syscall.retval = 0
+        if self.adds_mount(flags):
+            self.skipped[norm(target_str)] += 1
         self.log_mount(0, {
             "source": source_str,
             "target": target_str,
             "fs_type": fs_type_str,
         }, "skipped")
+
+    def pre_umount(self, regs, proto, syscall, target, flags):
+        """
+        Coroutine callback for the umount syscall entry. Unmounting a skipped
+        mount succeeds too. Left to the kernel, it would fail, or remove
+        whatever was mounted there before, such as Penguin's own /dev.
+        """
+        target_str = yield from plugins.mem.read_str(target)
+        if not target_str or not self.skipped[norm(target_str)]:
+            return
+        self.skipped[norm(target_str)] -= 1
+        syscall.skip_syscall = True
+        syscall.retval = 0
+        self.logger.debug(f"Skipped umount of {target_str}, whose mount was skipped")
 
     @staticmethod
     def adds_mount(flags: int) -> bool:

@@ -193,7 +193,8 @@ again, or copied the files into it first, so check whether it is a problem befor
 skipping it. Do not skip one that the firmware writes to, such as a tmpfs on
 `/var` when the root filesystem is read-only.
 
-`skip_mounts` skips every kind of mount on exactly that path. `/proc/mounts` does not list a skipped mount, so firmware
+`skip_mounts` skips every kind of mount on exactly that path, and one unmount for
+each mount it skipped. `/proc/mounts` does not list a skipped mount, so firmware
 that looks for it there still sees that it is missing. Relative targets (after
 `cd /dev`), symlinks to the path and `fsopen`/`move_mount` are not caught.
 
