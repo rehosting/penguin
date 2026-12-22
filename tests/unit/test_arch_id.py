@@ -107,6 +107,40 @@ def test_64bit_preferred_within_family():
     assert select_arch({"mipseb": 100}, {"mips64eb_octeon": 1}).arch == "mips64eb_octeon"
 
 
+def test_aarch64_modules_alone_do_not_select_aarch64():
+    # #617: a 64-bit vendor kernel with an all-32-bit userland.
+    sel = select_arch({"armel": 100}, {"aarch64": 30}, module_counts64={"aarch64": 30})
+    assert sel.arch == "armel"
+    assert sel.family == "arm"
+    assert "kernel modules" in sel.warnings[0]
+    # Modules outnumbering the userland makes no difference.
+    assert select_arch({"armel": 10}, {"aarch64": 90}, module_counts64={"aarch64": 90}).arch == "armel"
+
+
+def test_any_aarch64_userland_binary_selects_aarch64():
+    sel = select_arch({"armel": 100}, {"aarch64": 31}, module_counts64={"aarch64": 30})
+    assert sel.arch == "aarch64"
+    assert not sel.ambiguous
+
+
+def test_aarch64_modules_with_no_32bit_userland_select_aarch64():
+    assert select_arch({}, {"aarch64": 5}, module_counts64={"aarch64": 5}).arch == "aarch64"
+
+
+def test_armv8_32bit_userland_keeps_aarch64():
+    sel = select_arch({"armel": 100}, {"aarch64": 30},
+                      module_counts64={"aarch64": 30}, armv8_32bit=2)
+    assert sel.arch == "aarch64"
+    assert "ARMv8" in sel.warnings[0]
+
+
+def test_mips64_modules_still_select_mips64():
+    # The exception is ARM-only: the module may be what shows the CPU is Octeon.
+    sel = select_arch({"mipseb": 100}, {"mips64eb_octeon": 3},
+                      module_counts64={"mips64eb_octeon": 3})
+    assert sel.arch == "mips64eb_octeon"
+
+
 def test_any_octeon_elf_upgrades_generic_mips64():
     # Octeon-tagged ELFs are counted apart from generic mips64 ones; the Octeon
     # CPU model runs both, so one Octeon ELF upgrades the generic pick.
@@ -231,3 +265,40 @@ def test_rootfs_absolute_shell_symlink_is_rerooted(tmp_path):
     # Same family: aarch64 wins and nothing is ambiguous.
     assert arch == "aarch64"
     assert report["ambiguous"] is False
+
+
+def arm_elf(cpu_arch):
+    """A 32-bit ARM ELF whose .ARM.attributes section says Tag_CPU_arch."""
+    attrs = bytes([6, cpu_arch])                                  # Tag_CPU_arch
+    file_attrs = b"\x01" + struct.pack("<I", 5 + len(attrs)) + attrs   # Tag_File
+    vendor = b"aeabi\0" + file_attrs
+    section = b"A" + struct.pack("<I", 4 + len(vendor)) + vendor
+    names = b"\0.ARM.attributes\0.shstrtab\0"
+    sections_at = 52 + len(section) + len(names)
+    header = bytearray(elf_header(EM_ARM))
+    struct.pack_into("<I", header, 32, sections_at)               # e_shoff
+    struct.pack_into("<HHH", header, 46, 40, 3, 2)                # shentsize, shnum, shstrndx
+
+    def shdr(name, kind, offset, size):
+        return struct.pack("<10I", name, kind, 0, 0, offset, size, 0, 0, 1, 0)
+
+    return (bytes(header) + section + names + shdr(0, 0, 0, 0)
+            + shdr(1, 0x70000003, 52, len(section))
+            + shdr(names.index(b".shstrtab"), 3, 52 + len(section), len(names)))
+
+
+@pytest.mark.parametrize("cpu_arch, expected", [(10, "armel"), (14, "aarch64")])
+def test_plugin_32bit_arm_userland_with_aarch64_modules(tmp_path, cpu_arch, expected):
+    files = {"bin/busybox": arm_elf(cpu_arch), **many("sbin/tool", 3, ARM32)}
+    files.update({f"lib/modules/5.4.1/m{i}.ko": AARCH64 for i in range(9)})
+    arch, report, _ = run_arch_id(tmp_path, files)
+    assert arch == expected
+    assert report["counts_64bit"] == {"aarch64": 9}
+    assert report["ambiguous"]
+
+
+def test_plugin_one_aarch64_library_still_selects_aarch64(tmp_path):
+    files = {**many("bin/tool", 5, ARM32), "lib/modules/5.4.1/m.ko": AARCH64,
+             "lib64/libc.so.6": AARCH64}
+    arch, _, _ = run_arch_id(tmp_path, files)
+    assert arch == "aarch64"

@@ -90,7 +90,9 @@ name of the analysis that produced it:
   architecture and per ISA family, binaries of other ISAs that were ignored,
   and any ambiguity (a close runner-up, a tie, or a `/bin/sh` of a different
   ISA). The family with the most binaries wins; within it a 64-bit arch is
-  preferred, since its kernel also runs the 32-bit binaries.
+  preferred, since its kernel also runs the 32-bit binaries. The exception is
+  32-bit ARM firmware whose only `aarch64` files are kernel modules: that gets
+  `armel`, unless some of its programs need an ARMv8 CPU.
 * `LibrarySymbols.json.xz`: Every exported library function with its name and offset.
 * `manifest.yaml`: What each analysis produced, including any that failed.
 

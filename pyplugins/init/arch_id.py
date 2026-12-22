@@ -45,6 +45,9 @@ _ARCH_FAMILY = {
 # fraction of the winning family's binaries.
 AMBIGUOUS_RATIO = 0.5
 
+# ArchInfo.arm_cpu_arch from which a 32-bit ARM binary needs an ARMv8 CPU.
+ARM_CPU_ARCH_V8 = 14
+
 
 def arch_family(arch: str) -> str:
     """ISA family (including endianness) an arch belongs to; unknown archs are
@@ -86,6 +89,8 @@ def select_arch(
     counts64: Dict[str, int],
     unknown: int = 0,
     shell_arch: Optional[str] = None,
+    module_counts64: Optional[Dict[str, int]] = None,
+    armv8_32bit: int = 0,
 ) -> ArchSelection:
     """
     Pick the guest architecture from per-arch ELF counts.
@@ -98,6 +103,11 @@ def select_arch(
        reported as ambiguous.
     3. Within that family the most common 64-bit arch wins if there is one,
        else the most common 32-bit arch (#286: a mips64 kernel runs both).
+       ARM exception (#617): if every aarch64 ELF is a kernel module
+       (``module_counts64``), the userland is all 32-bit and armel is chosen.
+       Penguin boots its own kernel, so those modules are never loaded. If any
+       32-bit binary needs an ARMv8 CPU (``armv8_32bit`` of them) aarch64 is
+       kept, because armel's default CPU is an ARMv7 one.
     4. If that pick is generic mips64 and any Octeon-tagged 64-bit ELF of the
        same endianness is present, the Octeon variant is chosen instead.
 
@@ -165,6 +175,20 @@ def select_arch(
 
     best = best_in_family(64) or best_in_family(32)
     arch = best[0]
+    n_aarch64 = counts[64].get("aarch64", 0)
+    if (
+        arch == "aarch64"
+        and counts[32].get("armel", 0) > 0
+        and (module_counts64 or {}).get("aarch64", 0) >= n_aarch64
+    ):
+        why = f"all {n_aarch64} aarch64 binaries are kernel modules and the userland is 32-bit"
+        if armv8_32bit:
+            warnings.append(
+                f"{why}, but {armv8_32bit} 32-bit binaries need an ARMv8 CPU; kept aarch64"
+            )
+        else:
+            arch = "armel"
+            warnings.append(f"{why}; chose armel (use --arch aarch64 to override)")
     # Octeon-tagged ELFs are counted apart from the generic mips64 ones of the
     # same endianness, which can split the vote. Octeon's CPU model also runs
     # generic MIPS64 code, so a single Octeon binary is enough.
@@ -238,6 +262,8 @@ class ArchId(InitPlugin):
         extracted_fs = str(self.ctx.extracted_fs)
 
         arch_counts = {32: Counter(), 64: Counter(), "unknown": 0}
+        module_counts64 = Counter()
+        armv8_32bit = 0
         for entry in self.ctx.file_index.entries:
             path = entry.path
 
@@ -254,12 +280,18 @@ class ArchId(InitPlugin):
                     arch_counts["unknown"] += 1
                 else:
                     arch_counts[info.bits][info.arch] += 1
+                    if info.bits == 64 and path.endswith(".ko"):
+                        module_counts64[info.arch] += 1
+                    if (info.arm_cpu_arch or 0) >= ARM_CPU_ARCH_V8:
+                        armv8_32bit += 1
 
         shell = self._shell_arch(extracted_fs)
         try:
             sel = select_arch(
                 arch_counts[32], arch_counts[64], arch_counts["unknown"],
                 shell_arch=shell,
+                module_counts64=module_counts64,
+                armv8_32bit=armv8_32bit,
             )
         except ValueError:
             for bits in (32, 64):
