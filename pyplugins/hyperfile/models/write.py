@@ -6,6 +6,13 @@ from os.path import isabs, join as pjoin
 from .base import FilePtr, CharPtr, LoffTPtr, SizeT
 
 
+def _o_append() -> int:
+    """The guest's O_APPEND bit: 0x8 on MIPS, 0x400 on every other arch."""
+    conf = plugins.get_arg("conf")
+    arch = conf["core"]["arch"] if conf else ""
+    return 0x8 if arch.startswith("mips") else 0x400
+
+
 class WriteDiscard:
     '''
     This mixin discards all written data.
@@ -109,12 +116,16 @@ class WriteToFile:
             self.write_filepath = pjoin(self.proj_dir, write_filepath)
         else:
             self.write_filepath = write_filepath
+        self._append_flag = _o_append()
         # 2. FORWARD: Pass the rest up.
         super().__init__(**kwargs)
 
     def write(self, ptregs: PtRegsWrapper, file: FilePtr, user_buf: CharPtr, size: SizeT, offset_ptr: LoffTPtr) -> None:
         """
-        Writes all data to the specified host file.
+        Writes all data to the specified host file, at the guest's file
+        position, or at the end of the host file if the guest opened the node
+        with O_APPEND (``>>``). The kernel leaves O_APPEND on device and proc
+        nodes to the driver, so the position passed in is not the end.
         Always returns the size written.
         """
         if not self.write_filepath:
@@ -124,7 +135,14 @@ class WriteToFile:
 
         size_val = int(size)
         buf = yield from plugins.mem.read(user_buf, size_val, fmt="bytes")
-        offset = yield from plugins.kffi.deref(offset_ptr)
+        flags = 0
+        if file is not None:  # sysctl nodes have no struct file to pass
+            flags = yield from plugins.kffi.read_field(file, "struct file", "f_flags")
+        if int(flags) & self._append_flag:
+            exists = os.path.exists(self.write_filepath)
+            offset = os.path.getsize(self.write_filepath) if exists else 0
+        else:
+            offset = yield from plugins.kffi.deref(offset_ptr)
 
         mode = "r+b" if os.path.exists(self.write_filepath) else "w+b"
         with open(self.write_filepath, mode) as f:

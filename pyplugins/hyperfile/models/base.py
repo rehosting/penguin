@@ -315,6 +315,7 @@ class SysfsBridge(SysFile):
     _data = None
     filename = None
     write_filepath = None
+    _discard_logged = False
 
     def __init__(self, *, data=None, filename=None, write_filepath=None, **kwargs):
         if data is not None:
@@ -374,9 +375,12 @@ class SysfsBridge(SysFile):
                 self.logger.error(
                     f"Failed to write to backing file {self.write_filepath}: {e}")
                 return -1
-        # Priority 2: No backing file, just log it and consume
+        # Priority 2: No backing file, just log it and consume. Firmware may
+        # write the same attribute every second, so only the first is at INFO.
         else:
-            self.logger.info(f"Discarding sysfs store payload: {data}")
+            log = self.logger.debug if self._discard_logged else self.logger.info
+            self._discard_logged = True
+            log(f"Discarding sysfs store payload: {data}")
 
         return count_val  # store() must return the number of bytes consumed
 

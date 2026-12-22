@@ -1128,6 +1128,7 @@ Origin tag. Set 'default' for a synthesized stub (it reports its hits into pseud
 
 ##### `pseudofiles.<string>.read.<model=from_file>` Read from a host file
 
+'filename' is relative to the project directory unless it is absolute. A file that can't be read looks empty to the guest.
 
 ###### `pseudofiles.<string>.read.<model=from_file>.model` Read modelling method (read from a host file)
 
@@ -1305,6 +1306,7 @@ How to handle writes to the file
 
 ##### `pseudofiles.<string>.write.<model=to_file>` Write to host file
 
+'filename' is relative to the project directory unless it is absolute. Writes land at the guest's file position, or at the end if it opened the node with O_APPEND.
 
 ###### `pseudofiles.<string>.write.<model=to_file>.model` Write modelling method (write to host file)
 

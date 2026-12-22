@@ -830,7 +830,10 @@ Read = _union(
         dict(
             discrim_val="from_file",
             title="Read from a host file",
-            description=None,
+            description=(
+                "'filename' is relative to the project directory unless it is absolute."
+                " A file that can't be read looks empty to the guest."
+            ),
             fields=(("filename", str, Field(title="Path to host file")),),
         ),
         dict(
@@ -888,7 +891,10 @@ Write = _union(
         dict(
             discrim_val="to_file",
             title="Write to host file",
-            description=None,
+            description=(
+                "'filename' is relative to the project directory unless it is absolute."
+                " Writes land at the guest's file position, or at the end if it opened the node with O_APPEND."
+            ),
             fields=(("filename", str, Field(title="Path to host file")),),
         ),
         dict(

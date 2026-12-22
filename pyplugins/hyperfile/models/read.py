@@ -147,6 +147,10 @@ class ReadFromFile:
             self.readfile_path = os.path.join(self.proj_dir, fname)
         else:
             self.readfile_path = fname
+        # /sys nodes are served by SysfsBridge.show(), not by read() below; it
+        # takes the host file from this attribute.
+        self.filename = self.readfile_path
+        self._read_failed = False
 
         super().__init__(**kwargs)
 
@@ -162,8 +166,14 @@ class ReadFromFile:
             with open(self.readfile_path, "rb") as f:
                 f.seek(offset)
                 chunk = f.read(size_val)
-        except Exception:
+        except OSError as e:
             chunk = b""
+            logger = getattr(self, "logger", None)
+            if logger and not self._read_failed:
+                self._read_failed = True
+                logger.warning(
+                    f"from_file: can't read {self.readfile_path}, so the guest "
+                    f"sees an empty file: {e}")
 
         yield from plugins.mem.write(user_buf, chunk)
         yield from plugins.mem.write(offset_ptr, offset + len(chunk))
