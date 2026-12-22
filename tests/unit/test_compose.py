@@ -13,7 +13,6 @@ from penguin.compose import (
     DEFAULT_TELNET_PORT_BLOCK_SIZE,
     DEFAULT_VSOCK_CID_BASE,
     MCAST_BASE_PORT,
-    MCAST_GROUP,
     ComposeConfig,
     DeviceConfig,
     DeviceNetAttachment,
@@ -145,7 +144,7 @@ class TestBuildComposePatch(unittest.TestCase):
         )
 
     def _make_networks(self):
-        return {"lan": NetworkSpec(name="lan", port=MCAST_BASE_PORT)}
+        return {"lan": NetworkSpec(name="lan", mcast=f"239.192.0.1:{MCAST_BASE_PORT}")}
 
     def test_qemu_args_present(self):
         device = self._make_device(mac="52:54:00:aa:01:01")
@@ -153,7 +152,7 @@ class TestBuildComposePatch(unittest.TestCase):
         args = patch["core"]["extra_qemu_args"]
         self.assertIn("-netdev socket,id=compose.0,", args)
         self.assertIn(" -device virtio-net-pci,netdev=compose.0,id=compose.0.eth0,mac=", args)
-        self.assertIn(f"mcast={MCAST_GROUP}:{MCAST_BASE_PORT}", args)
+        self.assertIn(f",mcast=239.192.0.1:{MCAST_BASE_PORT},localaddr=127.0.0.1 ", args)
         self.assertIn("-device virtio-net-pci", args)
         self.assertIn("52:54:00:aa:01:01", args)
 
@@ -188,8 +187,8 @@ class TestBuildComposePatch(unittest.TestCase):
 
     def test_multiple_networks(self):
         networks = {
-            "lan": NetworkSpec(name="lan", port=MCAST_BASE_PORT),
-            "mgmt": NetworkSpec(name="mgmt", port=MCAST_BASE_PORT + 1),
+            "lan": NetworkSpec(name="lan", mcast=f"239.192.0.1:{MCAST_BASE_PORT}"),
+            "mgmt": NetworkSpec(name="mgmt", mcast=f"239.192.0.1:{MCAST_BASE_PORT + 1}"),
         }
         device = DeviceConfig(
             name="router",
@@ -216,7 +215,7 @@ class TestGuestScript(unittest.TestCase):
         """``guest`` is {interface: MAC}. Returns (`ip` commands, console)."""
         device = DeviceConfig("dev", "/proj", "/proj/config.yaml", networks=[
             DeviceNetAttachment(net, iface, self.MACS[net], ip) for net, iface, ip in attachments])
-        patch = _build_compose_patch(device, {n: NetworkSpec(n, port=1) for n in self.MACS})
+        patch = _build_compose_patch(device, {n: NetworkSpec(n, mcast="239.192.0.1:1") for n in self.MACS})
         with tempfile.TemporaryDirectory() as tmp:
             for iface, mac in guest.items():
                 os.makedirs(f"{tmp}/net/{iface}")
@@ -290,7 +289,14 @@ class TestLoadCompose(unittest.TestCase):
             router_dir=self.router_dir, client_dir=self.client_dir
         ))
         cfg = load_compose(self.compose_path)
-        self.assertEqual(cfg.networks["lan"].port, MCAST_BASE_PORT)
+        self.assertEqual(cfg.networks["lan"].mcast.split(":")[1], str(MCAST_BASE_PORT))
+
+    def test_sessions_do_not_share_a_group(self):
+        self._write_compose(MINIMAL_COMPOSE.format(
+            router_dir=self.router_dir, client_dir=self.client_dir))
+        with patch("random.randrange", side_effect=[1, 2, 1, 3]):
+            groups = [load_compose(self.compose_path).networks["lan"].mcast for _ in range(2)]
+        self.assertEqual(groups, [f"239.192.1.2:{MCAST_BASE_PORT}", f"239.192.1.3:{MCAST_BASE_PORT}"])
 
     def test_ports_unique_across_networks(self):
         content = f"""\
@@ -312,7 +318,7 @@ devices:
 """
         self._write_compose(content)
         cfg = load_compose(self.compose_path)
-        ports = [cfg.networks[n].port for n in cfg.networks]
+        ports = [cfg.networks[n].mcast for n in cfg.networks]
         self.assertEqual(len(ports), len(set(ports)), "ports must be unique")
 
     def test_missing_project_raises(self):
@@ -822,7 +828,7 @@ class TestFlattenedDeviceLayout(unittest.TestCase):
                 mac="52:54:00:aa:01:01",
             )],
         )
-        networks = {"lan": NetworkSpec(name="lan", port=MCAST_BASE_PORT)}
+        networks = {"lan": NetworkSpec(name="lan", mcast=f"239.192.0.1:{MCAST_BASE_PORT}")}
 
         run_dir = os.path.join(self.tmpdir, "run0")
         device_meta_dir = os.path.join(run_dir, ".compose", "router")
@@ -858,7 +864,7 @@ class TestFlattenedDeviceLayout(unittest.TestCase):
             "router", self.proj_dir, os.path.join(self.proj_dir, "config.yaml"),
             networks=[DeviceNetAttachment("lan", "eth0", "52:54:00:aa:01:01", "192.168.1.1/24")],
             config_overrides=overrides)
-        derived = _prepare_device_run(device, {"lan": NetworkSpec("lan", port=MCAST_BASE_PORT)},
+        derived = _prepare_device_run(device, {"lan": NetworkSpec("lan", mcast=f"239.192.0.1:{MCAST_BASE_PORT}")},
                                       os.path.join(self.tmpdir, "meta"))
         return load_config(self.proj_dir, derived, validate=False, resolved_kernel="vmlinux")
 

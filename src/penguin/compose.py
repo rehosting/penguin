@@ -9,6 +9,7 @@ that provides a true L2 broadcast domain with no host privileges required.
 import hashlib
 import logging
 import os
+import random
 import re
 import shlex
 import shutil
@@ -22,8 +23,18 @@ from .guest_nics import normalize_mac
 
 logger = logging.getLogger("penguin.compose")
 
-MCAST_GROUP = "230.0.0.1"
+# Multicast frames go through the loopback interface, which each container has
+# its own of. Without this they leave through the container's network, where
+# every container on the same Docker network receives them.
+MCAST_INTERFACE = "127.0.0.1"
 MCAST_BASE_PORT = 11000
+
+
+def _session_group() -> str:
+    """A multicast group for one compose session, so that sessions in the same
+    container (or on the host's network) don't share networks either. From the
+    range for private use, 239.192.0.0/14."""
+    return f"239.192.{random.randrange(256)}.{random.randrange(1, 255)}"
 
 
 # ---------------------------------------------------------------------------
@@ -34,7 +45,7 @@ MCAST_BASE_PORT = 11000
 class NetworkSpec:
     name: str
     subnet: str | None = None
-    port: int = 0  # assigned during load_compose
+    mcast: str = ""  # group:port, assigned during load_compose
 
 
 @dataclass
@@ -97,8 +108,9 @@ def load_compose(compose_path: str) -> ComposeConfig:
             subnet=net_data.get("subnet"),
         )
     # Assign ports in sorted order so they're stable across edits
+    group = _session_group()
     for idx, name in enumerate(sorted(networks)):
-        networks[name].port = MCAST_BASE_PORT + idx
+        networks[name].mcast = f"{group}:{MCAST_BASE_PORT + idx}"
 
     # Devices
     devices: dict[str, DeviceConfig] = {}
@@ -339,7 +351,7 @@ def _build_compose_patch(
         if re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", att.iface):
             device_id = f",id={netdev_id}.{att.iface}"
         qemu_arg_parts.append(
-            f"-netdev socket,id={netdev_id},mcast={MCAST_GROUP}:{net.port}"
+            f"-netdev socket,id={netdev_id},mcast={net.mcast},localaddr={MCAST_INTERFACE}"
             f" -device virtio-net-pci,netdev={netdev_id}{device_id},mac={att.mac}"
         )
         connect_lines.append(shlex.join(
@@ -519,7 +531,7 @@ def _write_instance_yaml(
             "iface": att.iface,
             "ip": att.ip,
             "mac": att.mac,
-            "mcast": f"{MCAST_GROUP}:{net.port}",
+            "mcast": net.mcast,
         })
     data = {
         "name": device.name,
@@ -689,7 +701,7 @@ def run_compose(
 
     logger.info(f"Compose: starting {len(cfg.devices)} device(s)")
     for name, net in cfg.networks.items():
-        logger.info(f"  network '{name}': {MCAST_GROUP}:{net.port}")
+        logger.info(f"  network '{name}': {net.mcast}")
     for name, dev in cfg.devices.items():
         logger.info(f"  device  '{name}': {dev.proj_dir}")
 

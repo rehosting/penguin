@@ -237,7 +237,7 @@ device attached to that network gets matching QEMU args injected via
 `core.extra_qemu_args`:
 
 ```
--netdev socket,id=compose.0,mcast=230.0.0.1:<port>
+-netdev socket,id=compose.0,mcast=<group>:<port>,localaddr=127.0.0.1
 -device virtio-net-pci,netdev=compose.0,id=compose.0.eth0,mac=<mac>
 ```
 
@@ -248,6 +248,12 @@ after `iface`, and the compose-generated `/igloo/init.d/zz_compose_net`
 script finds it by its MAC, brings it up and assigns the static IP. The multicast plumbing is
 internal to the QEMU processes; the host does not need any privileges or
 network configuration.
+
+The frames stay on the loopback interface of the Penguin container, so other
+containers cannot see or send them, whatever `--subnet` is. Each session also
+picks its own multicast group, which keeps sessions apart when they run in
+one container or on the host's network. The group is in the log and in
+`instance.yaml`.
 
 ## Caveats
 
