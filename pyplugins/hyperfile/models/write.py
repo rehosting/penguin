@@ -1,5 +1,6 @@
 from wrappers.ptregs_wrap import PtRegsWrapper
 from penguin import plugins
+import errno
 import inspect
 import os
 from os.path import isabs, join as pjoin
@@ -117,6 +118,7 @@ class WriteToFile:
         else:
             self.write_filepath = write_filepath
         self._append_flag = _o_append()
+        self._write_failed = False
         # 2. FORWARD: Pass the rest up.
         super().__init__(**kwargs)
 
@@ -126,7 +128,7 @@ class WriteToFile:
         position, or at the end of the host file if the guest opened the node
         with O_APPEND (``>>``). The kernel leaves O_APPEND on device and proc
         nodes to the driver, so the position passed in is not the end.
-        Always returns the size written.
+        Returns the size written, or -EIO if the host file can't be written.
         """
         if not self.write_filepath:
             # Fallback if initialized without a path, or return error
@@ -138,16 +140,26 @@ class WriteToFile:
         flags = 0
         if file is not None:  # sysctl nodes have no struct file to pass
             flags = yield from plugins.kffi.read_field(file, "struct file", "f_flags")
-        if int(flags) & self._append_flag:
-            exists = os.path.exists(self.write_filepath)
-            offset = os.path.getsize(self.write_filepath) if exists else 0
-        else:
-            offset = yield from plugins.kffi.deref(offset_ptr)
+        append = int(flags) & self._append_flag
+        offset = 0 if append else (yield from plugins.kffi.deref(offset_ptr))
 
-        mode = "r+b" if os.path.exists(self.write_filepath) else "w+b"
-        with open(self.write_filepath, mode) as f:
-            f.seek(offset)
-            f.write(buf)
+        # No guest access from here to the end of the write, so another
+        # appending writer can't get in between.
+        try:
+            mode = "r+b" if os.path.exists(self.write_filepath) else "w+b"
+            with open(self.write_filepath, mode) as f:
+                offset = f.seek(0, os.SEEK_END) if append else f.seek(offset)
+                f.write(buf)
+        except OSError as e:
+            # Without a return value the guest sees write() return 0, and a
+            # program that retries short writes then loops forever.
+            if not self._write_failed:
+                self._write_failed = True
+                self.logger.error(
+                    f"to_file: can't write {self.write_filepath}, so the "
+                    f"guest's writes fail with EIO: {e}")
+            ptregs.retval = -errno.EIO
+            return
 
         yield from plugins.mem.write(offset_ptr, offset + size_val)
         ptregs.retval = size_val

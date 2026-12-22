@@ -50,6 +50,10 @@ pseudofiles:
     write:
       model: to_file
       filename: "./results/latest/yaml_append_test.txt"
+  /dev/yaml_to_file_fail:
+    write:
+      model: to_file
+      filename: "./patches"     # a directory, so the host write fails
   /sys/yaml_dir/from_file:
     read:
       model: from_file
@@ -329,6 +333,15 @@ static_files:
       appended=$($bb cat /dev/yaml_append)
       if [ "$appended" != "$($bb printf 'ONE\ntwo')" ]; then
         echo "Error: to_file append got '$appended'"
+        exit 1
+      fi
+
+      # to_file: a host file that can't be written gives an error. It used to
+      # give a 0-byte write, which echo retries forever.
+      rc=0
+      $bb timeout 20 $bb sh -c 'echo x > /dev/yaml_to_file_fail' || rc=$?
+      if [ $rc -ne 1 ]; then
+        echo "Error: to_file with a failing host write: exit status $rc"
         exit 1
       fi
 
