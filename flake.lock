@@ -326,23 +326,23 @@
         "type": "github"
       }
     },
-    "penguin-qemu": {
+    "panda-ng": {
       "inputs": {
         "nixpkgs": [
           "nixpkgs"
         ]
       },
       "locked": {
-        "lastModified": 1790697294,
-        "narHash": "sha256-D8hnRqN19QytJXwW77d1vIs5NgL5601jUMhq8nhvA6c=",
-        "owner": "rehosting",
-        "repo": "qemu",
-        "rev": "862d4fb74f33f4c0d504901dfc92a692e09e68d5",
+        "lastModified": 1797956954,
+        "narHash": "sha256-X60AUyKfF4kD71WvhzJnn4dYh68okiEKPZ9agfvHEus=",
+        "owner": "panda-re",
+        "repo": "panda-ng",
+        "rev": "f93dc4efcdb281cbfc411ec2271583560b24c37a",
         "type": "github"
       },
       "original": {
-        "owner": "rehosting",
-        "repo": "qemu",
+        "owner": "panda-re",
+        "repo": "panda-ng",
         "type": "github"
       }
     },
@@ -371,7 +371,7 @@
         "ltrace-src": "ltrace-src",
         "musl-src": "musl-src",
         "nixpkgs": "nixpkgs_2",
-        "penguin-qemu": "penguin-qemu",
+        "panda-ng": "panda-ng",
         "penguin-tools": "penguin-tools",
         "vhost-device": "vhost-device",
         "vpnguin": "vpnguin"

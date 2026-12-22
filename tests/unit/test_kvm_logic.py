@@ -14,8 +14,9 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../s
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 from penguin import plugins  # noqa: E402
+from pyplugins.compat import qemu_compat  # noqa: E402
 from pyplugins.compat.qemu_compat import (  # noqa: E402
-    KVMArch, KVMQemu, MINIMAL_CDEF, QemuCompat,
+    KVMArch, KVMQemu, MINIMAL_CDEF, QemuCompat, resolve_qemu_paths,
 )
 
 _hypercall_spec = importlib.util.spec_from_file_location(
@@ -139,20 +140,17 @@ class TestKVMQemu(unittest.TestCase):
 
     def _fake_lib(self):
         lib = MagicMock()
-        lib.set_kvm_penguin_hypercall_callback = MagicMock()
-        lib.set_penguin_guest_hypercall_callback = MagicMock()
-        lib.set_kvm_penguin_after_guest_init_callback = MagicMock()
+        lib.panda_set_kvm_hypercall_callback = MagicMock()
+        lib.panda_set_guest_hypercall_callback = MagicMock()
+        lib.panda_set_kvm_after_guest_init_callback = MagicMock()
         return lib
 
     def _fake_memory_lib(self, memory: bytes):
         lib = self._fake_lib()
 
-        def read_memory(cpu, addr, buf, length, is_write):
-            if is_write:
-                return -1
-            # The real callback crosses the C ABI, so cpu_memory_rw_debug now
-            # receives addr/len as cffi CData (vaddr / size_t) rather than plain
-            # ints; coerce before slicing.
+        def read_memory(cpu, addr, buf, length):
+            # The real accessor crosses the C ABI, so addr/len may arrive as
+            # cffi CData rather than plain ints; coerce before slicing.
             addr = int(addr)
             length = int(length)
             data = memory[addr:addr + length]
@@ -161,7 +159,8 @@ class TestKVMQemu(unittest.TestCase):
             cffi.FFI().memmove(buf, data, length)
             return 0
 
-        lib.cpu_memory_rw_debug = read_memory
+        lib.panda_virtual_memory_read_external = read_memory
+        lib.panda_virtual_memory_write_external = MagicMock(return_value=-1)
         return lib
 
     @patch.object(cffi.FFI, "dlopen")
@@ -175,7 +174,7 @@ class TestKVMQemu(unittest.TestCase):
         self.assertEqual(qemu.arch_name, "x86_64")
         self.assertEqual(qemu.mode, "kvm")
         self.assertIsInstance(qemu.arch, KVMArch)
-        self.assertTrue(mock_lib.set_kvm_penguin_hypercall_callback.called)
+        self.assertTrue(mock_lib.panda_set_kvm_hypercall_callback.called)
 
     @patch.object(cffi.FFI, "dlopen")
     def test_intel64_uses_x86_64_conventions(self, mock_dlopen):
@@ -285,7 +284,7 @@ class TestQmpCallback(unittest.TestCase):
     The compat layer only marshals: it decodes command/args, forwards to the
     bound Qmp plugin's dispatch(), and encodes the result. Registration and the
     name->handler map live in the Qmp plugin (see TestQmpRegistry). The
-    end-to-end wiring (qemu's qmp_dispatch -> weak penguin_handle_qmp -> CFFI
+    end-to-end wiring (qemu's qmp_dispatch -> weak panda_handle_qmp -> CFFI
     trampoline -> plugin) is exercised by tests/integration/qmp_hook/.
     """
 
@@ -301,10 +300,10 @@ class TestQmpCallback(unittest.TestCase):
 
     def _fake_lib(self):
         lib = MagicMock()
-        lib.set_kvm_penguin_hypercall_callback = MagicMock()
-        lib.set_penguin_guest_hypercall_callback = MagicMock()
-        lib.set_kvm_penguin_after_guest_init_callback = MagicMock()
-        lib.set_penguin_qmp_callback = MagicMock()
+        lib.panda_set_kvm_hypercall_callback = MagicMock()
+        lib.panda_set_guest_hypercall_callback = MagicMock()
+        lib.panda_set_kvm_after_guest_init_callback = MagicMock()
+        lib.panda_set_qmp_callback = MagicMock()
         return lib
 
     def _make_qemu(self, mock_dlopen):
@@ -339,7 +338,7 @@ class TestQmpCallback(unittest.TestCase):
         qmp = Qmp()
         qemu.install_qmp_dispatch(qmp)
         self.assertIs(qemu._bound_qmp_plugin, qmp)
-        self.assertTrue(qemu.lib.set_penguin_qmp_callback.called)
+        self.assertTrue(qemu.lib.panda_set_qmp_callback.called)
 
     @patch.object(cffi.FFI, "dlopen")
     def test_bind_without_commands_does_not_install(self, mock_dlopen):
@@ -349,7 +348,7 @@ class TestQmpCallback(unittest.TestCase):
         qmp = Qmp()
         qmp.bind_qemu_compat(qemu)
         self.assertIn(qemu, qmp.qemu_compats)
-        self.assertFalse(qemu.lib.set_penguin_qmp_callback.called)
+        self.assertFalse(qemu.lib.panda_set_qmp_callback.called)
         self.assertIsNone(qemu._bound_qmp_plugin)
 
     @patch.object(cffi.FFI, "dlopen")
@@ -357,16 +356,16 @@ class TestQmpCallback(unittest.TestCase):
         qemu = self._make_qemu(mock_dlopen)
         qmp = Qmp()
         qmp.bind_qemu_compat(qemu)
-        self.assertFalse(qemu.lib.set_penguin_qmp_callback.called)
+        self.assertFalse(qemu.lib.panda_set_qmp_callback.called)
 
         qmp.command("cmd-a")(lambda args: 1)
-        self.assertTrue(qemu.lib.set_penguin_qmp_callback.called)
+        self.assertTrue(qemu.lib.panda_set_qmp_callback.called)
         self.assertIs(qemu._bound_qmp_plugin, qmp)
 
         # A second command must not re-install (idempotent).
-        qemu.lib.set_penguin_qmp_callback.reset_mock()
+        qemu.lib.panda_set_qmp_callback.reset_mock()
         qmp.command("cmd-b")(lambda args: 2)
-        self.assertFalse(qemu.lib.set_penguin_qmp_callback.called)
+        self.assertFalse(qemu.lib.panda_set_qmp_callback.called)
 
     @patch.object(cffi.FFI, "dlopen")
     def test_no_handler_declines(self, mock_dlopen):
@@ -558,10 +557,10 @@ class TestQmpEmitEvent(unittest.TestCase):
 
     def _make_qemu(self, mock_dlopen):
         lib = MagicMock()
-        lib.set_kvm_penguin_hypercall_callback = MagicMock()
-        lib.set_penguin_guest_hypercall_callback = MagicMock()
-        lib.set_kvm_penguin_after_guest_init_callback = MagicMock()
-        lib.set_penguin_qmp_callback = MagicMock()
+        lib.panda_set_kvm_hypercall_callback = MagicMock()
+        lib.panda_set_guest_hypercall_callback = MagicMock()
+        lib.panda_set_kvm_after_guest_init_callback = MagicMock()
+        lib.panda_set_qmp_callback = MagicMock()
         self.emitted = []
 
         def fake_emit(name_ptr, data_ptr):
@@ -572,7 +571,7 @@ class TestQmpEmitEvent(unittest.TestCase):
                 ffi_mod.string(data_ptr).decode(),
             ))
 
-        lib.penguin_qmp_emit_event = fake_emit
+        lib.panda_qmp_emit_event = fake_emit
         mock_dlopen.return_value = lib
         qemu = KVMQemu(str(self.lib_path), "x86_64", header_path=str(self.header_path))
         global ffi_mod
@@ -649,7 +648,7 @@ class TestQmpEmitEvent(unittest.TestCase):
         # around it.
         qemu = self._make_qemu(mock_dlopen)
         captured = []
-        qemu.lib.penguin_qmp_emit_event = lambda *a, **kw: captured.append(
+        qemu.lib.panda_qmp_emit_event = lambda *a, **kw: captured.append(
             (len(a), len(kw)))
         qemu.emit_qmp_event("ev", {"a": 1})
         self.assertEqual(captured, [(2, 0)])
@@ -692,7 +691,7 @@ class TestQmpEmitEvent(unittest.TestCase):
         qmp.bind_qemu_compat(qemu)
         self.assertEqual(qmp.handlers, {})
         qmp.emit_event("ev")
-        self.assertFalse(qemu.lib.set_penguin_qmp_callback.called)
+        self.assertFalse(qemu.lib.panda_set_qmp_callback.called)
 
     def test_plugin_emit_event_without_compat_is_a_no_op(self):
         # QemuCompat._active_instances is class-level and never pruned, so a
@@ -731,6 +730,27 @@ class TestQmpEmitEvent(unittest.TestCase):
         qmp = Qmp()
         with self.assertRaises(TypeError):
             qmp.emit_event("bad", {"sock": object()})
+
+
+class TestEngineLibraryNames(unittest.TestCase):
+    """The engine's libraries are named by QEMU target, not penguin's arch."""
+
+    def test_arch_maps_to_target_library(self):
+        cases = {
+            "armel": "arm", "aarch64": "aarch64", "mipsel": "mipsel",
+            "mipseb": "mips", "mips64el": "mips64el", "mips64eb": "mips64",
+            "powerpc64": "ppc64", "powerpc64le": "ppc64", "riscv64": "riscv64",
+            "loongarch64": "loongarch64", "x86_64": "x86_64", "intel64": "x86_64",
+        }
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(qemu_compat, "QEMU_INSTALL_LIB_DIR", Path(tmp)), \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PENGUIN_QEMU_LIB", None)
+            for target in set(cases.values()):
+                (Path(tmp) / f"libqemu-system-{target}.so").write_text("")
+            for arch, target in cases.items():
+                lib, _ = resolve_qemu_paths("system", arch)
+                self.assertEqual(lib.name, f"libqemu-system-{target}.so", arch)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ The `rehosting/penguin` image is built from a **Nix flake** (`flake.nix` at the
 repo root). There is no Dockerfile — the flake is the sole build path.
 
 The flake produces a reproducible image: every dependency (the Python
-environment, the PANDA-QEMU fork, `/igloo_static`, the firmware-extraction
+environment, the panda-ng engine, `/igloo_static`, the firmware-extraction
 stack, clang-20) is pinned by `flake.lock`, so two builds of the same commit
 yield the same closure. It replaces what the old multi-stage Dockerfile did
 with `apt` + `pip` + release downloads.
@@ -14,7 +14,7 @@ with `apt` + `pip` + release downloads.
 - **Nix** with flakes enabled (`experimental-features = nix-command flakes`).
 - The flake declares the shared **Cachix** substituter
   (`rehosting-tools.cachix.org`) in its `nixConfig`, so a first build pulls the
-  heavy artifacts (cross toolchains, the qemu fork) from the cache instead of
+  heavy artifacts (cross toolchains, the emulator) from the cache instead of
   compiling them. Accept it when prompted, or pass
   `--accept-flake-config`.
 
@@ -95,7 +95,7 @@ Built for both `x86_64-linux` and `aarch64-linux`. Build any with
 | `pythonEnv` *(default)* | the interpreter the image runs: penguin + all runtime deps |
 | `penguin` | the penguin Python package alone |
 | `pengutils` | the `pengutils` helper package |
-| `penguinQemu` | the PANDA-QEMU fork staged as the `/usr/local` overlay |
+| `penguinQemu` | panda-ng's engine, linked under `/usr/local` |
 | `iglooStatic` | the assembled `/igloo_static` tree (kernels, driver, guest utils) |
 | `nativeHelpersTree` | the cross-built guest native helpers, `out/<arch>/<bin>` |
 | `muslHeaders` | per-arch musl headers for the drop-in sysroots |
@@ -108,33 +108,36 @@ Inspect without building the whole image, e.g. `nix build .#iglooStatic` then
 
 ### The qemu seam
 
-The PANDA-QEMU fork is the one input most likely to change. It is consumed as
-**its own flake**, pinned by release tag:
+The emulator is [panda-ng](https://github.com/panda-re/panda-ng)'s engine: QEMU
+plus the embedding API penguin drives through `pyplugins/compat/qemu_compat.py`
+(guest hypercalls, register access, snapshots, the MMIO aperture, QMP commands
+and events). It is consumed as **its own flake**, and flake.lock pins the
+revision:
 
 ```nix
-inputs.penguin-qemu.url = "github:rehosting/qemu/v0.0.12";
+inputs.panda-ng.url = "github:panda-re/panda-ng";
 ```
 
-We use the flake's `penguin-qemu` *package* output (not a `fetchurl` of the
-release tarball): the Nix-built `libqemu-system-*.so` / `qemu-img` carry
-`/nix/store` rpaths, so consuming the package drags its runtime closure
-(glibc, pixman, libfdt, glib, slirp) into the image — a plain tarball would
-leave those dangling. It also ships CFFI env modules built against this flake's
-CPython (3.13), so they match penguin's interpreter.
+We use the flake's `engine-embed` *package* output (the engine without the
+programs and headers an embedding host doesn't use). Its `libqemu-system-*.so` and
+`qemu-img` carry `/nix/store` rpaths, so consuming the package brings its
+runtime closure (glibc, pixman, libfdt, glib, slirp) into the image. It follows
+our nixpkgs, so the closures are shared. `nix/mk-penguin-qemu.nix` links the
+parts penguin uses under `/usr/local` (`lib/libqemu-{system,kvm}-*.so`,
+`bin/qemu-img`, `share/qemu`).
 
-**To move to a new qemu release** (after it is tagged and released):
+The libraries are named by **QEMU target**, not by penguin's arch name:
+`armel` runs `libqemu-system-arm.so`, `mipseb` `libqemu-system-mips.so`,
+`mips64eb` `libqemu-system-mips64.so`, and both `powerpc64` and `powerpc64le`
+`libqemu-system-ppc64.so` (`_ENGINE_TARGETS` in `qemu_compat.py`). KVM uses
+`libqemu-kvm-x86_64.so`.
+
+**To move to a new engine revision:**
 
 ```sh
-# edit flake.nix: inputs.penguin-qemu.url = "github:rehosting/qemu/vX.Y.Z";
-nix flake update penguin-qemu --accept-flake-config
+nix flake update panda-ng --accept-flake-config
 nix build .#dockerImage --accept-flake-config   # re-validate
 ```
-
-The qemu fork's `build.sh` controls which system targets ship via
-`PENGUIN_SYSTEM_ARCHES`. The library name must match what penguin's
-`arch_registry` resolves — e.g. the x86_64 guest needs
-`libqemu-system-x86_64.so` (shipped from qemu **v0.0.12**; earlier releases
-only had the `intel64` alias).
 
 ### Guest native helpers — dynamic vs. static
 
@@ -270,7 +273,7 @@ nix flake update <input> --accept-flake-config   # relock one after editing its 
 nix flake update --accept-flake-config            # relock all
 ```
 
-Inputs include `penguin-qemu`, `kernels`, `igloo-driver`, `penguin-tools`, the
+Inputs include `panda-ng`, `kernels`, `igloo-driver`, `penguin-tools`, the
 guest tools (`console`, `busybox`, `guesthopper`, `vpnguin`, `libnvram`),
 `musl-src`, `ltrace-src`, `vhost-device`, and `fw2tar` (whose closure supplies
 the firmware-extraction stack). Re-run `nix build .#dockerImage` after any bump.
@@ -281,7 +284,7 @@ The old Dockerfile let you drop a prebuilt artifact into `local_packages/` to
 override a pinned dependency. For anything that lands under `/igloo_static`
 (guest tools, kernels, the driver), the successor is **`./penguin --dev-static
 <dist>`** — a run-time overlay, no image rebuild (see the Development loop
-below). For inputs baked elsewhere in the image (the qemu fork, the debug-tool
+below). For inputs baked elsewhere in the image (the engine, the debug-tool
 closures), point the flake input at your checkout and rebuild:
 
 ```sh
@@ -289,7 +292,7 @@ closures), point the flake input at your checkout and rebuild:
 ./nix-dev.sh override vpnguin ../vpnguin
 
 # Or the raw form, for a plain build:
-nix build .#dockerImage --override-input penguin-qemu path:/abs/path/to/qemu --accept-flake-config
+nix build .#dockerImage --override-input panda-ng path:/abs/path/to/panda-ng --accept-flake-config
 ```
 
 For a permanent change, edit the input's `url` in `flake.nix` and
@@ -303,7 +306,7 @@ The image is an immutable `python3.withPackages` env (no pip, read-only
 - **`nix develop`** — the host-side fast lane. Drops into `pythonEnv` with
   `src/`, `pengutils/`, and `pyplugins/` on `PYTHONPATH`, so `import penguin`
   resolves to the worktree. For host-side plugin logic, `tests/unit/`,
-  `gen_docs`, and linting — no container, no boot. (Not emulation: PANDA-QEMU
+  `gen_docs`, and linting — no container, no boot. (Not emulation: the engine
   and `/igloo_static` only exist in the image.)
 - **`./penguin --dev run ...`** — iterate on `src/`/`pengutils/`/`pyplugins/`
   against a real guest boot without a rebuild: bind-mounts `src/`→`/pkg`,

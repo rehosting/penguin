@@ -1,6 +1,6 @@
 # Guest-boot integration fixtures (`tests/integration/`)
 
-These directories boot a real guest under PANDA-QEMU (per arch) and assert on
+These directories boot a real guest under panda-ng's engine (per arch) and assert on
 what the run produces. They are the slow integration gate — run in CI by the
 `run_tests` (per-arch matrix) and `run_compose` jobs of
 `.github/workflows/build.yaml`. The fast, host-side unit suite lives in

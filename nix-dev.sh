@@ -43,7 +43,7 @@ fi
 # nixpkgs is pinned by commit (deliberately, to match penguin-tools' pin so the
 # two flakes share a closure) -- excluded from bump, bump it by hand.
 declare -A REPO SHAPE
-REPO[penguin-qemu]=rehosting/qemu;          SHAPE[penguin-qemu]=flake
+REPO[panda-ng]=panda-re/panda-ng;           SHAPE[panda-ng]=flake
 REPO[console]=rehosting/console;            SHAPE[console]=flake
 REPO[guesthopper]=rehosting/guesthopper;    SHAPE[guesthopper]=flake
 REPO[vpnguin]=rehosting/vpnguin;            SHAPE[vpnguin]=flake
@@ -54,7 +54,7 @@ REPO[igloo-driver]=rehosting/igloo_driver;  SHAPE[igloo-driver]=tarball
 REPO[penguin-tools]=rehosting/penguin-tools; SHAPE[penguin-tools]=tarball
 REPO[fw2tar]=rehosting/fw2tar;              SHAPE[fw2tar]=flake
 
-BUMPABLE="penguin-qemu console busybox guesthopper vpnguin libnvram kernels igloo-driver penguin-tools fw2tar"
+BUMPABLE="panda-ng console busybox guesthopper vpnguin libnvram kernels igloo-driver penguin-tools fw2tar"
 
 locked_rev() { # <input> -> the revision flake.lock currently pins
   python3 - "$LOCK" "$1" <<'EOF'
@@ -163,7 +163,7 @@ cmd_override() {
   [ -n "$name" ] && [ -n "$path" ] || die "usage: nix-dev.sh override <input> <path-to-local-checkout>"
   [ -d "$path" ] || die "no such directory: $path"
   path=$(cd "$path" && pwd)
-  [ -e "$path/flake.nix" ] || die "$path has no flake.nix (override needs a flake input, e.g. vpnguin/console/busybox/guesthopper/penguin-qemu)"
+  [ -e "$path/flake.nix" ] || die "$path has no flake.nix (override needs a flake input, e.g. vpnguin/console/busybox/guesthopper/panda-ng)"
   echo "Building the penguin image with $name taken from $path ..." >&2
   # Same stream-into-daemon path as `load`, hash-tagged so it can't shadow a
   # release image; the override applies to the whole build.

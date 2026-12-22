@@ -21,18 +21,18 @@
   # own); flake.lock records the narHash. These replace the Dockerfile
   # `get_release.sh` downloads (asset URLs: .../releases/download/v<ver>/<asset>).
 
-  # The PANDA-QEMU fork. THIS IS THE qemu SEAM: it's now the qemu repo's own
-  # flake (built from source), pinned by release tag. We consume the flake's
-  # `penguin-qemu` package output (not a fetchurl of the tarball): the Nix-built
-  # libqemu-system-*.so / qemu-img carry rpaths into /nix/store, so the package
-  # output drags its closure (glibc/pixman/libfdt/glib/slirp) into the image --
-  # a plain tarball would leave those dangling. It pins the same nixpkgs as us
-  # (follows), so the closure is shared, and ships CFFI env modules built
-  # against this flake's CPython (3.13) so they match penguin's interpreter.
+  # The emulator. THIS IS THE qemu SEAM: panda-ng's engine (QEMU plus the
+  # embedding API penguin drives through pyplugins/compat/qemu_compat.py),
+  # built from source by panda-ng's own flake. We consume its `engine-embed`
+  # package (the engine without the programs and headers a host doesn't use):
+  # libqemu-system-<target>.so (and libqemu-kvm-x86_64.so), qemu-img and the
+  # firmware under share/qemu. Its ELF files carry /nix/store rpaths, so the
+  # engine's runtime closure comes into the image with it. It pins the same
+  # nixpkgs as us (follows), so the closure is shared.
   # NOTE: bumping this is behaviour-changing (emulator). flake.lock holds the
   # revision; move it deliberately, never as part of a bulk update.
-  inputs.penguin-qemu = {
-    url = "github:rehosting/qemu";
+  inputs.panda-ng = {
+    url = "github:panda-re/panda-ng";
     inputs.nixpkgs.follows = "nixpkgs";
   };
   # The IGLOO kernels. THIS IS THE kernel SEAM, and unlike the other prebuilt
@@ -44,7 +44,7 @@
   # payload as a .tar.gz) so we do not pack ~335 MB of archive only to unpack it.
   #
   # Why a flake here when `penguin-tools` and `igloo-driver` stay tarballs: the
-  # reason is NOT penguin-qemu's (no /nix/store rpaths to keep alive -- kernel
+  # reason is NOT panda-ng's (no /nix/store rpaths to keep alive -- kernel
   # images are raw and `perf.<target>` is statically linked). It is that the
   # tarball pin cannot express *which compiler built these kernels*. The Docker
   # builder fetched its toolchains with unversioned `wget musl.cc/*-cross.tgz`,
@@ -56,7 +56,7 @@
   # would silently rebuild every kernel against a different compiler than the one
   # its lockfile was tested with, and lose the Cachix hits. These artifacts link
   # against nothing of ours, so a shared closure buys us nothing here -- the
-  # opposite of the penguin-qemu case.
+  # opposite of the panda-ng case.
   # A REAL release tag, not a prerelease: v4.0.1 is the first linux_builder
   # release cut by its nix path, and the first whose kernels are every one of
   # them boot-tested. An immutable ref either way, so CI tests a fixed tree.
@@ -208,7 +208,7 @@
     {
       self,
       nixpkgs,
-      penguin-qemu,
+      panda-ng,
       linux-builder,
       igloo-driver,
       penguin-tools,
@@ -403,13 +403,14 @@
           };
 
           # ---- The qemu seam + /igloo_static --------------------------------
-          # The qemu flake's `penguin-qemu` output is the unpacked tree
-          # (bin/include/lib/share) -- same layout the prebuilt tarball had, so
-          # mk-penguin-qemu.nix stages it identically; its store-path rpaths pull
-          # the qemu runtime closure into the image.
+          # panda-ng's engine for embedders (engine-embed: the target
+          # libraries, qemu-img and the firmware, ~315 MiB), linked under
+          # /usr/local where penguin looks for it (mk-penguin-qemu.nix). The
+          # links' targets bring its store path and runtime closure into the
+          # image.
           penguinQemu = import ./nix/mk-penguin-qemu.nix {
             inherit pkgs;
-            src = penguin-qemu.packages.${system}.penguin-qemu;
+            engine = panda-ng.packages.${system}.engine-embed;
           };
 
           muslHeaders = import ./nix/mk-musl-headers.nix {
@@ -489,8 +490,7 @@
           };
 
           # The interpreter the image runs: the shared runtime deps plus penguin
-          # itself. cffi (in penguinRuntimeDeps) also backs the qemu fork's CFFI
-          # API-mode env modules (_penguin_qemu_env_*.so import _cffi_backend).
+          # itself.
           pythonEnv = py.withPackages (_ps: penguinRuntimeDeps ++ [ penguin ]);
 
           # The same interpreter plus the test runner, for checks.unit-tests.
@@ -704,7 +704,7 @@
       # Python interpreter (all runtime deps + the penguin/pengutils/pyplugins
       # packages) with the *live worktree* sources layered on top via PYTHONPATH
       # so edits take effect without a rebuild. This is for host tooling --
-      # imports, linting, gen_docs, config schema -- NOT emulation (PANDA-QEMU,
+      # imports, linting, gen_docs, config schema -- NOT emulation (the engine,
       # igloo_static and the guest tools only run inside the image).
       #
       # The shellHook re-prepends the interpreter to PATH *after* rc files run,

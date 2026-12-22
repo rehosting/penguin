@@ -58,9 +58,9 @@ class ArchSpec:
     # MIPS kernels use COMMAND_LINE_SIZE=4096 (upstream since v3.7), and our QEMU
     # malta board passes a cmdline that large (hw/mips/malta.c ENVP_ENTRY_SIZE is
     # bumped from the stock 256 to 0xfdc0). NOTE: that malta bump must be present
-    # in the running qemu (rehosting/qemu release pinned by the Dockerfile's
-    # QEMU_VERSION) for MIPS to actually receive >256B; the old prom slot
-    # truncated at 256 before the kernel ever saw the tail.
+    # in the running engine (the panda-ng revision in flake.lock) for MIPS to
+    # actually receive >256B; the stock prom slot truncates at 256 before the
+    # kernel ever sees the tail.
     # TODO(env-off-cmdline slice 1): derive this from each shipped kernel's
     # config/ISF instead of hardcoding, so it tracks the kernels we actually ship.
     command_line_size: int = 4096

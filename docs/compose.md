@@ -2,7 +2,7 @@
 
 `penguin compose` runs multiple firmware guests in parallel and wires them
 together over a shared L2 broadcast domain. Each device runs as its own
-PANDA-QEMU guest with its own project config; the only thing compose adds is
+panda-ng guest with its own project config; the only thing compose adds is
 the virtual network glue.
 
 The networking backend is QEMU's `socket,mcast=...` netdev. No tap devices,

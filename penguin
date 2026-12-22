@@ -222,7 +222,7 @@ penguin_run() {
                 echo "                Each file in the fragment is bind-mounted read-only over its path in the image's"
                 echo "                /igloo_static -- no image rebuild. Repeatable; later fragments win on overlap."
                 echo "                Covers guest tools, kernels/ and igloo.ko (unpack the tarball under kernels/ in"
-                echo "                your fragment), guest-utils/, libnvram/. Does NOT cover the qemu fork."
+                echo "                your fragment), guest-utils/, libnvram/. Does NOT cover the engine."
                 echo "  --subnet: IP subnet to use. For example --subnet 192.168.0.0/24 would produce a network with firmware reachable at 192.168.0.2."
                 echo "            Default: automatically find next free /24 subnet in 192.168.x.x"
                 echo "            Set to 'none' to disable network creation."
@@ -1312,7 +1312,7 @@ penguin_run() {
         echo "  live (edit -> just re-run): src/ (incl. resources/), pengutils/, pyplugins/"
         echo "  NOT live: guest-side artifacts baked into the image. For /igloo_static contents"
         echo "    (kernels, igloo_driver, busybox/console/guesthopper/vpnguin/libnvram) overlay a"
-        echo "    built fragment with --dev-static <dist> -- no rebuild. The qemu fork still needs"
+        echo "    built fragment with --dev-static <dist> -- no rebuild. The engine still needs"
         echo "    ./penguin --build --override-input <input> path:/abs/checkout."
 
         # penguin opens penguin/version.txt at import; it is build-generated and
