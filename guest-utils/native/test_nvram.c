@@ -16,6 +16,7 @@ void print_usage(const char *progname) {
     printf("  set <key> <value>   Set key to the specified value\n");
     printf("  unset <key>         Remove the specified key\n");
     printf("  clear               Remove all keys\n");
+    printf("  reuse <key>         Set, get and unset key, all in this process\n");
     printf("  show                Show all NVRAM variables (if supported)\n");
     printf("  help                Show this help message\n");
     printf("\n");
@@ -99,6 +100,39 @@ int cmd_clear(int argc, char *argv[]) {
     return real_nvram_clear() ? 0 : 1;
 }
 
+// Several calls that take the NVRAM lock, in one process. If one of them doesn't
+// release it, the next one hangs.
+int cmd_reuse(int argc, char *argv[]) {
+    if (argc < 3) {
+        fprintf(stderr, "Error: reuse command requires a key\n");
+        return 1;
+    }
+
+    const char *key = argv[2];
+    char* (*real_nvram_get)(const char*) = dlsym(RTLD_DEFAULT, "nvram_get");
+    int (*real_nvram_set)(const char*, const char*) = dlsym(RTLD_DEFAULT, "nvram_set");
+    int (*real_nvram_unset)(const char*) = dlsym(RTLD_DEFAULT, "nvram_unset");
+    if (!real_nvram_get || !real_nvram_set || !real_nvram_unset) {
+        fprintf(stderr, "Error: nvram functions not available\n");
+        return 1;
+    }
+
+    const char *values[] = {"first", "second"};
+    for (int i = 0; i < 2; i++) {
+        if (!real_nvram_set(key, values[i])) {
+            fprintf(stderr, "Error: Failed to set %s\n", key);
+            return 1;
+        }
+        char *value = real_nvram_get(key);
+        if (!value || strcmp(value, values[i]) != 0) {
+            fprintf(stderr, "Error: %s is '%s', expected '%s'\n", key, value ? value : "", values[i]);
+            return 1;
+        }
+        free(value);
+    }
+    return real_nvram_unset(key) ? 0 : 1;
+}
+
 int cmd_show(int argc, char *argv[]) {
     printf("Show command not implemented (libnvram doesn't provide enumeration)\n");
     return 0;
@@ -120,6 +154,8 @@ int main(int argc, char *argv[]) {
         return cmd_unset(argc, argv);
     } else if (strcmp(command, "clear") == 0) {
         return cmd_clear(argc, argv);
+    } else if (strcmp(command, "reuse") == 0) {
+        return cmd_reuse(argc, argv);
     } else if (strcmp(command, "show") == 0) {
         return cmd_show(argc, argv);
     } else if (strcmp(command, "help") == 0 || strcmp(command, "--help") == 0 || strcmp(command, "-h") == 0) {

@@ -130,6 +130,10 @@ static_files:
       [ "$($BB cat /tmp/nvram_fifo)" = "from_fifo" ] || exit 1
       nvram_match test_1 "locked" || exit 1
 
+      # Every call above is a process of its own, and exiting releases the lock.
+      # A second call in one process hangs if the first one kept it.
+      $BB timeout 60 $test_nvram reuse test_reuse || { echo "ERROR: several calls in one process failed" >&2; exit 1; }
+
       $test_nvram clear || exit 1
       [ -z "$($BB ls $NVRAM)" ] || { echo "ERROR: keys left after clear" >&2; exit 1; }
       nvram_set test_after_clear "kept" || exit 1
