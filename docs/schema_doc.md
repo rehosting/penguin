@@ -268,7 +268,7 @@ file
 |__Type__|string|
 |__Default__|`boot`|
 
-Name of the internal VM snapshot to save and/or restore.
+Name of the VM snapshot to save. To restore one, name it in boot_from or with `penguin run --from-snapshot`.
 
 ```yaml
 boot
@@ -285,7 +285,7 @@ post_init
 |__Type__|`"readiness"` or `"manual"` or null|
 |__Default__|`null`|
 
-'readiness' saves once the guest reaches steady state; 'manual' arms the Snapshot plugin to save on request (via guest_cmd / hypercall). None disables saving.
+'readiness' saves when Penguin has finished setting up the guest, just before the firmware's init starts: a restore skips Penguin's boot time, not the firmware's. 'manual' saves on request, from the guest or the host; use it to save once a service is up. None disables saving. See docs/snapshots.md.
 
 ```yaml
 readiness
@@ -302,7 +302,7 @@ manual
 |__Type__|string or null|
 |__Default__|`null`|
 
-If set, restore this internal snapshot at startup (-loadvm).
+If set, restore this snapshot at startup, with the config it was saved with. Hooks and modelled files do not work in the restored run.
 
 ```yaml
 boot
