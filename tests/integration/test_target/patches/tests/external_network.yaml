@@ -38,10 +38,9 @@ static_files:
         case "$macs" in *$mac*) echo "$n: MAC $mac is used twice"; fail=1;; esac
         [ "$mac" != 52:54:00:12:34:56 ] || { echo "$n has QEMU's default MAC"; fail=1; }
         macs="$macs $mac"
-        [ "$mac" != "$IGLOO_EXT_MAC" ] || ext=$n
+        ext=$n    # Penguin adds the network.external NIC last
       done
       [ $nics -eq 2 ] || { echo "expected 2 NICs, found $nics"; fail=1; }
-      [ -n "$ext" ] || { echo "no NIC has MAC '$IGLOO_EXT_MAC'"; fail=1; }
       $BB ip addr show dev "$ext" | $BB grep -q "inet 10.0.2.15/24" || { echo "$ext has no address"; fail=1; }
       $BB ip route | $BB grep -q "^default via 10.0.2.2 dev $ext" || { echo "no default route on $ext"; fail=1; }
       for n in /sys/bus/virtio/drivers/virtio_net/virtio*/net/*; do

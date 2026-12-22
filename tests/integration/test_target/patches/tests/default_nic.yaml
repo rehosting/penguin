@@ -31,4 +31,6 @@ static_files:
       case "$pci" in */0000:00:01.0/*) ;; *) echo "eth0 is not in slot 1"; exit 1;; esac
       [ "$mac" != 52:54:00:12:34:56 ] || { echo "eth0 has QEMU's shared MAC"; exit 1; }
       $BB ip link set eth0 up
-      $BB udhcpc -i eth0 -n -q -s /bin/true
+      $BB udhcpc -i eth0 -n -q -s /bin/true; rc=$?
+      $BB ip link set eth0 down    # as it was; net_missing.sh checks it
+      exit $rc
