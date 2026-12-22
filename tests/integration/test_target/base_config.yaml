@@ -80,6 +80,7 @@ patches:
   - ./patches/tests/kprobes.yaml
   - ./patches/tests/kretprobe_maxactive.yaml
   - ./patches/tests/scripting.yaml
+  - ./patches/tests/trace_records.yaml
   - ./patches/tests/live_image.yaml
   - ./patches/tests/syscalls_logger.yaml
   - ./patches/tests/syscall_strfilter.yaml
