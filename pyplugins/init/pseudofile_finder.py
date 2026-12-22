@@ -160,8 +160,7 @@ class PseudofileFinder(InitPlugin):
     ]
 
     # Directories that we want to just ignore entirely - don't create any entries
-    # within these directories. IRQs and device-tree are related to the emulated CPU
-    # self and PID are related to the process itself and dynamically created.
+    # within these directories. IRQs and device-tree are related to the emulated CPU.
     #
     # The sys/fs/* and sys/kernel/* entries are real filesystem mounts (cgroup,
     # binfmt_misc, fuse, debugfs, ...), not sysctls. Modeling a *child* path
@@ -169,7 +168,7 @@ class PseudofileFinder(InitPlugin):
     # makes the guest register a ctl_table under a filesystem-backed node, which
     # panics register_sysctl() on older kernels (4.10). See penguin#830.
     PROC_IGNORE: list[str] = [
-        "irq", "self", "PID", "device-tree", "net", "vmcore",
+        "irq", "device-tree", "net", "vmcore",
         "sys/fs/binfmt_misc",
         "sys/fs/cgroup",
         "sys/fs/fuse",
@@ -190,6 +189,17 @@ class PseudofileFinder(InitPlugin):
         "sys/net/ipv6/neigh",
         "sys/net/mpls/conf",
     ]
+
+    # A process's directory: /proc/<pid>, /proc/self, or "PID" from usage text.
+    # The numbers are the names the kernel reads as a pid (name_to_int() in
+    # fs/proc): ASCII digits with no leading zero. Names that only start with a
+    # digit (/proc/100base) are ordinary files.
+    #
+    # Nothing in them is modeled automatically. The kernel provides most of the
+    # names itself, and a model there appears in every process, which is too much
+    # to do on a guess. A firmware's own per-process file can be added to the
+    # config by hand.
+    PROCESS_DIR = re.compile(r"self|PID|0|[1-9][0-9]*")
 
     # Char-device basenames that must never be modeled, and under which no child
     # path may be modeled. A scraped path like /dev/null/dev/ptmx/... is always
@@ -337,15 +347,14 @@ class PseudofileFinder(InitPlugin):
         """
         Whether a scraped /proc sub-path is worth modeling. Caps depth and
         component length to drop runaway/glued captures; mount-backed subtrees
-        are already dropped via PROC_IGNORE. Per-process directories
-        (/proc/1/ns/net) belong to the kernel, like the "self" and "PID"
-        entries in PROC_IGNORE.
+        are already dropped via PROC_IGNORE. Drops paths in a process's
+        directory (/proc/1/ns/net); see PROCESS_DIR.
         """
         sub = sub.strip("/")
         if not sub:
             return False
         parts = sub.split("/")
-        if parts[0].isdigit():
+        if self.PROCESS_DIR.fullmatch(parts[0]):
             return False
         if len(parts) > self.MAX_PSEUDO_DEPTH:
             return False
