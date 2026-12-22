@@ -181,19 +181,53 @@ device_b  running  12346  20100  17   lan(192.168.1.3) results/latest/device_b
 ```
 
 Columns are: device name, runner status, runner PID, per-device telnet port
-on the docker container, vsock CID for `guest_cmd`, attached networks with
+on the docker container, vsock CID for guest commands, attached networks with
 the assigned guest IP, and the device's output directory. When devices are
 running, the command also prints ready-to-paste telnet and
 `penguin utils guest-cmd` lines.
 
-If `core.core_shell` is enabled, each device exposes a root shell on its
+Both commands need the running session's container. On the host, run them in
+the directory that holds the session's `compose.yaml`; `penguin` then finds
+that container and runs them in it. If several sessions run there, or to
+run them from another directory, name the container:
+`penguin --name <container> utils list`. The container is named after the
+compose directory (without characters other than letters and digits) unless
+you gave `penguin compose` a `--name`.
+
+A session started with the one-step shortcut (`penguin compose <project>
+<project>`) cannot be found by its directory. There, use the
+`penguin --name ... guest --socket ... --shell` line that each device with a
+root shell logs when it starts; replace `--shell` with a command to run one.
+It works from any directory.
+
+### Run a command in a device
+
+```
+$ cd compose_projects/my_setup
+$ penguin utils guest-cmd device_a -- 'ps | grep httpd'
+$ penguin utils guest-cmd device_a cat /etc/passwd
+$ penguin utils guest-cmd device_a --shell
+```
+
+A single argument is a shell command line. Several arguments are one command
+and its arguments, passed on exactly as given. `--shell` opens an interactive
+shell. The exit status is that of the guest command. `--dir`, if you need it,
+goes before the device name. The device must have `core.guest_cmd` enabled,
+which the default root shell (`core.root_shell` over vsock) does by itself.
+
+For a single-device `penguin run`, use `penguin guest [<project>] <command>`
+in the same way.
+
+### Telnet
+
+If `core.root_shell` is enabled, each device exposes a root shell on its
 telnet port. From the docker host:
 
 ```
 telnet 192.168.0.2 20000
 ```
 
-or, from inside the penguin container:
+or, through the penguin container:
 
 ```
 docker exec -it <container-name> telnet localhost 20000

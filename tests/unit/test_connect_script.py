@@ -66,8 +66,9 @@ def test_root_shell_off_is_handled():
 
 
 def test_guest_cmd_hint_only_when_enabled():
-    assert "penguin guest_cmd" in _render(guest_cmd=True)
-    assert "penguin guest_cmd" not in _render(guest_cmd=False)
+    hint = "penguin --name ${CONTAINER:-<container>} guest "
+    assert hint in _render(guest_cmd=True)
+    assert hint not in _render(guest_cmd=False)
 
 
 # ---------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import click
+import copy
 import logging
 import os
 import shutil
@@ -26,6 +27,7 @@ from penguin.penguin_config import load_config
 from .plugin_manager import find_local_plugins
 from .utils import hash_image_inputs
 from .compose import run_compose, scaffold_compose
+from .guest_client import guest_cmd as _guest_cmd
 from .utils_cli import utils as _utils_group
 
 logger = getColoredLogger("penguin")
@@ -1162,40 +1164,6 @@ def _arg_specs_to_schema(arg_specs):
     return out
 
 
-@cli.command(context_settings=dict(
-    ignore_unknown_options=True,
-    allow_extra_args=True,
-))
-@click.argument("args", nargs=-1, type=click.UNPROCESSED)
-@click.pass_context
-def guest_cmd(ctx, args):
-    """
-    Execute a command inside a guest and capture stdout/stderr.
-
-    ARGS are passed as the command to the guest.
-    """
-    # NOTE: guest_cmd does NOT accept -v for the host script.
-    # We pass ctx.obj['VERBOSE'] (set by global flag) to startup checks.
-    _startup_checks(ctx.obj['VERBOSE'])
-
-    args = list(args)
-    if not any(a == "--socket" or a.startswith("--socket=") for a in args):
-        # guest_cmd.py's own discovery matches any "*vsocket*" file under /tmp and
-        # refuses on more than one -- but each run also has <uds_path>_<port>
-        # listeners beside its UDS (e.g. penguest_vsock's vsocket_49617). Pick
-        # the run's UDS by its exact name when that is unambiguous.
-        found = sorted(glob.glob("/tmp/*/vsocket"))
-        if len(found) == 1:
-            args = ["--socket", found[0]] + args
-    guest_cmd_args = ["python3", "/igloo_static/guesthopper/guest_cmd.py"] + args
-    result = subprocess.run(guest_cmd_args, capture_output=True, text=True, check=False)
-    if result.stdout:
-        sys.stdout.write(result.stdout)
-    if result.stderr:
-        sys.stderr.write(result.stderr)
-    sys.exit(result.returncode)
-
-
 @cli.command()
 @click.argument("project_dir", type=click.Path(exists=True))
 @click.option("-o", "--out", type=str, default=None, help="Output tar.gz file path. Defaults to <project_dir_name>.tar.gz")
@@ -1520,6 +1488,11 @@ def compose_shortcut(ctx, targets, output, force, timeout):
 
 
 cli.add_command(_utils_group)
+cli.add_command(_guest_cmd)  # "guest"
+for _alias in ("guest_cmd", "guest-cmd"):
+    _hidden = copy.copy(_guest_cmd)
+    _hidden.hidden = True
+    cli.add_command(_hidden, _alias)
 
 
 if __name__ == "__main__":

@@ -42,7 +42,9 @@ procedures, and records essential information for reproducibility and debugging.
 
 import logging
 import os
+import shlex
 import signal
+import socket
 import threading
 import time
 from penguin import Plugin, yaml, plugins, common
@@ -85,6 +87,18 @@ def shared_dir_and_core_dump_env(shared_dir, core_dumps):
             env["CORE_DUMP_PATTERN"] = cd["pattern"]
 
     return env, deprecated_implicit
+
+
+def guest_shell_command(uds_path) -> str:
+    """The command that opens a shell in this run's guest, for the host. It
+    names the container, so it works from any directory."""
+    # An unnamed container's hostname is its ID, which the engine also takes.
+    container = os.environ.get("CONTAINER_NAME") or socket.gethostname()
+    argv = ["penguin", "--name", container, "guest"]
+    # Set by compose, whose container has a guest per device.
+    if os.environ.get("PENGUIN_RUNTIME_METADATA") and uds_path:
+        argv += ["--socket", str(uds_path)]
+    return shlex.join(argv + ["--shell"])
 
 
 class Core(Plugin):
@@ -187,8 +201,9 @@ class Core(Plugin):
                     )
             else:
                 self.logger.info(
-                    "Root shell enabled over vsock (ttyS1 free); connect with "
-                    "results/<n>/connect.sh or 'penguin guest_cmd --shell'."
+                    "Root shell enabled over vsock (ttyS1 free); run connect.sh in this "
+                    "run's results directory, or: "
+                    f"{guest_shell_command(self.get_arg('uds_path'))}"
                 )
 
         if conf["core"].get("graphics", False):

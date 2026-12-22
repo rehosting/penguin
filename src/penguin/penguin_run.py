@@ -252,13 +252,13 @@ def _render_connect_script(container_name, telnet_port, root_shell, guest_cmd) -
 
     - no args  -> attach to the serial console.
     - ``connect.sh CMD...`` -> run CMD on the serial console and print its output
-      (marker-delimited capture; distinct from the vsock ``penguin guest_cmd``).
+      (marker-delimited capture; distinct from the vsock ``penguin guest``).
 
     Requires ``core.root_shell: true`` (there is no serial console otherwise).
     """
     guest_cmd_hint = (
         'echo "  For scripted commands without a serial shell: '
-        'penguin guest_cmd \\"<cmd>\\"" >&2'
+        'penguin --name ${CONTAINER:-<container>} guest \\"<cmd>\\"" >&2'
         if guest_cmd else ':'
     )
     tmpl = r'''#!/bin/sh

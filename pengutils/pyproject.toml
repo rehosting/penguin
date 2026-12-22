@@ -34,7 +34,7 @@ Homepage = "https://github.com/rehosting/penguin"
 [project.scripts]
 breakpoint = "pengutils.utils.cli_breakpoint:breakpoint_cli"
 pengutils = "pengutils.utils.cli_pengutils:main"
-guest_cmd = "pengutils.utils.cli_guest_cmd:guest_cmd"
+guest_cmd = "penguin.guest_client:guest_cmd"
 db = "pengutils.utils.cli_db:db_cli"
 plugins = "pengutils.utils.cli_plugins:plugins"
 snapshot = "pengutils.utils.cli_snapshot:snapshot_cli"

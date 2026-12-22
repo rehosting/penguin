@@ -178,6 +178,58 @@ penguin_stop_timeout() {
     echo "$t"
 }
 
+# `penguin guest [PROJECT] ARGS...`: run `penguin guest ARGS...` in the running
+# container of a project. $1 is the value of --name; the rest is the command
+# line. The container is the one named by --name, else that of PROJECT, else that
+# of the current directory. PROJECT is only looked for in the first place and is
+# the only argument left out: every other one belongs to the guest, even if it
+# is also a path on the host.
+guest_exec() {
+    local name="$1" root="" format='{{.Names}}'
+    shift 2
+    if [ -n "$name" ]; then
+        # `run` appends the CI suffix to --name; a full name already has it.
+        if [ -n "${PENGUIN_NAME_SUFFIX:-}" ] && ! "$ENGINE" inspect --type container "$name" >/dev/null 2>&1; then
+            name="${name}-${PENGUIN_NAME_SUFFIX}"
+        fi
+    else
+        if [ $# -gt 0 ] && { [ -f "$1/config.yaml" ] || [ -f "$1/compose.yaml" ]; }; then
+            root="$(realpath "$1")"
+            shift
+        elif [ $# -gt 0 ] && [ -f "$1" ] && [[ "$1" == *.yaml || "$1" == *.yml ]]; then
+            root="$(dirname "$(realpath "$1")")"
+            shift
+        else
+            root="$(realpath "$(pwd)")" || root=""
+        fi
+        # An empty label value would match every run on podman.
+        if [ -n "$root" ]; then
+            name=$("$ENGINE" ps --filter "label=penguin.root=$root" --filter "status=running" --format "$format")
+        fi
+        case "$name" in
+            "" | *$'\n'*)
+                if [ -z "$name" ]; then
+                    echo "${RED}ERROR:${RESET} no running penguin container found for ${root:-the current directory}." >&2
+                    name=$("$ENGINE" ps --filter "label=penguin.root" --filter "status=running" --format "$format")
+                else
+                    echo "${RED}ERROR:${RESET} several penguin containers are running for $root." >&2
+                fi
+                echo "Give the project (penguin guest PROJECT COMMAND...) or the container (penguin --name NAME guest COMMAND...)." >&2
+                if [ -n "$name" ]; then
+                    echo "Running:" $name >&2
+                fi
+                exit 1 ;;
+        esac
+    fi
+    # A terminal only if both ends are one: the engine refuses it for other
+    # input, and it would add carriage returns to captured output.
+    local tty="-i"
+    if [ -t 0 ] && [ -t 1 ]; then
+        tty="-it"
+    fi
+    exec "$ENGINE" exec "$tty" "$name" penguin guest ${1+"$@"}
+}
+
 penguin_run() {
     local cmd=()
     local maps=()
@@ -250,6 +302,10 @@ penguin_run() {
                 echo "       penguin.root label of the current directory. Idempotent. Use --name to target a specific container."
                 echo "       Containers started by the wrapper also get PENGUIN_STOP_TIMEOUT as their stop timeout, so a plain"
                 echo "       \`docker stop\` allows the same grace period."
+                echo ""
+                echo "  guest [PROJECT] COMMAND... (aka guest_cmd): Run a command in the running guest and exit with its status."
+                echo "       'guest [PROJECT] --shell' opens a shell. The run is found by --name, else by PROJECT (a project"
+                echo "       directory or its config file), else by the current directory. All other arguments go to the guest unchanged."
                 echo ""
                 echo "All other arguments will be passed through to the main PENGUIN command in the container."
                 echo "For example try:"
@@ -334,6 +390,11 @@ penguin_run() {
 
     # Resolve the container engine (docker/podman) before doing anything else.
     resolve_engine "$engine_override"
+
+    # First, so that no host path handling below touches the guest's arguments.
+    if [[ ${#cmd[@]} -gt 0 && ( "${cmd[0]}" == "guest" || "${cmd[0]}" == "guest_cmd" || "${cmd[0]}" == "guest-cmd" ) ]]; then
+        guest_exec "$container_name" "${cmd[@]}"
+    fi
 
     # Resolve the default image when --image was not given explicitly.
     # Precedence: --image > PENGUIN_IMAGE > .penguin-image (walked up) > built-in.
@@ -468,6 +529,8 @@ penguin_run() {
         cmd+=("/host_projects")
     fi
 
+    local compose_target_host="" # the compose target, if its path in cmd was replaced
+
     # Handle "compose init" and the legacy "compose <project> <project>"
     # shortcut. When args are device-project dirs, scaffold_compose writes to
     # <grandparent>/compose_projects/<timestamp>/, so we need the grandparent
@@ -545,6 +608,7 @@ penguin_run() {
             fi
             local _compose_parent=$(dirname "$_compose_dir")
             if [[ -f "$_compose_dir/compose.yaml" && "$(basename "$_compose_parent")" == "compose_projects" ]]; then
+                compose_target_host="$_target_real"
                 local _base=$(dirname "$_compose_parent")
                 local _guest_root="/host_$(basename "$_base")"
                 maps+=("$_base:$_guest_root")
@@ -575,7 +639,7 @@ penguin_run() {
 
     # Check for "--output" flag and create the specified directory if it doesn't exist
     for ((i=1; i<${#cmd[@]}; i++)); do
-        if [[ "${cmd[$i]}" == "--output" && $((i+1)) -lt ${#cmd[@]} ]]; then
+        if [[ "${cmd[$i]}" == "--output" && "${cmd[0]}" != "utils" && $((i+1)) -lt ${#cmd[@]} ]]; then
             output_dir="${cmd[$i+1]}"
             if [[ ! -d "$output_dir" ]]; then
                 mkdir -p "$output_dir"
@@ -661,6 +725,11 @@ penguin_run() {
         fi
     done
 
+    # The name, penguin.root label and /workspace below come from the host path.
+    if [ -n "$compose_target_host" ]; then
+        cmd[$compose_run_target_index]="$compose_target_host"
+    fi
+
     if $verbose;
     then
         echo "${BOLD}Mappings from host paths to guest paths: $RESET"
@@ -711,8 +780,8 @@ penguin_run() {
         fi
     fi
 
-    # If we have a name set, ensure it's available. We only really care about this for run/guest_cmd/shell (and maybe explore) action
-    if [[ ${#cmd[@]} -gt 1 && ( "${cmd[0]}" == "run" || "${cmd[0]}" == "compose" || "${cmd[0]}" == "guest_cmd" || "${cmd[0]}" == "guest-cmd" || "${cmd[0]}" == "shell" ) ]]; then
+    # If we have a name set, ensure it's available. We only really care about this for run/shell (and maybe explore) action
+    if [[ ${#cmd[@]} -gt 1 && ( "${cmd[0]}" == "run" || "${cmd[0]}" == "compose" || "${cmd[0]}" == "shell" ) ]]; then
         if [ -z "$container_name" ]; then
             # No name set - try to grab it - find last argument with host path and use that
             for ((i=${#cmd[@]}-1; i>0; i--)); do
@@ -760,7 +829,7 @@ penguin_run() {
             container_name="${container_name}-${PENGUIN_NAME_SUFFIX}"
         fi
 
-        if [[ -n "$container_name" && "${cmd[0]}" != "guest_cmd" && "${cmd[0]}" != "guest-cmd" && "${cmd[0]}" != "shell" ]]; then
+        if [[ -n "$container_name" && "${cmd[0]}" != "shell" ]]; then
             if "$ENGINE" inspect --type container "$container_name" >/dev/null 2>&1; then
                 if $replace; then
                     # --replace: reclaim a leaked/stale container with this name
@@ -783,24 +852,6 @@ penguin_run() {
         fi
     fi
 
-    # If we are running a command in the guest, we want to docker exec then bail
-    if [[ ${#cmd[@]} -gt 1 && ( "${cmd[0]}" == "guest_cmd" || "${cmd[0]}" == "guest-cmd" ) ]]; then
-        # Filter out any file/directory arguments that were used for container naming
-        guest_cmd_args=()
-        for ((i=1; i<${#cmd[@]}; i++)); do
-            if [[ ! -e "${cmd[$i]}" ]]; then
-                guest_cmd_args+=("${cmd[$i]}")
-            fi
-        done
-
-        docker_cmd=("$ENGINE" "exec" "-it" "${container_name}" "python3" "/igloo_static/guesthopper/guest_cmd.py")
-        if [[ ${#guest_cmd_args[@]} -gt 0 ]]; then
-            docker_cmd+=("${guest_cmd_args[@]}")
-        fi
-        "${docker_cmd[@]}"
-        exit $?
-    fi
-
     # Compose utilities are most useful in the already-running compose container:
     # that is the only namespace where /proc and localhost telnet ports describe
     # the live guests. If exactly one container is active for cwd, exec into it.
@@ -808,6 +859,9 @@ penguin_run() {
         local target_path="$(realpath "$(pwd)")"
         local matches
         matches=$("$ENGINE" ps --filter "label=penguin.root=$target_path" --filter "status=running" --format "{{.ID}}|{{.Names}}|{{.CreatedAt}}")
+        if [ -n "$container_name" ]; then
+            matches=$("$ENGINE" ps --filter "name=^${container_name}\$" --filter "status=running" --format "{{.ID}}|{{.Names}}|{{.CreatedAt}}")
+        fi
 
         local match_count=0
         if [ -n "$matches" ]; then
@@ -818,6 +872,11 @@ penguin_run() {
             container_name=$(echo "$matches" | cut -d'|' -f2)
             local -a exec_cmd=("${cmd[@]}")
             for ((i=1; i<${#exec_cmd[@]}; i++)); do
+                # What follows guest-cmd is for the guest, except the value of
+                # its --dir, which comes first.
+                if [[ "${cmd[1]}" == "guest-cmd" && ( $i -ne 3 || "${cmd[2]}" != "--dir" ) ]]; then
+                    continue
+                fi
                 if [[ -e "${exec_cmd[$i]}" ]]; then
                     local real_arg_path="$(realpath "${exec_cmd[$i]}" 2>/dev/null)"
                     if [[ "$real_arg_path" == "$target_path"* ]]; then
@@ -832,7 +891,7 @@ penguin_run() {
                 fi
             done
             docker_cmd=("$ENGINE" "exec")
-            if [ -t 0 ]; then
+            if [ -t 0 ] && [ -t 1 ]; then
                 docker_cmd+=("-it")
             fi
             docker_cmd+=("-w" "/workspace" "${container_name}" "penguin")
@@ -1112,6 +1171,11 @@ penguin_run() {
             break
         fi
     done
+
+    # Not mounted under /host_<parent> as other projects are (see above).
+    if [ -n "$compose_target_host" ]; then
+        project_dir="/workspace"
+    fi
 
     # Default to current directory if running a workspace-scoped command with no path args.
     if [[ ${#cmd[@]} -gt 0 && -z "$host_workspace_dir" && ( "${cmd[0]}" == "shell" || "${cmd[0]}" == "utils" ) ]]; then
