@@ -717,7 +717,7 @@
         system:
         let
           pkgs = pkgsFor system;
-          inherit (self.packages.${system}) testPythonEnv;
+          inherit (self.packages.${system}) testPythonEnv penguinQemu;
           # Layout inside the extracted igloo_driver.tar.gz: <kver>/igloo.ko.<arch>.json.xz
           # (the tarball's single top-level dir is stripped by the nix fetcher).
           # Keep the kver/arch in sync with _ISF_KVER/_ISF_ARCH in
@@ -818,6 +818,9 @@
             {
               nativeBuildInputs = [ testPythonEnv ];
               PENGUIN_TEST_IGLOO_KO_ISF = iglooKoIsf;
+              # The QEMU build's compiled CPUArchState modules, exactly as the
+              # image ships them (test_qemu_env_modules.py loads each one).
+              PENGUIN_TEST_QEMU_ENV_DIR = "${penguinQemu}/usr/local/lib/penguin-qemu-env";
             }
             ''
               cp -r ${testTree}/. .
@@ -826,6 +829,8 @@
               # the whole point of wiring the flake input in is that they run.
               test -f "$PENGUIN_TEST_IGLOO_KO_ISF" \
                 || { echo "ISF missing: $PENGUIN_TEST_IGLOO_KO_ISF" >&2; exit 1; }
+              test -d "$PENGUIN_TEST_QEMU_ENV_DIR" \
+                || { echo "env modules missing: $PENGUIN_TEST_QEMU_ENV_DIR" >&2; exit 1; }
               mkdir -p "$out"
               python3 -m pytest tests/unit pengutils -q \
                 --junitxml="$out/unit-test-results.xml"

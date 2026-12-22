@@ -17,6 +17,27 @@ QEMU_INSTALL_LIB_DIR = Path("/usr/local/lib")
 QEMU_INSTALL_HEADER_DIR = Path("/usr/local/include/penguin-qemu-cffi")
 SHUTDOWN_CAUSE_HOST_QMP_QUIT = 2
 
+
+def check_env_ffi(ffi) -> None:
+    """
+    Resolve CPUArchState, and every type nested in it, in a compiled env
+    module. cffi compares its idea of a struct's layout with the C compiler's
+    only when the type is first used, so a module can import and still be
+    unusable. Raises (``ffi.error``) if a type does not resolve.
+    """
+    seen = set()
+    todo = [ffi.typeof("CPUArchState")]
+    while todo:
+        ctype = todo.pop()
+        while ctype.kind == "array":
+            ctype = ctype.item
+        if ctype.kind not in ("struct", "union") or ctype in seen:
+            continue
+        seen.add(ctype)
+        ffi.sizeof(ctype)
+        todo.extend(field.type for _, field in ctype.fields or ())
+
+
 MINIMAL_CDEF = """
 typedef _Bool bool;
 typedef uint64_t vaddr;
@@ -629,6 +650,7 @@ class QemuCompat:
         # support); fall back to the generated ABI-mode *_env.h header.
         self._env_cdef_loaded = False
         self._env_ffi = None
+        self._env_module_error = None
         self._cpu_state_size = None
         self._load_env_module()
         self._load_env_cdef()
@@ -1061,6 +1083,15 @@ class QemuCompat:
                 "Failed to import compiled env module %s (Python ABI "
                 "mismatch?): %s", module_path, exc)
             return
+        try:
+            check_env_ffi(module.ffi)
+        except Exception as exc:
+            # Leave the header in use. Reported by cpu_env(), so that runs
+            # that never look at CPUArchState are not told about it.
+            self._env_module_error = f"{module_path.name}: {exc}"
+            logger.debug("Compiled env module is unusable: %s",
+                         self._env_module_error)
+            return
         self._env_ffi = module.ffi
         logger.debug("Loaded compiled CPUArchState module %s", module_path)
 
@@ -1116,6 +1147,11 @@ class QemuCompat:
         generated alongside the QEMU library. Under KVM the CPU state is
         synchronized first so reads are fresh and writes stick; pass
         sync=False to skip that.
+
+        The fields come from the compiled env module. If that is missing or
+        unusable, the header's are used: the same layout, but without
+        bitfields and members of anonymous structs and unions (on Arm, for
+        example, cp15.sctlr_el and cp15.ttbr0_el).
         """
         if not self.env_supported:
             raise RuntimeError(
@@ -1123,7 +1159,15 @@ class QemuCompat:
                 f"module or generated qemu_cffi_{self.mode}_"
                 f"{self._requested_arch}_env.h was found alongside the "
                 "QEMU library"
+                + (f" (unusable: {self._env_module_error})"
+                   if self._env_module_error else "")
             )
+        if self._env_module_error is not None:
+            logger.warning(
+                "Compiled CPUArchState module is unusable; using the header, "
+                "which lacks bitfields and members of anonymous structs and "
+                "unions. %s", self._env_module_error)
+            self._env_module_error = None
         if cpu is None:
             cpu = self.get_cpu()
         if cpu is None or cpu == self.ffi.NULL:
