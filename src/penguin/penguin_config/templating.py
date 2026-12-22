@@ -15,6 +15,7 @@ Configs that contain no ``{{ }}``/``{% %}`` are returned untouched.
 """
 
 import jinja2
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 # First-pass placeholder for the late-bound kernel_version variable.
 # Printable but improbable: a literal control character here breaks the Sphinx
@@ -28,7 +29,10 @@ class TemplateError(Exception):
 
 
 def _env():
-    return jinja2.Environment(
+    # Sandboxed and immutable: a template reads the values in the context and
+    # can't change them or use Python attributes. Generated patches also carry
+    # text found in the firmware.
+    return ImmutableSandboxedEnvironment(
         undefined=jinja2.StrictUndefined,
         autoescape=False,
         keep_trailing_newline=True,
@@ -51,6 +55,9 @@ def _render_str(s, ctx, env, where):
         )
     except jinja2.TemplateSyntaxError as e:
         raise TemplateError(f"template syntax error in {where}: {e}")
+    except Exception as e:  # noqa: BLE001 - e.g. SecurityError, a bad operand
+        raise TemplateError(
+            f"cannot render template in {where}: {type(e).__name__}: {e}")
 
 
 def substitute(obj, ctx, env=None, where="config"):
