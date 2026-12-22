@@ -54,6 +54,11 @@ class PseudofileFinder(InitPlugin):
         "log", "initctl", "gpiochip0",
     ]
 
+    # Directories whose entries programs create at run time: POSIX shared memory,
+    # terminals and open files. A model there returns zeros in place of the
+    # program's own data.
+    DEV_IGNORE: list[str] = ["shm", "pts", "fd"]
+
     IGLOO_PROCFS: list[str] = [
         "buddyinfo",
         "cgroups",
@@ -408,7 +413,7 @@ class PseudofileFinder(InitPlugin):
 
         # Filter device files
         dev_files = self._filter_files(
-            extract_dir, dev_pattern, [], self.IGLOO_ADDED_DEVICES
+            extract_dir, dev_pattern, self.DEV_IGNORE, self.IGLOO_ADDED_DEVICES
         )
 
         # Filter proc files, applying PROC_IGNORE and known procfs entries
