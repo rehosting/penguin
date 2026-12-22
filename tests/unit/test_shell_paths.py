@@ -1,7 +1,6 @@
 """Project paths are passed to shell commands as one word, whatever they hold."""
 
 import re
-import shlex
 import shutil
 import tarfile
 
@@ -46,4 +45,4 @@ def test_filesystem_search(odd_dir, monkeypatch):
     monkeypatch.setattr(static_analyses, "check_output",
                         lambda cmd, **k: seen.append(cmd) or b"")
     static_analyses.FileSystemHelper.find_regex(re.compile("it's"), odd_dir)
-    assert shlex.split(seen[0])[-2:] == ["it's", str(odd_dir)]
+    assert list(seen[0])[-2:] == ["it's", str(odd_dir)]

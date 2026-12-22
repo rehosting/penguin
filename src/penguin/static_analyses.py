@@ -8,7 +8,6 @@ pyplugins/init/ (the analysis classes themselves live there).
 
 import os
 import re
-import shlex
 import stat
 
 from collections import Counter
@@ -47,15 +46,17 @@ class FileSystemHelper:
 
         try:
             # Get list of files containing matches
+            # Hidden files and .ignore files are part of the firmware too.
             file_list_output = check_output(
-                f"rg --files-with-matches -a {shlex.quote(pattern_str)} {shlex.quote(extract_path_str)}",
+                ["rg", "--files-with-matches", "--null", "-a", "--hidden",
+                 "--no-ignore", "-e", pattern_str, extract_path_str],
                 stderr=PIPE,
-                shell=True,
             )
 
             # Process each file with Python's regex to extract actual matches
             if file_list_output:
-                for filepath in file_list_output.decode().splitlines():
+                # rg's order varies between runs; names need not be UTF-8.
+                for filepath in sorted(os.fsdecode(file_list_output).split("\0")):
                     if not os.path.isfile(filepath) or os.path.islink(filepath):
                         continue
 
@@ -76,7 +77,7 @@ class FileSystemHelper:
                         results[match]["count"] += 1
                         results[match]["files"].add(filepath)
         except (SubprocessError, FileNotFoundError) as e:
-            if e.returncode == 1:
+            if getattr(e, "returncode", None) == 1:
                 return {}
             else:
                 logger.warning(f"Failed to run ripgrep: {e} - falling back to pure Python regex")
