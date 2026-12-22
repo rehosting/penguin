@@ -39,15 +39,25 @@ plugins:
         subkeys:
           nvram:
             test_after_clear: "kept"
+            test_foo: "set_again"
       nvram_removed_not_saved:
         type: file_not_contains
         file: ../../state/nvram_state.yaml
         string: "newkey"
+      # Config keys the guest removed, by unset or clear, must not come back on
+      # the next boot. test_foo is set again after the clear, so it isn't here.
+      nvram_removals_saved:
+        type: file_contains
+        file: ../../state/nvram_state.yaml
+        string: "removed:\n- test_1\n- test_last_boot\n- test_removed_last_boot\n- test_unset\n"
 nvram:
   test_1: 1
   test_foo: "foo"
   # nvram.state.yaml, the saved state this run starts from, has another value.
   test_last_boot: "from_config"
+  # nvram.state.yaml says an earlier boot removed this one.
+  test_removed_last_boot: "from_config"
+  test_unset: "from_config"
 lib_inject:
   aliases:
     nvram_get: libinject_nvram_get
@@ -91,6 +101,12 @@ static_files:
 
       # A value saved by an earlier boot wins over config.yaml's.
       nvram_match test_last_boot "set_by_firmware" || exit 1
+
+      # So does a removal.
+      [ ! -e /igloo/libnvram_tmpfs/test_removed_last_boot ] || { echo "ERROR: removed key came back" >&2; exit 1; }
+
+      nvram_match test_unset "from_config" || exit 1
+      $test_nvram unset test_unset || exit 1
 
       # A missing key reads as empty.
       nvram_match test_missing "" || exit 1
@@ -137,6 +153,7 @@ static_files:
       $test_nvram clear || exit 1
       [ -z "$($BB ls $NVRAM)" ] || { echo "ERROR: keys left after clear" >&2; exit 1; }
       nvram_set test_after_clear "kept" || exit 1
+      nvram_set test_foo "set_again" || exit 1
 
       echo "/tests/nvram.sh PASS"
       exit 0
