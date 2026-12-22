@@ -21,6 +21,10 @@ plugins:
           # New impact/suggest schema keys (rank-by-impact + model suggestion)
           -  "distinct_callers:"
           -  "suggest:"
+      pseudofile_missing+open_flags:
+        type: file_contains
+        file: pseudofiles_failures.yaml
+        string: "- create"
 
 static_files:
   /tests/pseudofile_missing.sh:
@@ -37,6 +41,14 @@ static_files:
               exit 1
           fi
       done
+
+      # Creating a file in a missing directory: the tracker records O_CREAT
+      if ! /igloo/utils/busybox touch /dev/missing_dir/created; then
+          echo "touch failed, as expected"
+      else
+          echo "Unexpected: created /dev/missing_dir/created"
+          exit 1
+      fi
 
       echo "tests pass"
       exit 0
