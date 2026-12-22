@@ -280,9 +280,27 @@ class ArchId(InitPlugin):
                     arch_counts["unknown"] += 1
                 else:
                     arch_counts[info.bits][info.arch] += 1
-                    if info.bits == 64 and path.endswith(".ko"):
+                    if info.bits == 64 and self._is_kernel_file(entry.rel):
                         module_counts64[info.arch] += 1
                     if (info.arm_cpu_arch or 0) >= ARM_CPU_ARCH_V8:
+                        armv8_32bit += 1
+
+        if arch_counts[32]["armel"] and 0 < arch_counts[64]["aarch64"] == module_counts64["aarch64"]:
+            # About to conclude that nothing in userland is 64-bit, so also
+            # look where _binary_filter doesn't: /init, /opt, /usr/libexec...
+            for entry in self.ctx.file_index.entries:
+                if (
+                    entry.is_file
+                    and not entry.is_symlink
+                    and not self._is_kernel_file(entry.rel)
+                    and not self._binary_filter(extracted_fs, entry.path)
+                ):
+                    info = self._elf_info(entry.path)
+                    if not info:
+                        continue
+                    if info.arch == "aarch64":
+                        arch_counts[64]["aarch64"] += 1
+                    elif (info.arm_cpu_arch or 0) >= ARM_CPU_ARCH_V8:
                         armv8_32bit += 1
 
         shell = self._shell_arch(extracted_fs)
@@ -390,6 +408,20 @@ class ArchId(InitPlugin):
                 continue
             return host if os.path.isfile(host) else None
         return None
+
+    @staticmethod
+    def _is_kernel_file(rel: str) -> bool:
+        """
+        Whether the ELF at guest path ``rel`` is for the vendor's kernel or a
+        coprocessor, not a program: a module, the vdso installed next to the
+        modules, a kernel image, or a firmware blob.
+        """
+        return (
+            rel.endswith(".ko")
+            or "/lib/modules/" in rel
+            or "/lib/firmware/" in rel
+            or os.path.basename(rel).startswith("vmlinux")
+        )
 
     @staticmethod
     def _binary_filter(fsbase: str, name: str) -> bool:

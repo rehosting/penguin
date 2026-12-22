@@ -311,3 +311,28 @@ def test_arm_attributes_after_an_unknown_tag_are_optional():
     # pyelftools raises on a tag it doesn't know; what came before still counts.
     info = arch_filter(ELFFile(io.BytesIO(arm_elf(10, [28, 1, 99, 3]))))   # Tag_ABI_VFP_args
     assert (info.arch, info.abi, info.arm_cpu_arch) == ("armel", "hard_float", 10)
+
+
+MODULES = {f"{k}.ko": v for k, v in many("lib/modules/5.4.1/m", 3, AARCH64).items()}
+
+
+@pytest.mark.parametrize("path", ["init", "opt/vendor/bin/daemon", "usr/libexec/helper"])
+def test_plugin_aarch64_program_outside_the_usual_directories(tmp_path, path):
+    # An armel guest could not run it.
+    files = {**many("bin/tool", 5, ARM32), **MODULES, path: AARCH64}
+    arch, _, _ = run_arch_id(tmp_path, files)
+    assert arch == "aarch64"
+
+
+def test_plugin_armv8_32bit_program_outside_the_usual_directories(tmp_path):
+    files = {**many("bin/tool", 5, ARM32), **MODULES, "opt/daemon": arm_elf(14)}
+    arch, _, _ = run_arch_id(tmp_path, files)
+    assert arch == "aarch64"
+
+
+def test_plugin_vendor_kernel_files_are_not_programs(tmp_path):
+    files = {**many("bin/tool", 5, ARM32), **MODULES,
+             "lib/modules/5.4.1/vdso/vdso.so": AARCH64,
+             "lib/firmware/dsp.elf": AARCH64, "boot/vmlinux-5.4.1": AARCH64}
+    arch, _, _ = run_arch_id(tmp_path, files)
+    assert arch == "armel"
