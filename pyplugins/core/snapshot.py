@@ -24,8 +24,11 @@ request instant:
 - ``when="now"``: capture immediately (used by the in-guest triggers, which are
   already at a hypercall boundary).
 
-The actual save/restore is always handed to ``KVMQemu.schedule_snapshot`` (a
-main-loop bottom half), so it is safe to request from a vCPU-thread callback.
+A save runs on QEMU's main loop with the VM stopped
+(``KVMQemu.schedule_stopped``), so it is safe to request from a vCPU-thread
+callback. :meth:`request_save` only schedules it; :meth:`wait` says how it went.
+A snapshot counts as saved, with its host state written and ``on_snapshot`` sent,
+only once QEMU has written all of it.
 
 Other plugins that hold host-side state (e.g. the VPN bridge) reconcile by
 subscribing to this plugin's ``on_snapshot`` / ``on_restore`` events.
@@ -33,12 +36,23 @@ subscribing to this plugin's ``on_snapshot`` / ``on_restore`` events.
 
 import json
 import os
+import threading
 from datetime import datetime
 from os.path import join
 
 import yaml
 
 from penguin import Plugin, plugins
+from penguin.snapshots import FAILED_FILE, SnapshotError, check_tag, host_state_path
+
+
+class _Save:
+    """One save request."""
+
+    def __init__(self, tag: str) -> None:
+        self.tag = tag
+        self.finished = threading.Event()
+        self.error = None
 
 
 class Snapshot(Plugin):
@@ -56,6 +70,7 @@ class Snapshot(Plugin):
         # there is no separate enable flag.
         self.enabled = (self.save_at is not None) or (self.boot_from is not None)
         self.saved = False
+        self._save = None
         # The single in-flight armed save (one safe-spot at a time), so we can
         # guard against a double-fire.
         self._pending = None
@@ -127,9 +142,15 @@ class Snapshot(Plugin):
         :param when: ``next_syscall`` | ``symbol`` | ``now``.
         :param proc: optional process-name filter for the boundary.
         :param symbol: required when ``when='symbol'``.
-        :return: True if the capture was scheduled/armed.
+        :return: True if the capture was scheduled/armed, which does not mean
+            that it will succeed: see :meth:`wait`.
         """
         tag = tag or self.tag
+        try:
+            check_tag(tag)
+        except SnapshotError as e:
+            self.logger.error("Not saving a snapshot: %s", e)
+            return False
         if when == "now":
             return self._do_save_now(tag)
         if when == "next_syscall":
@@ -141,6 +162,17 @@ class Snapshot(Plugin):
             return self._arm(tag, "symbol", proc, symbol)
         self.logger.error("Unknown snapshot 'when': %s", when)
         return False
+
+    def wait(self, timeout: float) -> str | None:
+        """Wait for the last scheduled save. Returns what went wrong, or None
+        if it succeeded. Not for the guest's or QEMU's own threads: the save
+        needs both."""
+        save = self._save
+        if save is None:
+            return "no save was scheduled"
+        if not save.finished.wait(timeout):
+            return f"still not finished after {timeout:.0f} s"
+        return save.error
 
     def request_restore(self, tag=None) -> bool:
         """Schedule a loadvm of ``tag`` into the running guest."""
@@ -205,54 +237,98 @@ class Snapshot(Plugin):
     # --- actions ------------------------------------------------------------
 
     def _do_save_now(self, tag: str) -> bool:
-        """Schedule a savevm of the running guest under ``tag`` immediately."""
-        self.logger.info("Scheduling snapshot save '%s'", tag)
-        ok = self.panda.schedule_snapshot(tag, load=False)
-        if ok:
-            self.saved = True
-            self._write_sidecar(tag)
-            self._save_host_state(tag)
-            self._dispatch_lifecycle("on_snapshot", tag)
-            plugins.publish(self, "on_snapshot", tag)
-            if self.stop_after_save:
-                # The save runs on the main loop; the shutdown request is
-                # honoured after the queued snapshot bottom-half completes.
-                self.logger.info("stop_after_save set; ending analysis")
-                self.panda.end_analysis()
-        return ok
+        """Schedule a save of the running guest under ``tag`` immediately."""
+        if self._save is not None and not self._save.finished.is_set():
+            self.logger.error("Not saving snapshot '%s': still saving '%s'", tag, self._save.tag)
+            return False
+        self.logger.info("Saving snapshot '%s'", tag)
+        save = self._save = _Save(tag)
+        try:
+            self.panda.schedule_stopped(lambda: self._write_snapshot(save),
+                                        lambda error: self._save_done(save, error))
+        except RuntimeError as e:
+            self._save_done(save, e)
+            return False
+        return True
+
+    def _write_snapshot(self, save: _Save) -> None:
+        """Save guest and host state. On the main loop, with the VM stopped."""
+        if save.finished.is_set():
+            return  # the run ended first, see uninit
+        tag = save.tag
+        states = self._collect_host_state()
+        if not self.panda.save_snapshot(tag):
+            raise SnapshotError("QEMU could not write it (its message is in the log above, "
+                                "or in qemu_stderr.txt)")
+        path = host_state_path(join(self.proj_dir, "qcows"), tag)
+        if states:
+            with open(path, "w") as f:
+                json.dump(states, f)
+        elif os.path.exists(path):
+            os.unlink(path)   # an older snapshot's
+        self._write_sidecar(tag)
+        self.logger.info("Saved snapshot '%s', with the state of %d plugin(s)", tag, len(states))
+
+    def _save_done(self, save: _Save, error) -> None:
+        if save.finished.is_set():
+            return
+        if error is not None:
+            self._save_failed(save, str(error) or type(error).__name__)
+            return
+        self.saved = True
+        save.finished.set()
+        self._dispatch_lifecycle("on_snapshot", save.tag)
+        plugins.publish(self, "on_snapshot", save.tag)
+        if self.stop_after_save:
+            self.logger.info("stop_after_save set; ending analysis")
+            self.panda.end_analysis()
+
+    def _save_failed(self, save: _Save, error: str) -> None:
+        save.error = error
+        save.finished.set()
+        self.logger.error("Snapshot '%s' was NOT saved: %s", save.tag, error)
+        if self.stop_after_save:
+            self._fail_run(f"snapshot '{save.tag}' was not saved: {error}")
+            self.panda.end_analysis()
+
+    def _fail_run(self, error: str) -> None:
+        os.makedirs(self.outdir, exist_ok=True)
+        with open(join(self.outdir, FAILED_FILE), "w") as f:
+            f.write(error + "\n")
+
+    def uninit(self) -> None:
+        if self._save is not None and not self._save.finished.is_set():
+            self._save_failed(self._save, "the run ended first")
+        elif self._pending and not self._pending["fired"]:
+            self.logger.error("Snapshot '%s' was NOT saved: the run ended before the guest "
+                              "got to the point to save at", self._pending["tag"])
+        if (self.stop_after_save and self.save_at and not self.boot_from and not self.saved
+                and (self._save is None or not self._save.error)):
+            error = "the run ended before a snapshot was saved"
+            self.logger.error("stop_after_save is set, but %s", error)
+            self._fail_run(error)
 
     # --- host-side state (output-dir carry + opt-in save/load_state) --------
-
-    def _host_sidecar_path(self, tag: str) -> str:
-        # Travels with the snapshot overlay (qcows/) rather than the per-run
-        # output dir, so a fresh cross-process restore run can find it.
-        return join(self.proj_dir, "qcows", f"snapshot_{tag}.host.json")
 
     def _iter_plugins(self):
         # plugins.plugins maps name -> instance for everything loaded.
         return list(getattr(self.plugins, "plugins", {}).values())
 
-    def _save_host_state(self, tag: str) -> None:
+    def _collect_host_state(self) -> dict:
         states = {}
         for p in self._iter_plugins():
             try:
                 data = p.save_state()
+                json.dumps(data)
             except Exception as e:
                 self.logger.warning("save_state failed for %s: %s", p.name, e)
                 continue
             if data is not None:
                 states[p.name] = data
-        if not states:
-            return
-        path = self._host_sidecar_path(tag)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
-            json.dump(states, f)
-        self.logger.info("Saved host-side state for %d plugin(s) to %s",
-                         len(states), path)
+        return states
 
     def _restore_host_state(self, tag: str) -> None:
-        path = self._host_sidecar_path(tag)
+        path = host_state_path(join(self.proj_dir, "qcows"), tag)
         if not os.path.isfile(path):
             self.logger.debug("No host sidecar for snapshot '%s'", tag)
             return

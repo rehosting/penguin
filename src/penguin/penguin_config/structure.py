@@ -220,7 +220,10 @@ class Snapshot(PartialModelMixin, BaseModel):
         Field(
             False,
             title="End the run after saving",
-            description="Shut the guest down immediately after the snapshot is saved.",
+            description=(
+                "Shut the guest down once the snapshot is saved. If it can't be "
+                "saved, the run ends too, and `penguin run` exits with status 1."
+            ),
             examples=[False, True],
         ),
     ]

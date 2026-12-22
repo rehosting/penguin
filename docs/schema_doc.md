@@ -315,7 +315,7 @@ boot
 |__Type__|boolean|
 |__Default__|`false`|
 
-Shut the guest down immediately after the snapshot is saved.
+Shut the guest down once the snapshot is saved. If it can't be saved, the run ends too, and `penguin run` exits with status 1.
 
 ```yaml
 false

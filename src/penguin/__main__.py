@@ -21,6 +21,7 @@ from .common import get_inits_from_proj
 from .gen_config import fakeroot_gen_config, fakeroot_refresh
 from .manager import GRACEFUL_STOP, PandaRunner, calculate_score, stop_exit_code
 from .run_summary import write_run_summary
+from . import snapshots
 from penguin.penguin_config import load_config
 
 from .plugin_manager import find_local_plugins
@@ -855,8 +856,15 @@ def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
             "Note messages referencing /host paths reflect automatically-mapped shared directories based on your command line arguments"
         )
 
-    return run_from_config(project_dir, config, output, timeout=timeout, verbose=ctx.obj['VERBOSE'],
-                           from_snapshot=from_snapshot, ignore_saved_config=ignore_saved_config)
+    snapshot_failed = os.path.join(output, snapshots.FAILED_FILE)
+    if os.path.exists(snapshot_failed):
+        os.unlink(snapshot_failed)   # from an earlier run into the same --output
+    end_reason = run_from_config(project_dir, config, output, timeout=timeout, verbose=ctx.obj['VERBOSE'],
+                                 from_snapshot=from_snapshot, ignore_saved_config=ignore_saved_config)
+    # With stop_after_save the snapshot is what the run was for.
+    if os.path.exists(snapshot_failed) and not _exit_status(end_reason):
+        raise click.ClickException(Path(snapshot_failed).read_text().strip())
+    return end_reason
 
 
 @cli.command()

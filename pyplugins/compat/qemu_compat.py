@@ -89,6 +89,21 @@ void penguin_qmp_emit_event(const char *name, const char *data_json);
 char *strdup(const char *s);
 """
 
+# QEMU functions behind schedule_stopped(), on top of Penguin's embedding
+# header. Error and AioContext stay opaque.
+_STOPPED_CDEF = {
+    "qemu_get_aio_context": "struct AioContext *qemu_get_aio_context(void);",
+    "aio_bh_schedule_oneshot_full": (
+        "void aio_bh_schedule_oneshot_full(struct AioContext *ctx, "
+        "void (*cb)(void *), void *opaque, const char *name);"
+    ),
+    "runstate_is_running": "bool runstate_is_running(void);",
+    "qmp_stop": "void qmp_stop(struct Error **errp);",
+    "qmp_cont": "void qmp_cont(struct Error **errp);",
+    "error_get_pretty": "const char *error_get_pretty(const struct Error *err);",
+    "error_free": "void error_free(struct Error *err);",
+}
+
 # Alternate spellings under which a QEMU build may have published its
 # library/header assets for the same architecture.
 _ARCH_FILE_ALIASES = {
@@ -562,6 +577,7 @@ class QemuCompat:
             if declaration not in cdef_source:
                 cdef_source += f"\n{declaration}\n"
         for symbol, declaration in (
+            *_STOPPED_CDEF.items(),
             (
                 "penguin_read_guest_reg",
                 "int penguin_read_guest_reg(CPUState *cs, int regnum, "
@@ -640,6 +656,9 @@ class QemuCompat:
         self.arch = QemuArch(self)
         self._thread_state = threading.local()
         self._pre_shutdown_cb = None
+        self._stopped_work = None
+        self._stopped_lock = threading.Lock()
+        self._stopped_bh = None
         self._qmp_callback = None
         self._bound_qmp_plugin = None
         self.panda_args = []
@@ -1300,6 +1319,63 @@ class QemuCompat:
         cname = self.ffi.new("char[]", name.encode("utf-8"))
         self._call_with_bql(lambda: fn(cname, bool(load)))
         return True
+
+    def schedule_stopped(self, work: Callable[[], None],
+                         done: Callable[[Optional[BaseException]], None]) -> None:
+        """Run ``work()`` on QEMU's main loop with the VM stopped, let the VM
+        go on, then call ``done(error)``; ``error`` is None if work returned.
+
+        For work that needs the guest to hold still, such as saving it together
+        with the host's state (:meth:`save_snapshot` may be called from
+        ``work``). Safe to call from any thread, also from a vCPU's callback.
+        Neither function may wait for the guest. One at a time; raises
+        RuntimeError if one is pending or QEMU can't do this.
+        """
+        missing = [name for name in _STOPPED_CDEF if self._lib_symbol(name) is None]
+        if missing:
+            raise RuntimeError("this QEMU build lacks " + ", ".join(missing))
+        ctx = self.lib.qemu_get_aio_context()
+        if ctx == self.ffi.NULL:
+            raise RuntimeError("QEMU is not running yet")
+        if self._stopped_bh is None:
+            # QEMU keeps both pointers until the bottom half has run.
+            self._stopped_bh_name = self.ffi.new("char[]", b"penguin_stopped")
+            self._stopped_bh = self.ffi.callback("void(void *)", self._run_stopped)
+        with self._stopped_lock:
+            if self._stopped_work is not None:
+                raise RuntimeError("another request is still pending")
+            self._stopped_work = (work, done)
+        # Thread-safe without the BQL.
+        self.lib.aio_bh_schedule_oneshot_full(
+            ctx, self._stopped_bh, self.ffi.NULL, self._stopped_bh_name)
+
+    def _run_stopped(self, _opaque) -> None:
+        (work, done), self._stopped_work = self._stopped_work, None
+        error = None
+        try:
+            was_running = self.lib.runstate_is_running()
+            if was_running:
+                self._set_running(False)
+            try:
+                work()
+            finally:
+                if was_running:
+                    self._set_running(True)
+        except BaseException as e:
+            error = e
+        try:
+            done(error)
+        except BaseException as e:
+            self._record_callback_exception(e)
+
+    def _set_running(self, running: bool) -> None:
+        command = "qmp_cont" if running else "qmp_stop"
+        err = self.ffi.new("struct Error **")
+        getattr(self.lib, command)(err)
+        if err[0] != self.ffi.NULL:
+            message = self.ffi.string(self.lib.error_get_pretty(err[0])).decode("utf-8", "replace")
+            self.lib.error_free(err[0])
+            raise RuntimeError(f"{command} failed: {message}")
 
     def end_analysis(self):
         if hasattr(self.lib, "qemu_system_shutdown_request"):
