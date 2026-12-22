@@ -82,7 +82,7 @@ version: 1
 
 networks:
   lan:
-    subnet: 192.168.1.0/24       # optional; informational only
+    subnet: 192.168.1.0/24       # optional; addresses are checked against it
 
 devices:
   server:
@@ -107,10 +107,18 @@ output:
   base_dir: ./results            # optional; default ./results next to compose.yaml
 ```
 
+Mistakes stop the run before any device starts, with a message that names the
+device and the key: an unknown key, an address or MAC that is not valid or
+that two devices of a network share, one `iface` or `mac` for two networks of
+a device, or an `ip` outside the network's `subnet`.
+
 Field notes:
 
 - **`project`** — path to a device project directory containing `config.yaml`,
   resolved relative to `compose.yaml`.
+- **`config`** — optional: a config file to use instead of the project's
+  `config.yaml`. Give an absolute path; a relative one is looked up from the
+  current directory.
 - **`iface`** — the Linux interface name the guest is expected to use for
   this attachment. Penguin gives the compose-generated NIC this name before
   the firmware starts. If another QEMU NIC would have the name (for example
@@ -124,7 +132,8 @@ Field notes:
   network. If no interface has the MAC (the guest kernel has no driver for the
   NIC, for example), it prints `[IGLOO COMPOSE] ERROR` on the console, and
   `interfaces.yaml` in the device's results lists the problem.
-- **`mac`** — if omitted, a stable locally-administered MAC is derived
+  The address needs its prefix length (`192.168.1.1/24`).
+- **`mac`** — put it in quotes: YAML reads some MACs as a number. If omitted, a stable locally-administered MAC is derived
   from `(compose path, device name, network name)`. `instance.yaml` in the
   results records the MAC each NIC has.
 - **`config_overrides`** — a patch for this device, applied after the

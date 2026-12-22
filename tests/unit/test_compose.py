@@ -404,6 +404,98 @@ devices:
         self.assertEqual(cfg.devices["router"].proj_dir, self.router_dir)
 
 
+class TestComposeMistakes(unittest.TestCase):
+    """load_compose refuses these, and says where the mistake is."""
+
+    def _load(self, change, *expected):
+        """Load a valid file after ``change(data)``."""
+        import yaml as _yaml
+        with tempfile.TemporaryDirectory() as tmp:
+            _make_project_dir(tmp, "proj")
+            data = {
+                "networks": {"lan": {"subnet": "10.1.0.0/24"}, "wan": None},
+                "devices": {
+                    "a": {"project": "proj", "networks": {
+                        "lan": {"iface": "eth0", "ip": "10.1.0.1/24", "mac": "02:00:00:00:00:01"},
+                        "wan": {"iface": "eth1"}}},
+                    "b": {"project": "proj", "networks": {
+                        "lan": {"iface": "eth0", "ip": "10.1.0.2/24", "mac": "02:00:00:00:00:02"},
+                        "wan": {"iface": "eth1", "ip": "10.1.0.1/24"}}}},
+            }
+            change(data)
+            path = os.path.join(tmp, "compose.yaml")
+            with open(path, "w") as f:
+                _yaml.safe_dump(data, f)
+            if not expected:
+                return load_compose(path)
+            with self.assertRaises(ValueError) as cm:
+                load_compose(path)
+            for text in expected:
+                self.assertIn(text, str(cm.exception))
+
+    def test_unknown_keys(self):
+        def put(*path):
+            def change(data):
+                for key in path[:-1]:
+                    data = data[key]
+                data[path[-1]] = {}
+            return change
+        self._load(put("timeout"), "compose.yaml", "unknown key 'timeout'", "Valid keys: version,")
+        self._load(put("network"), "Did you mean 'networks'?")
+        self._load(put("networks", "lan", "cidr"), "Network 'lan'", "unknown key 'cidr'")
+        self._load(put("devices", "b", "config_override"), "Device 'b'", "Did you mean 'config_overrides'?")
+        self._load(put("devices", "b", "networks", "lan", "ipaddr"), "Device 'b', network 'lan'",
+                   "unknown key 'ipaddr'")
+        self._load(lambda d: d.update(output={"dir": "x"}), "output", "unknown key 'dir'")
+
+    def test_wrong_types(self):
+        self._load(lambda d: d["devices"]["a"].update(networks=["lan"]), "Device 'a', networks must be a mapping")
+        self._load(lambda d: d.update(networks=["lan"]), "networks must be a mapping")
+        self._load(lambda d: d["devices"]["a"].update(config_overrides="x"), "Device 'a', config_overrides")
+        self._load(lambda d: d["devices"].update({1: {}}), "devices", "1 must be a string")
+        self._load(lambda d: d["devices"]["a"].update(project=5), "Device 'a'", "project")
+
+    def _attachment(self, expected, device="b", network="lan", **values):
+        self._load(lambda d: d["devices"][device]["networks"][network].update(values),
+                   *([f"Device '{device}', network '{network}'", *expected] if expected else []))
+
+    def test_duplicates(self):
+        self._attachment(["ip 10.1.0.1", "device 'a'"], ip="10.1.0.1/16")
+        self._attachment(["mac 02:00:00:00:00:01", "device 'a'"], mac="02-00-00-00-00-01")
+        self._attachment(["iface eth0", "network 'lan'"], network="wan", iface="eth0")
+        self._attachment(["mac 02:00:00:00:00:02", "network 'lan'"], network="wan", mac="02:00:00:00:00:02")
+
+    def test_the_same_address_on_another_network_is_fine(self):
+        self._load(lambda d: None)                      # ip: b on wan has a's on lan
+        self._attachment([], network="wan", mac="02:00:00:00:00:01")
+
+    def test_addresses(self):
+        for ip in ("10.1.0.9", "10.1.0.300/24", "10.1.0.9/33", "router", 5):
+            self._attachment(["ip", str(ip)], ip=ip)
+        for ip in ("10.1.0.0/24", "10.1.0.255/24", "224.0.0.1/24", "0.0.0.0/0"):
+            self._attachment([ip, "cannot be the address of an interface"], ip=ip)
+        self._attachment(["10.2.0.9/24", "subnet, 10.1.0.0/24"], ip="10.2.0.9/24")
+        self._attachment([], ip="fd00::9/64")
+        self._load(lambda d: d["networks"].update(lan={"subnet": "10.1.0/24"}), "Network 'lan'", "10.1.0/24")
+
+    def test_macs(self):
+        for mac in ("02:00:00:00:00", "02:00:00:00:00:0g", "", "02:00:00:00:00:01,x=y"):
+            self._attachment(["is not a MAC address"], mac=mac)
+        for mac in ("01:00:00:00:00:01", "00:00:00:00:00:00"):
+            self._attachment([mac, "cannot be the address"], mac=mac)
+        # What YAML makes of an unquoted 52:54:00:12:34:56.
+        self._attachment(["put the mac in quotes"], mac=41135053496)
+
+    def test_interface_names(self):
+        for iface in ("a" * 16, "eth0; reboot", "eth0\n", "..", "lo", 5):
+            self._attachment(["is not a valid interface name"], iface=iface)
+
+    def test_device_names(self):
+        for name in ("a/b", "..", ".compose", "compose.yaml", "a\nb"):
+            self._load(lambda d: d["devices"].update({name: d["devices"].pop("a")}), "Device '", "directory")
+        self._load(lambda d: d["devices"].update({"my device": d["devices"].pop("a")}))
+
+
 class TestComposeOutputDirs(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
@@ -577,6 +669,18 @@ class TestComposeCli(unittest.TestCase):
         def interrupted(*a, **kw):
             raise KeyboardInterrupt
         self.assertEqual(self._compose_run_status(interrupted), 130)
+
+    def test_a_mistake_in_compose_yaml_is_an_error_without_a_traceback(self):
+        from click.testing import CliRunner
+        from penguin.__main__ import cli
+        path = os.path.join(self.tmpdir, "compose.yaml")
+        with open(path, "w") as f:
+            f.write("devices: {router: {project: router, confg: x}}")
+        with patch("penguin.__main__._startup_checks"), patch("penguin.manager.GRACEFUL_STOP", self.stop):
+            result = CliRunner().invoke(cli, ["compose", "run", path])
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("Device 'router': unknown key 'confg'. Did you mean 'config'?", result.output)
+        self.assertFalse(os.path.exists(os.path.join(self.tmpdir, "results")))
 
     def test_compose_shortcut_exits_143_when_stopped(self):
         from click.testing import CliRunner

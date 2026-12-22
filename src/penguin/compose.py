@@ -6,7 +6,9 @@ connecting them, then starts all devices in parallel. Devices communicate via
 QEMU's socket/mcast backend: each compose network is a UDP multicast group
 that provides a true L2 broadcast domain with no host privileges required.
 """
+import difflib
 import hashlib
+import ipaddress
 import logging
 import os
 import random
@@ -84,16 +86,97 @@ class RuntimeEndpointSpec:
 # Parsing
 # ---------------------------------------------------------------------------
 
+_MAC_RE = re.compile(r"[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}")
+_IFACE_RE = re.compile(r"[A-Za-z0-9_.-]{1,15}")
+# Penguin's own files in the results, which has a directory for each device.
+_RESERVED_DEVICE_NAMES = (".", "..", ".compose", "compose.yaml", "compose_summary.yaml")
+
+
+def _mapping(data, where: str, keys: tuple[str, ...] | None = None) -> dict:
+    """``data`` as a dict (empty for None), with no keys other than ``keys``."""
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{where} must be a mapping, not {data!r}")
+    for key in data:
+        if not isinstance(key, str):
+            raise ValueError(f"{where}: the name {key!r} must be a string; put it in quotes")
+        if keys is not None and key not in keys:
+            close = difflib.get_close_matches(key, keys, 1)
+            raise ValueError(
+                f"{where}: unknown key '{key}'. "
+                + (f"Did you mean '{close[0]}'?" if close else f"Valid keys: {', '.join(keys)}"))
+    return data
+
+
+def _check_mac(mac, where: str) -> str:
+    """The MAC as the guest's sysfs prints it."""
+    if isinstance(mac, int):
+        # YAML reads 52:54:00:12:34:56 as a number in base 60.
+        raise ValueError(f"{where}: put the mac in quotes; YAML reads it as the number {mac}")
+    if not isinstance(mac, str) or not _MAC_RE.fullmatch(mac):
+        raise ValueError(f"{where}: mac {mac!r} is not a MAC address")
+    mac = normalize_mac(mac)
+    if int(mac[:2], 16) & 1 or mac == "00:00:00:00:00:00":
+        raise ValueError(f"{where}: mac {mac} cannot be the address of an interface "
+                         "(it is a multicast address or all zeros)")
+    return mac
+
+
+def _check_ip(ip, subnet: str | None, where: str) -> None:
+    if not isinstance(ip, str) or "/" not in ip:
+        raise ValueError(f"{where}: ip {ip!r} must be an address with a prefix length, "
+                         "such as 192.168.1.1/24")
+    try:
+        addr = ipaddress.ip_interface(ip)
+    except ValueError as e:
+        raise ValueError(f"{where}: ip {ip!r} is not valid: {e}") from None
+    net = addr.network
+    if addr.ip.is_multicast or addr.ip.is_unspecified or (
+            addr.version == 4 and net.prefixlen < 31
+            and addr.ip in (net.network_address, net.broadcast_address)):
+        raise ValueError(f"{where}: ip {ip} cannot be the address of an interface "
+                         "(it is a network, broadcast, multicast or unspecified address)")
+    if subnet is not None:
+        subnet = ipaddress.ip_network(subnet, strict=False)
+        if addr.version == subnet.version and addr.ip not in subnet:
+            raise ValueError(f"{where}: ip {ip} is not in the network's subnet, {subnet}")
+
+
+def _check_device(name: str, networks: list[DeviceNetAttachment],
+                  users: dict[tuple[str, str, object], str]) -> None:
+    """Refuse interfaces, MACs and addresses that are used twice. ``users`` has
+    the (network, key, value) that earlier devices have."""
+    ifaces, macs = {}, {}
+    for att in networks:
+        where = f"Device '{name}', network '{att.network_name}'"
+        for key, value, seen in (("iface", att.iface, ifaces), ("mac", att.mac, macs)):
+            if value in seen:
+                raise ValueError(f"{where}: {key} {value} is also the device's {key} "
+                                 f"on network '{seen[value]}'")
+            seen[value] = att.network_name
+        ip = ipaddress.ip_interface(att.ip).ip if att.ip else None
+        for key, value in (("mac", att.mac), ("ip", ip)):
+            if value is None:
+                continue
+            other = users.setdefault((att.network_name, key, value), name)
+            if other != name:
+                raise ValueError(f"{where}: {key} {value} is also the {key} of device '{other}'")
+
+
 def load_compose(compose_path: str) -> ComposeConfig:
-    """Parse and validate a compose.yaml. Raises ValueError on bad input."""
+    """Parse and validate a compose.yaml. Raises ValueError on bad
+    input, naming the device and the key."""
     compose_path = os.path.realpath(compose_path)
     base_dir = os.path.dirname(compose_path)
 
     with open(compose_path) as f:
-        data = yaml.safe_load(f)
+        try:
+            data = yaml.safe_load(f)
+        except yaml.YAMLError as e:
+            raise ValueError(f"compose.yaml is not valid YAML: {e}") from None
 
-    if not isinstance(data, dict):
-        raise ValueError("compose.yaml must be a YAML mapping")
+    data = _mapping(data, "compose.yaml", ("version", "networks", "devices", "output"))
 
     version = data.get("version", 1)
     if version != 1:
@@ -101,12 +184,15 @@ def load_compose(compose_path: str) -> ComposeConfig:
 
     # Networks
     networks: dict[str, NetworkSpec] = {}
-    for net_name, net_data in (data.get("networks") or {}).items():
-        net_data = net_data or {}
-        networks[net_name] = NetworkSpec(
-            name=net_name,
-            subnet=net_data.get("subnet"),
-        )
+    for net_name, net_data in _mapping(data.get("networks"), "networks").items():
+        subnet = _mapping(net_data, f"Network '{net_name}'", ("subnet",)).get("subnet")
+        if subnet is not None:
+            try:
+                ipaddress.ip_network(subnet if isinstance(subnet, str) else "", strict=False)
+            except ValueError:
+                raise ValueError(f"Network '{net_name}': subnet {subnet!r} is not a network, "
+                                 "such as 192.168.1.0/24") from None
+        networks[net_name] = NetworkSpec(name=net_name, subnet=subnet)
     # Assign ports in sorted order so they're stable across edits
     group = _session_group()
     for idx, name in enumerate(sorted(networks)):
@@ -114,10 +200,19 @@ def load_compose(compose_path: str) -> ComposeConfig:
 
     # Devices
     devices: dict[str, DeviceConfig] = {}
-    for dev_name, dev_data in (data.get("devices") or {}).items():
+    users = {}
+    for dev_name, dev_data in _mapping(data.get("devices"), "devices").items():
+        where = f"Device '{dev_name}'"
+        # It is the name of a directory in the results.
+        if dev_name in _RESERVED_DEVICE_NAMES or "/" in dev_name or not dev_name.isprintable() or not dev_name:
+            raise ValueError(f"{where}: the name cannot be used for a directory in the results")
+        dev_data = _mapping(dev_data, where, ("project", "config", "networks", "config_overrides"))
         if not dev_data:
             raise ValueError(f"Device '{dev_name}' has no configuration")
 
+        for key in ("project", "config"):
+            if not isinstance(dev_data.get(key, ""), str):
+                raise ValueError(f"{where}: {key} must be a path, not {dev_data[key]!r}")
         raw_proj = dev_data.get("project")
         if not raw_proj:
             raise ValueError(f"Device '{dev_name}' is missing required 'project' field")
@@ -133,31 +228,39 @@ def load_compose(compose_path: str) -> ComposeConfig:
             raise ValueError(f"Device '{dev_name}': config not found: {config_path}")
 
         net_attachments: list[DeviceNetAttachment] = []
-        for net_name, att_data in (dev_data.get("networks") or {}).items():
+        for net_name, att_data in _mapping(dev_data.get("networks"), f"{where}, networks").items():
             if net_name not in networks:
                 raise ValueError(
                     f"Device '{dev_name}' references unknown network '{net_name}'"
                 )
-            att_data = att_data or {}
+            net_where = f"{where}, network '{net_name}'"
+            att_data = _mapping(att_data, net_where, ("iface", "ip", "mac"))
             iface = att_data.get("iface")
             if not iface:
                 raise ValueError(
                     f"Device '{dev_name}', network '{net_name}': 'iface' is required"
                 )
+            if not isinstance(iface, str) or not _IFACE_RE.fullmatch(iface) or iface in (".", "..", "lo"):
+                raise ValueError(f"{net_where}: iface {iface!r} is not a valid interface name "
+                                 "(up to 15 letters, digits, '_', '-' and '.', and not lo)")
+            mac, ip = att_data.get("mac"), att_data.get("ip")
+            if ip is not None:
+                _check_ip(ip, networks[net_name].subnet, net_where)
             net_attachments.append(DeviceNetAttachment(
                 network_name=net_name,
                 iface=iface,
-                mac=(normalize_mac(att_data["mac"]) if att_data.get("mac")
-                     else _generate_mac(compose_path, dev_name, net_name)),
-                ip=att_data.get("ip"),
+                mac=(_generate_mac(compose_path, dev_name, net_name) if mac is None
+                     else _check_mac(mac, net_where)),
+                ip=ip,
             ))
+        _check_device(dev_name, net_attachments, users)
 
         devices[dev_name] = DeviceConfig(
             name=dev_name,
             proj_dir=proj_dir,
             config_path=config_path,
             networks=net_attachments,
-            config_overrides=dev_data.get("config_overrides") or {},
+            config_overrides=_mapping(dev_data.get("config_overrides"), f"{where}, config_overrides"),
         )
 
     if not devices:
@@ -167,7 +270,7 @@ def load_compose(compose_path: str) -> ComposeConfig:
         version=version,
         networks=networks,
         devices=devices,
-        output_base_dir=(data.get("output") or {}).get("base_dir"),
+        output_base_dir=_mapping(data.get("output"), "output", ("base_dir",)).get("base_dir"),
     )
 
 
@@ -346,13 +449,10 @@ def _build_compose_patch(
     for idx, att in enumerate(device.networks):
         net = networks[att.network_name]
         netdev_id = f"compose.{idx}"
-        # guest_nics.plan_interfaces gives the NIC the name in its device id.
-        device_id = ""
-        if re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", att.iface):
-            device_id = f",id={netdev_id}.{att.iface}"
         qemu_arg_parts.append(
             f"-netdev socket,id={netdev_id},mcast={net.mcast},localaddr={MCAST_INTERFACE}"
-            f" -device virtio-net-pci,netdev={netdev_id}{device_id},mac={att.mac}"
+            # guest_nics.plan_interfaces gives the NIC the name in its device id.
+            f" -device virtio-net-pci,netdev={netdev_id},id={netdev_id}.{att.iface},mac={att.mac}"
         )
         connect_lines.append(shlex.join(
             ["connect", att.network_name, att.iface, att.mac, *([att.ip] if att.ip else [])]))
