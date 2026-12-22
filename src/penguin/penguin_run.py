@@ -142,6 +142,36 @@ def check_cmdline_size(cmdline: str, archend: str, logger) -> None:
         )
 
 
+# Kernel switches whose messages are printed at KERN_INFO or KERN_DEBUG.
+_LOW_LEVEL_MESSAGE_ARGS = ("user_debug", "initcall_debug", "dyndbg", "dynamic_debug.verbose")
+
+
+def check_kernel_quiet(cmdline: str, logger) -> None:
+    """Warn if the console log level hides messages the command line asks for.
+
+    The kernel applies ``quiet``, ``debug`` and ``loglevel=`` in order and the
+    last one wins, so work it out from the final command line.
+    """
+    level, wanted = 7, []
+    for token in cmdline.split():
+        key, _, value = token.partition("=")
+        if key == "ignore_loglevel":
+            return
+        if key == "quiet":
+            level = 4
+        elif key == "debug" and not value:
+            level = 10
+        elif key == "loglevel" and value.isdigit():
+            level = int(value)
+        elif key in _LOW_LEVEL_MESSAGE_ARGS or key.endswith(".dyndbg"):
+            wanted.append(token)
+    if wanted and level < 8:
+        logger.warning(
+            f"The kernel command line has {', '.join(wanted)}, but the console log level "
+            f"({level}) hides some or all of those messages. Add ignore_loglevel to "
+            f"core.kernel_cmdline_append to see them in console.log")
+
+
 def _write_runtime_metadata(out_dir: str, metadata: dict) -> None:
     paths = []
     requested = os.environ.get("PENGUIN_RUNTIME_METADATA")
@@ -842,7 +872,7 @@ def run_config(
 
     # acpi=off blocks x86 secondary-CPU enumeration via MADT; only safe on
     # single-CPU old kernels where PANDA needs it for determinism.
-    if pkversion < (6, 13) and conf["core"].get("smp", 1) <= 1:
+    if pkversion < (6, 13) and (conf["core"].get("smp") or 1) <= 1:
         append += " idle=poll acpi=off nosoftlockup "
     else:
         append += " idle=poll nosoftlockup "
@@ -1081,6 +1111,7 @@ def run_config(
         "vsock_socket_path": _runtime_path(vpn_args.get("socket_path")),
         "vsock_uds_path": _runtime_path(vpn_args.get("uds_path")),
         "ssh_port": ssh_port,
+        "cpus": conf["core"].get("smp") or 1,
     })
 
     # A one-glance "get into the guest" helper next to runtime.yaml. Reaches the
@@ -1176,8 +1207,9 @@ def run_config(
             "Use core.execution_mode: qemu or kvm."
         )
 
-    # Fixed clock time.
-    args = args + ["-rtc", "base=2023-01-01T00:00:00"]
+    # Fixed start time. clock=vm makes the RTC follow the guest's clock, which
+    # stops while the guest is paused, instead of the host's.
+    args = args + ["-rtc", "base=2023-01-01T00:00:00,clock=vm"]
 
     # Add vsock args
     args += vsock_args
@@ -1204,8 +1236,10 @@ def run_config(
             conf["env"]["IGLOO_EXT_MAC"] = mac
             logger.info(f"Starting external network on interface {mac}. Host is available on 10.0.2.2")
 
-    if conf['core']['smp'] > 1:
-        args += ["-smp", str(conf['core']['smp'])]
+    cpus = conf['core'].get('smp') or 1
+    logger.info(f"Guest CPUs: {cpus}")
+    if cpus > 1:
+        args += ["-smp", str(cpus)]
 
     # Disable audio (allegedly speeds up emulation by avoiding running another thread)
     os.environ["QEMU_AUDIO_DRV"] = "none"
@@ -1300,6 +1334,7 @@ def run_config(
     # Never let the kernel silently truncate an over-long cmdline (MIPS caps it
     # at 256B); warn near the limit and fail loudly past it.
     check_cmdline_size(rendered_append, archend, logger)
+    check_kernel_quiet(rendered_append, logger)
     panda.panda_args[append_idx] = rendered_append
 
     @panda.cb_pre_shutdown

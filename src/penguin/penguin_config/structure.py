@@ -609,7 +609,13 @@ class Core(PartialModelMixin, BaseModel):
         Field(
             True,
             title="Whether to include quiet flag in kernel command line",
-            description="If true, the kernel command line will include the quiet flag, otherwise all kernel boot messages will be printed to the console",
+            description=(
+                "If true, the kernel command line includes the quiet flag, and only "
+                "warnings and errors reach the console. If false, everything except "
+                "debug messages does. To see debug messages too (for example from "
+                "`user_debug=31`), add `ignore_loglevel` to `kernel_cmdline_append`, "
+                "which also overrides this option"
+            ),
             examples=[False, True],
         ),
     ]
