@@ -281,7 +281,9 @@ class FetchWeb(Plugin):
         """
         Make one attempt to save ``url`` as ``log_file_name``.
         """
-        cmd = ["wget", "-q", "-S", "--tries=1", url, "--no-check-certificate", "-O", log_file_name]
+        # The VPN bridge can be late to pass on that the guest closed a connection.
+        # Reusing one after a redirect then gets no data.
+        cmd = ["wget", "-q", "-S", "--tries=1", "--no-http-keep-alive", url, "--no-check-certificate", "-O", log_file_name]
         try:
             proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                   text=True, errors="replace", timeout=WGET_TIMEOUT)

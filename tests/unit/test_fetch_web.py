@@ -209,3 +209,41 @@ def test_real_wget_follows_a_redirect(web, tmp_path):
     r = lp.results()[80]
     assert (r["status"], r["bytes"]) == (200, 6)
     assert r["url"] == f"http://127.0.0.1:{server.server_port}/login.html"
+
+
+@pytest.mark.skipif(not shutil.which("wget"), reason="needs wget")
+def test_real_wget_opens_a_new_connection_after_a_redirect(web, tmp_path):
+    # Through the VPN bridge, a connection the guest has closed still looks open
+    # to wget, and a second request on it gets no data.
+    class OneAnswer(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.requestline == getattr(self, "first", self.requestline):
+                self.first = self.requestline
+            else:
+                self.close_connection = True
+                return
+            body = b"" if self.path == "/" else b"login"
+            self.send_response(302 if self.path == "/" else 200)
+            if self.path == "/":
+                self.send_header("Location", "/login.html")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = False
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OneAnswer)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        lp = web(ports=[80], retry_for=0)
+        lp.bind(80, host_port=server.server_port)
+        lp.wait()
+        r = lp.results()[80]
+        assert (r["status"], r["bytes"], r["attempts"]) == (200, 5, 1)
+    finally:
+        server.shutdown()
+        server.server_close()
