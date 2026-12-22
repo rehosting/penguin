@@ -27,8 +27,9 @@ request instant:
 A save runs on QEMU's main loop with the VM stopped
 (``KVMQemu.schedule_stopped``), so it is safe to request from a vCPU-thread
 callback. :meth:`request_save` only schedules it; :meth:`wait` says how it went.
-A snapshot counts as saved, with its host state written and ``on_snapshot`` sent,
-only once QEMU has written all of it.
+A snapshot counts as saved, with its host state written, ``on_snapshot`` sent and
+the file in place, only once QEMU has written all of it. A failed save leaves the
+project's existing snapshots as they were (see ``penguin.snapshots``).
 
 Other plugins that hold host-side state (e.g. the VPN bridge) reconcile by
 subscribing to this plugin's ``on_snapshot`` / ``on_restore`` events.
@@ -70,6 +71,9 @@ class Snapshot(Plugin):
         # there is no separate enable flag.
         self.enabled = (self.save_at is not None) or (self.boot_from is not None)
         self.saved = False
+        # The file the guest runs on (penguin.snapshots.SnapshotDisk), or None
+        # if this run's disk is thrown away. Set by penguin_run.
+        self.disk = self.get_arg("snapshot_disk")
         self._save = None
         # The single in-flight armed save (one safe-spot at a time), so we can
         # guard against a double-fire.
@@ -177,6 +181,11 @@ class Snapshot(Plugin):
     def request_restore(self, tag=None) -> bool:
         """Schedule a loadvm of ``tag`` into the running guest."""
         tag = tag or self.tag
+        if self.disk is not None and tag not in (have := self.disk.tags()):
+            # QEMU would stop the guest first and not start it again.
+            self.logger.error("Can't load snapshot '%s': this run's disk only has %s",
+                              tag, ", ".join(have) or "no snapshots")
+            return False
         self.logger.info("Scheduling snapshot restore '%s'", tag)
         ok = self.panda.schedule_snapshot(tag, load=True)
         if ok:
@@ -257,17 +266,24 @@ class Snapshot(Plugin):
             return  # the run ended first, see uninit
         tag = save.tag
         states = self._collect_host_state()
-        if not self.panda.save_snapshot(tag):
-            raise SnapshotError("QEMU could not write it (its message is in the log above, "
-                                "or in qemu_stderr.txt)")
-        path = host_state_path(join(self.proj_dir, "qcows"), tag)
-        if states:
-            with open(path, "w") as f:
-                json.dump(states, f)
-        elif os.path.exists(path):
-            os.unlink(path)   # an older snapshot's
-        self._write_sidecar(tag)
-        self.logger.info("Saved snapshot '%s', with the state of %d plugin(s)", tag, len(states))
+        if self.disk is None:
+            self.logger.warning(
+                "core.snapshot.save_at is not set, so snapshot '%s' can only be loaded "
+                "into this run and is gone when it ends", tag)
+        else:
+            self.disk.prepare(tag)
+        try:
+            if not self.panda.save_snapshot(tag):
+                raise SnapshotError("QEMU could not write it (its message is in the log above, "
+                                    "or in qemu_stderr.txt)")
+        finally:
+            if self.disk is not None:
+                self.disk.release()
+        if self.disk is not None:
+            self.disk.commit(tag, json.dumps(states) if states else None)
+            self._write_sidecar(tag)
+            self.logger.info("Saved snapshot '%s' in %s, with the state of %d plugin(s)",
+                             tag, self.disk.path, len(states))
 
     def _save_done(self, save: _Save, error) -> None:
         if save.finished.is_set():
