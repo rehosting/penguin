@@ -279,6 +279,20 @@ def _run_child(tmp_path, monkeypatch, returncode=0, ran=True, recorded=None, con
     return runner, raised
 
 
+@pytest.mark.parametrize("hangs, returncode, how", [
+    (1, 0, "stopped with SIGTERM"),
+    (2, -signal.SIGKILL, "killed"),
+])
+def test_a_run_that_ignores_its_timeout_fails(tmp_path, monkeypatch, hangs, returncode, how):
+    # It recorded its timeout, then did not end.
+    runner, raised = _run_child(tmp_path, monkeypatch, returncode, ran=returncode == 0,
+                                recorded=("timeout",), hangs=hangs)
+    assert runner.end_reason == "timeout_backstop"
+    assert how in runner.error
+    assert _recorded(tmp_path) == ("timeout_backstop", runner.error)
+    assert (raised is None) == (returncode == 0)
+
+
 @pytest.mark.parametrize("returncode, says", [
     (1, "exited with status 1"),
     (0, "exited with status 0"),     # gone without unloading its plugins
@@ -385,6 +399,7 @@ def _exit_code(monkeypatch, tmp_path, end_reason, error, ran=True, plugin_errors
 
 @pytest.mark.parametrize("end_reason, error, status", [
     ("setup_error", "host_path missing", 1),
+    ("timeout_backstop", "did not stop at its timeout", 1),
     ("plugin_error", "TypeError: x", 1),       # core.on_plugin_error: fail
     ("plugin_error", None, 0),                 # log
     ("timeout", None, 0),

@@ -603,7 +603,16 @@ class PandaRunner:
         if GRACEFUL_STOP.stop_signal is not None:
             return signal.Signals(GRACEFUL_STOP.stop_signal).name.lower(), None
         if backstop:
-            return "timeout_backstop", None
+            # Not a normal timeout: the emulation did not stop when it should.
+            reason = "timeout_backstop"
+            error = ("the emulation did not stop at its timeout and had to be "
+                     + ("killed" if returncode == -signal.SIGKILL else "stopped with SIGTERM"))
+            # It may have recorded its timeout, and then hung.
+            for name in (END_REASON_FILE, END_ERROR_FILE):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(out_dir, name))
+            record_end(out_dir, reason, error)
+            return reason, error
         if reason := read_end_reason(out_dir):
             return reason, read_end_error(out_dir)
         if not os.path.isfile(os.path.join(out_dir, ".ran")):

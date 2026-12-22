@@ -174,7 +174,7 @@ rehosting continues to running.
 
 * Examine the console output by looking at `./projects/stride/results/0/console.log`. To view the output as it is updated you can run `tail -f ./projects/stride/results/0/console.log`.
 * Examine dynamically-traced shell script execution at `./projects/stride/results/0/shell_cov_trace.csv` and note that concrete values for each variable are included in the trace.
-* After the run completes, `./projects/stride/results/0/summary.json` holds a single machine-readable digest of the run (total and per-metric scores, network binds, unmodeled pseudofile count and suggested starting models for the highest-impact ones, panic state, whether init exited and its exit code, wallclock, and how the run ended in `end_reason`: `timeout`, `plugin_request`, `plugin_error`, `guest_exit`, the stop signal `sigterm`, `sigint` or `sigusr1`, or for a failed run `setup_error` or `emulator_error`, with the message in `error`; exceptions in plugins' handlers are in `plugin_errors`) aggregated from the other output files — handy for scripting and CI, e.g. `jq .score results/latest/summary.json`. Fields backed by an optional producer are `null` when that producer did not run, which is not the same as it running and finding nothing (`0`/`[]`/`false`) — so check for `null` before reading a field as good news.
+* After the run completes, `./projects/stride/results/0/summary.json` holds a single machine-readable digest of the run (total and per-metric scores, network binds, unmodeled pseudofile count and suggested starting models for the highest-impact ones, panic state, whether init exited and its exit code, wallclock, and how the run ended in `end_reason`: `timeout`, `plugin_request`, `plugin_error`, `guest_exit`, the stop signal `sigterm`, `sigint` or `sigusr1`, or for a failed run `setup_error`, `emulator_error` or `timeout_backstop`, with the message in `error`; exceptions in plugins' handlers are in `plugin_errors`) aggregated from the other output files — handy for scripting and CI, e.g. `jq .score results/latest/summary.json`. Fields backed by an optional producer are `null` when that producer did not run, which is not the same as it running and finding nothing (`0`/`[]`/`false`) — so check for `null` before reading a field as good news.
 
 Note that some files will not be created or populated until the emulation terminates. To learn
 more about the outputs created in this directory, check out [docs/plugins.md](docs/plugins.md).
@@ -268,9 +268,10 @@ A run that failed exits with status 1. The `end_reason` says how:
 |---|---|
 | `setup_error` | The firmware's init never ran: a plugin did not load, the emulator could not be set up, or the guest's files (`static_files`) could not be put in place. |
 | `emulator_error` | The emulator refused to start (for example a bad `core.extra_qemu_args`), crashed or was killed. |
+| `timeout_backstop` | The run was still going two minutes after its timeout, so `penguin run` had to stop it or kill it. |
 | `plugin_error` | An exception in a plugin's handler, only with `core.on_plugin_error: fail` (see below). |
 
-A run that fails before the guest starts, or whose emulator died, has no `summary.json`. The reason and
+A run that fails before the guest starts, or whose emulator died or was killed, has no `summary.json`. The reason and
 the error are then in the log and in `.end_reason` and `.end_error` in the results directory.
 Reaching the timeout, and a guest that exits or panics by itself, are not failures: the status is 0.
 

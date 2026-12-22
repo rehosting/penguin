@@ -84,7 +84,7 @@ Schema (``schema_version`` 5)
 
   - ``"timeout"``: ``core.timeout`` (or ``--timeout``) ran out.
   - ``"timeout_backstop"``: the run was still going 120 s after its timeout,
-    so ``penguin run`` stopped it with a SIGTERM.
+    so ``penguin run`` stopped it with a SIGTERM, or killed it 120 s later.
   - ``"plugin_request"``: a plugin ended the run (``plugins.request_shutdown``,
     e.g. the verifier once all tests passed, or ``fetch_web`` when done).
   - ``"plugin_error"``: a plugin's handler raised, which ended the emulation
@@ -102,7 +102,7 @@ Schema (``schema_version`` 5)
   - ``"sigusr1"``: stopped by SIGUSR1, the deprecated alias for SIGTERM.
 
   ``null`` if the caller did not say. ``penguin run`` exits with status 1 for
-  ``setup_error`` and ``emulator_error``, and for
+  ``timeout_backstop``, ``setup_error`` and ``emulator_error``, and for
   ``plugin_error`` with ``core.on_plugin_error: fail``; with 128 + the signal
   for the stop signals; and with 0 otherwise.
 - ``error`` (str|null): what went wrong if the run failed, that is, when
