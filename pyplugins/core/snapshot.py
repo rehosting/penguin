@@ -6,7 +6,9 @@ Saves and restores VM snapshots (QEMU savevm/loadvm). Driven by the
 ``core.snapshot`` config section (snapshotting is active whenever ``save_at`` or
 ``boot_from`` is set — there is no separate enable flag):
 
-- ``save_at: readiness``: save once the guest reaches steady state.
+- ``save_at: readiness``: save when Penguin's own setup of the guest is done,
+  just before the firmware's init starts. Restoring it skips Penguin's boot
+  time, not the firmware's.
 - ``save_at: manual``: save/restore on request — from inside the guest via the
   ``snapshot_save`` / ``snapshot_load`` hypercalls, or from the host via the
   RemoteCtrl socket (see ``cli_snapshot``).
