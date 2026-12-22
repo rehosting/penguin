@@ -1,5 +1,6 @@
 """VM snapshots, host side: the files in qcows/ (penguin.snapshots), the core
-snapshot plugin's save and restore handling, and QemuCompat.schedule_stopped. The guest side is
+snapshot plugin's save and restore handling, QemuCompat.schedule_stopped and
+`penguin pack --with-snapshot`. The guest side is
 tests/integration/basic_target/snapshot_safety_test.py.
 """
 import json
@@ -435,7 +436,7 @@ def test_stopped_work_on_a_vm_that_was_stopped_and_qemu_errors(compat):
         compat.schedule_stopped(lambda: None, seen.append)
 
 
-# --- penguin run -------------------------------------------------------------
+# --- penguin run, penguin pack ----------------------------------------------
 
 @pytest.mark.parametrize("reason, raises", [("guest_exit", True), ("sigterm", False)])
 def test_run_fails_when_its_snapshot_did(tmp_path, monkeypatch, reason, raises):
@@ -464,3 +465,25 @@ def test_run_fails_when_its_snapshot_did(tmp_path, monkeypatch, reason, raises):
     else:
         assert run(None) == reason
     assert run("warm") == reason
+
+
+def test_pack_takes_the_file_that_holds_the_tag(qcows, tmp_path):
+    disk = _new(qcows)
+    _save(disk, "warm")
+    _save(disk, "warm2")
+    penguin_main._stage_snapshots(str(qcows.parent), ["warm2", "warm"], str(tmp_path / "stage"))
+    stage = tmp_path / "stage" / "qcows"
+    assert sorted(p.name for p in stage.iterdir()) == sorted(
+        [*_bundle("warm"), "snapshot_warm.host.json", "snapshot_warm2.host.json", "image_abc.qcow2"])
+    assert snapshots.image_info(str(stage / "snapshot_warm.qcow2"))["backing-filename"] == "image_abc.qcow2"
+    # Unpacked elsewhere, both can be found.
+    assert snapshots.find(str(stage), "warm2") == "warm"
+
+
+def test_pack_fails_when_a_snapshot_cant_be_included(qcows, tmp_path):
+    _save(_new(qcows), "warm")
+    with pytest.raises(SnapshotError, match="Available: warm"):
+        penguin_main._stage_snapshots(str(qcows.parent), ["warm", "nope"], str(tmp_path / "s"))
+    (qcows / "image_abc.qcow2").unlink()
+    with pytest.raises(SnapshotError, match="base image image_abc.qcow2"):
+        penguin_main._stage_snapshots(str(qcows.parent), ["warm"], str(tmp_path / "s"))
