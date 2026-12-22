@@ -8,6 +8,8 @@ import sys
 import tempfile
 import socket
 import atexit
+import fcntl
+import uuid
 from contextlib import contextmanager, closing
 from pathlib import Path
 from time import sleep
@@ -673,6 +675,56 @@ def _project_name(proj_dir: str) -> str:
     return os.path.basename(proj_dir).replace("host_", "")
 
 
+@contextmanager
+def _image_lock(config_image, logger):
+    """Hold the lock for building ``config_image``; yields False if the file
+    system has no locks. The kernel releases it when the holder dies, so the
+    lock file itself means nothing and stays. (Not named .lock: older versions
+    wait for as long as a file with that name exists.)"""
+    path = Path(config_image)
+    with open(path.with_name(f".{path.name}.flock"), "a") as f:
+        try:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                logger.info(f"Waiting for another run that is building {path.name}")
+                fcntl.flock(f, fcntl.LOCK_EX)
+            locked = True
+        except OSError as e:
+            logger.warning(f"Cannot lock {path.name} ({e}); another run may build it too")
+            locked = False
+        yield locked
+
+
+def ensure_image(config_image, config_fs, conf, logger):
+    """Build the disk image unless it exists. Runs that need the same one wait
+    for the first to build it. It gets its name once it is complete."""
+    if os.path.isfile(config_image):
+        return
+    path = Path(config_image)
+    with _image_lock(config_image, logger) as locked:
+        if os.path.isfile(config_image):
+            return  # built while this run waited
+        if locked:
+            for partial in path.parent.glob(f".{path.name}.*.tmp"):
+                partial.unlink()  # from a build that was killed
+        partial = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            from .gen_image import make_image
+            make_image(config_fs, str(partial), str(path.parent), conf)
+            if not partial.is_file():
+                raise ValueError(f"GenImage failed to produce {config_image}")
+            if partial.stat().st_size == 0:
+                raise ValueError(f"GenImage produced empty image file: {config_image}")
+            os.replace(partial, config_image)
+        except Exception as e:
+            logger.error(f"Failed to make image {config_image} from {config_fs}")
+            logger.error(e, exc_info=True)
+            raise
+        finally:
+            partial.unlink(missing_ok=True)
+
+
 def run_config(
     proj_dir,
     conf_yaml,
@@ -825,40 +877,7 @@ def run_config(
     if not os.path.isdir(qcow_dir):
         os.makedirs(qcow_dir, exist_ok=True)
 
-    lock_file = os.path.join(qcow_dir, f".{image_filename}.lock")
-    while os.path.isfile(lock_file):
-        # Stall while there's a lock
-        logger.info("stalling on lock")
-        sleep(1)
-
-    # If image isn't in our out_dir already, generate it
-    if not os.path.isfile(config_image):
-        open(lock_file, "a").close()  # create lock file
-
-        try:
-            from .gen_image import make_image
-            make_image(config_fs, config_image, qcow_dir, conf)
-        except Exception as e:
-            logger.error(
-                f"Failed to make image: for {config_fs} / {os.path.dirname(qcow_dir)}"
-            )
-            logger.error(e, exc_info=True)
-            if os.path.isfile(os.path.join(qcow_dir, image_filename)):
-                os.remove(os.path.join(qcow_dir, image_filename))
-            raise e
-        finally:
-            # Always remove lock file, even if we failed to make the image
-            if os.path.isfile(lock_file):
-                os.remove(lock_file)
-
-        # We expect to have the image now
-        if not os.path.isfile(config_image):
-            raise ValueError(f"GenImage failed to produce {config_image}")
-
-        # If the file is empty, something has gone wrong - delete it and abort
-        if os.path.getsize(config_image) == 0:
-            os.remove(config_image)
-            raise ValueError(f"GenImage produced empty image file: {config_image}")
+    ensure_image(config_image, config_fs, conf, logger)
 
     # We have to set up vsock args for qemu CLI arguments if we're using the vpn. We
     # special case this here and add the arguments to the plugin later
