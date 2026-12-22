@@ -323,6 +323,42 @@ def test_bad_tag_and_missing_tag_requests(qcows, tmp_path):
     assert lp.plugin.panda.work is None
 
 
+def test_restored_run_refuses_to_wait_for_a_hook(qcows, tmp_path):
+    lp, _ = _plugin(qcows, tmp_path, boot_from="warm")
+    assert not lp.plugin.request_save(when="next_syscall")
+    assert lp.plugin.request_save(when="now")
+
+
+def test_restore_warning_names_the_plugins(qcows, tmp_path):
+    class Ticket:
+        name = "Ticket"
+
+        def hook(self):
+            pass
+
+        def on_exec(self):
+            pass
+
+    ticket, execs = Ticket(), type("Execs", (), {"name": "Execs"})()
+
+    def wrapper():
+        pass
+    wrapper._original_func = SimpleNamespace(__qualname__="Execs.on_exec")   # class-body decorator
+    apis = [SimpleNamespace(name="Syscalls", _pending_hooks=[({}, wrapper), ("unregister", 5)]),
+            SimpleNamespace(name="Uprobes", _pending_uprobes=[({}, ticket.hook)]),
+            SimpleNamespace(name="Proc", _pending_procs=[("/proc/x", None)]),
+            SimpleNamespace(name="Devfs", _pending_devfs=[("/dev/y", None, 1, 2)])]
+    lp, _ = _plugin(qcows, tmp_path, boot_from="warm", core={"shared_dir": True})
+    p = lp.plugin
+    p._iter_plugins = lambda: [ticket, execs, *apis]
+    p.plugins = SimpleNamespace(plugin_cbs={execs: {"exec_event": [ticket.on_exec, SimpleNamespace(
+        __qualname__="Processes.on_exec")]}})
+    lost = p._lost_by_restore()
+    assert lost == ["syscall hooks: Execs", "uprobes: Ticket",
+                    "events from those plugins: Processes", "all 2 modelled files: /dev/y, /proc/x",
+                    "/igloo/shared (core.shared_dir): the guest gets 'Protocol error'"]
+
+
 # --- QEMU main loop ---------------------------------------------------------
 
 class Engine:
