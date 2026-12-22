@@ -490,7 +490,9 @@ def get_kernel(conf: dict, proj_dir: str) -> str:
                         with tempfile.TemporaryDirectory() as temp_dir:
                             with tarfile.open(fs_path, 'r:*') as tar:
                                 tar.extractall(temp_dir)
-                            result = find_kernel_versions(temp_dir)
+                            # Only /lib/modules, as when these projects were
+                            # made: a wider search could change their kernel.
+                            result = find_kernel_versions(temp_dir, search_modules=False)
                             if result and result.get("selected_kernel"):
                                 suggested_version = result["selected_kernel"]
                                 # Find matching kernel from available options

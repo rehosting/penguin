@@ -2,11 +2,12 @@
 kernel exists for the arch."""
 import glob as glob_mod
 import logging
+import tarfile
 
 import pytest
 
 import penguin.q_config
-from penguin import utils
+from penguin import static_analyses, utils
 
 ONLY = "/igloo_static/kernels/6.13/zImage.armel"
 
@@ -42,3 +43,21 @@ def test_unset_core_kernel_is_quiet(one_kernel, tmp_path, caplog):
     with caplog.at_level(logging.WARNING):
         assert utils.get_kernel(_conf(None), str(tmp_path)) == ONLY
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_old_project_kernel_comes_from_lib_modules_only(monkeypatch, tmp_path):
+    """Without core.kernel the kernel is worked out at every boot. The wider
+    module search `penguin init` does must not change it for such a project."""
+    kernels = [f"/igloo_static/kernels/{v}/zImage.armel" for v in ("4.10", "6.13")]
+    monkeypatch.setattr(penguin.q_config, "load_q_config",
+                        lambda conf: {"arch": "armel", "kernel_fmt": "zImage"})
+    monkeypatch.setattr(glob_mod, "glob", lambda pattern: kernels)
+    monkeypatch.setattr(static_analyses, "get_available_kernel_versions",
+                        lambda: [(4, 10), (6, 13)])
+    module = tmp_path / "a.ko"
+    module.write_bytes(b"\x7fELF\0vermagic=5.15.1 SMP \0")
+    with tarfile.open(tmp_path / "fs.tar.gz", "w:gz") as tar:
+        tar.add(module, "./usr/drivers/a.ko")
+    conf = _conf(None)
+    conf["core"]["fs"] = "fs.tar.gz"
+    assert utils.get_kernel(conf, str(tmp_path)) == kernels[0]
