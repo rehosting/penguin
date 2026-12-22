@@ -103,6 +103,7 @@ class ExitMonitor(Plugin):
                 plugins.publish(self, "proc_exit", cpu, ExitEvent(ee_raw))
         except Exception as e:
             self.logger.error(f"Error handling proc_exit hypercall: {e}")
+            plugins.handler_failed(e)
         self.panda.arch.set_retval(cpu, 0)
 
     def enable(self) -> bool:

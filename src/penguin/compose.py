@@ -621,7 +621,8 @@ def run_compose(
     Parse compose.yaml, start all devices in parallel, and collect results.
 
     Returns how each device's emulation ended, by device name, so the caller
-    can exit like ``penguin run``.
+    can exit like ``penguin run``. Raises RunFailed if a device failed, once
+    every device has ended and the summary is written.
     """
     # Wire up colored logging once we're inside the penguin environment
     try:
@@ -634,6 +635,7 @@ def run_compose(
     # On the main thread, before the device workers start: a SIGTERM or Ctrl+C then
     # stops every running device gracefully, and devices not yet started
     # do not start (see manager.GracefulStop).
+    from .common import RunFailed
     from .manager import GRACEFUL_STOP
     GRACEFUL_STOP.install()
 
@@ -722,6 +724,6 @@ def run_compose(
         logger.error(
             f"Compose finished with errors in: {', '.join(errors.keys())}"
         )
-    else:
-        logger.info(f"Compose complete. Results in: {output_dir}")
+        raise RunFailed(*end_reasons.values())
+    logger.info(f"Compose complete. Results in: {output_dir}")
     return end_reasons

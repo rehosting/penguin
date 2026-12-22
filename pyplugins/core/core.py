@@ -12,7 +12,7 @@ and core logic for the penguin emulation environment. It is responsible for:
   treats a SIGUSR1 sent to it as a SIGTERM).
 - Creating a `.ran` file in the output directory after a non-crash shutdown.
 - Recording in `.end_reason` why the emulation ended, when this process knows:
-  a fatal plugin error (with the exception in `.end_error`), its timeout, a
+  a fatal plugin error, its timeout, a
   stop signal sent to it directly, or a plugin's shutdown request (see
   penguin.manager.PandaRunner, which adds what it knows and puts the result in
   summary.json).
@@ -460,13 +460,14 @@ class Core(Plugin):
 
         reason = self._ended_by()
         if reason:
-            exc = self.panda._pending_exception if reason == "plugin_error" else None
-            record_end(self.outdir, reason, describe_error(exc) if exc is not None else None)
+            # A plugin error counts as a failure only if the config says so.
+            failed = reason == "plugin_error" and plugins.fail_on_plugin_error
+            record_end(self.outdir, reason,
+                       describe_error(self.panda._pending_exception) if failed else None)
 
-        plugins = self.get_arg("plugins")
         # Record loaded plugins
         with open(os.path.join(self.outdir, "core_plugins.yaml"), "w") as f:
-            f.write(yaml.dump(plugins))  # Names and args
+            f.write(yaml.dump(self.get_arg("plugins")))  # Names and args
 
         # Record config in outdir, rendered like dump_config (octal modes, hex
         # addresses); read back with CoreLoader (see manager.py).

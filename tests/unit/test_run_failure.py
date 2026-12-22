@@ -1,8 +1,10 @@
 """A run that failed says so: it ends at once, records why, and is not
 reported as a success.
 
-- The emulation process records a failed setup, emulator or plugin callback
-  (``.end_reason``, ``.end_error``); the first record is kept.
+- The emulation process records a failed setup or emulator (``.end_reason``,
+  ``.end_error``); the first record is kept.
+- Exceptions in plugins' handlers are recorded, and make the run fail only
+  with ``core.on_plugin_error: fail``.
 - ``penguin run`` adds what only it can see: the process died, or the guest
   gave up before the firmware's init.
 - ``penguin run`` then exits with status 1, and the run gets no ``nopanic``
@@ -19,6 +21,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import yaml
 
 import test_kvm_runner_final as kvm_runner
 from penguin import __main__ as penguin_main
@@ -123,60 +126,139 @@ def test_core_keeps_the_failure_and_says_so(initialised_core, tmp_path):  # noqa
     assert core._describe_end() == "it failed (no filesystem)"
 
 
-def test_core_records_the_exception_of_a_plugin_callback(initialised_core, tmp_path):  # noqa: F811
+@pytest.mark.parametrize("fail, error", [
+    (False, None),       # no error: the run did not fail
+    (True, "AttributeError: 'Ptr' has no attribute 'comm'"),
+])
+def test_core_records_a_handler_error_as_a_failure_only_if_asked(
+        initialised_core, tmp_path, monkeypatch, fail, error):  # noqa: F811
     core = initialised_core.core
+    monkeypatch.setattr(type(core).uninit.__globals__["plugins"], "fail_on_plugin_error", fail, raising=False)
     core.panda._pending_exception = AttributeError("'Ptr' has no attribute 'comm'")
     core.uninit()
-    assert _recorded(tmp_path) == ("plugin_error", "AttributeError: 'Ptr' has no attribute 'comm'")
+    assert _recorded(tmp_path) == ("plugin_error", error)
 
 
-@pytest.mark.parametrize("unloading", [False, True])
-def test_a_callback_that_fails_while_plugins_unload_is_not_why_the_run_ended(monkeypatch, unloading):
+class _Panda:
+    def __init__(self):
+        self.stopped_by = []
+        self._record_callback_exception = self.stopped_by.append
+        self._current_retval = 0
+
+
+def _plugin_manager(tmp_path, **core):
+    from penguin.plugin_manager import ArgsBox, IGLOOPluginManager
+    mgr = IGLOOPluginManager()
+    mgr.initialize(_Panda(), {"outdir": str(tmp_path), "conf": ArgsBox({"core": core})})
+    return mgr
+
+
+def _raised(message="bad handler"):
+    try:
+        raise TypeError(message)
+    except TypeError as e:
+        return e
+
+
+def _handler_errors(tmp_path):
+    path = tmp_path / common.HANDLER_ERRORS_FILE
+    return yaml.safe_load(path.read_text()) if path.exists() else None
+
+
+@pytest.mark.parametrize("policy, stop, stops", [
+    ({}, True, True),                              # as before: the guest can't go on
+    ({}, False, False),
+    ({"on_plugin_error": "log"}, False, False),
+    ({"on_plugin_error": "fail"}, False, True),
+    ({"on_plugin_error": "fail"}, True, True),
+])
+def test_a_handler_error_is_recorded_and_the_policy_applied(tmp_path, policy, stop, stops):
+    mgr = _plugin_manager(tmp_path, **policy)
+    exc = _raised()
+    mgr.handler_failed(exc, stop=stop)
+    assert mgr.panda.stopped_by == ([exc] if stops else [])
+    [entry] = _handler_errors(tmp_path)
+    assert (entry["error"], entry["count"]) == ("TypeError: bad handler", 1)
+    assert entry["where"].startswith("test_run_failure.py:") and entry["where"].endswith("in _raised")
+
+
+def test_repeated_handler_errors_are_counted(tmp_path):
+    from penguin import plugin_manager
+    mgr = _plugin_manager(tmp_path)
+    for _ in range(3):
+        mgr.handler_failed(_raised())
+    for i in range(plugin_manager.MAX_HANDLER_ERRORS + 5):
+        mgr.handler_failed(_raised(f"error {i}"))
+    mgr.unload_all()          # writes the final counts
+    errors = _handler_errors(tmp_path)
+    assert errors[0]["count"] == 3
+    assert len(errors) == plugin_manager.MAX_HANDLER_ERRORS + 1
+    assert (errors[-1]["error"], errors[-1]["count"]) == ("more errors, see the log", 6)
+
+
+def test_handler_errors_that_cannot_be_written_do_not_raise(tmp_path):
+    mgr = _plugin_manager(tmp_path / "missing")
+    mgr.handler_failed(_raised())
+
+
+def test_a_handler_that_fails_while_plugins_unload_is_not_why_the_run_ended(tmp_path):
     # At a timeout the plugins unload while the guest still runs, so it can
     # call one that has closed its files. The run still timed out.
+    mgr = _plugin_manager(tmp_path, on_plugin_error="fail")
+    mgr.unload_all()
+    mgr.handler_failed(_raised(), stop=True)
+    assert mgr.panda.stopped_by == [] and _handler_errors(tmp_path) is None
+
+
+def test_the_hypercall_dispatcher_reports_a_failed_handler(monkeypatch):
     spec = importlib.util.spec_from_file_location(
         "hypercall_under_test", PYPLUGINS / "apis" / "hypercall.py")
     hypercall = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hypercall)
-
-    recorded = []
+    failed = []
+    monkeypatch.setattr(hypercall, "plugins", SimpleNamespace(
+        handler_failed=lambda exc, stop=False: failed.append((exc, stop))))
     plugin = hypercall.Hypercall.__new__(hypercall.Hypercall)
     plugin.logger = MagicMock()
-    plugin.panda = SimpleNamespace(_record_callback_exception=recorded.append, _current_retval=0)
+    plugin.panda = _Panda()
     plugin._pre_dispatch, plugin._pre_skip = [], set()
-    exc = ValueError("write to closed file")
+    exc = _raised()
 
     def handler(cpu):
         raise exc
     plugin.handlers = {7: [handler]}
-    monkeypatch.setattr(hypercall, "plugins", SimpleNamespace(unloading=unloading))
     plugin.dispatch(None, 7, [0])
-    assert recorded == ([] if unloading else [exc])
+    assert failed == [(exc, True)]
 
 
-def test_unload_all_marks_the_run_as_over():
-    from penguin.plugin_manager import IGLOOPluginManager
-    mgr = IGLOOPluginManager()
-    mgr.initialize(MagicMock(), {})
-    assert mgr.unloading is False
-    mgr.unload_all()
-    assert mgr.unloading is True
+def test_the_config_option_defaults_to_log():
+    from penguin.penguin_config import structure
+    option = structure.Core.model_fields["on_plugin_error"]
+    assert option.default == "log"
+    assert option.annotation.__args__ == ("log", "fail")
 
 
 # --------------------------------------------------------------------------- #
 # penguin run
 
 
-def _run_child(tmp_path, monkeypatch, returncode=0, ran=True, recorded=None, console=None):
+def _run_child(tmp_path, monkeypatch, returncode=0, ran=True, recorded=None, console=None, hangs=0):
     """PandaRunner over a child that leaves these behind."""
     stop = manager.GracefulStop()
     monkeypatch.setattr(stop, "install", lambda: True)
     monkeypatch.setattr(manager, "GRACEFUL_STOP", stop)
 
+    waits = []
+    monkeypatch.setattr(manager.os, "kill", lambda pid, sig: None)
+    monkeypatch.setattr(manager.os, "killpg", lambda pgid, sig: None)
+
     class Child:
         pid = 42
 
         def wait(self, timeout=None):
+            waits.append(timeout)
+            if len(waits) <= hangs:
+                raise subprocess.TimeoutExpired("penguin_run", timeout)
             self.returncode = returncode
             if recorded:
                 common.record_end(tmp_path, *recorded)
@@ -242,14 +324,12 @@ def test_an_error_left_by_an_earlier_run_is_dropped(tmp_path, monkeypatch):
 def test_a_docs_build_without_a_guest_is_not_a_failure(tmp_path, monkeypatch):
     # doc_generator records this, then exits the process without booting.
     runner, raised = _run_child(tmp_path, monkeypatch, ran=False, recorded=("plugin_request",))
-    assert raised is not None
-    assert penguin_main._exit_status(runner.end_reason) == 0
+    assert raised is not None and runner.error is None
+    assert _exit_code(monkeypatch, tmp_path, "plugin_request", None, ran=False) == 0
 
 
 @pytest.mark.parametrize("received, end_reasons, status", [
     (None, ("setup_error",), 1),
-    (None, ("emulator_error",), 1),
-    (None, ("plugin_error",), 1),
     (None, ("timeout", "emulator_error"), 1),          # one compose device failed
     (None, ("emulator_error", "sigterm"), 143),        # stop signals keep their status
     (signal.SIGINT, ("setup_error",), 130),
@@ -258,7 +338,7 @@ def test_exit_status_of_a_failed_run(monkeypatch, received, end_reasons, status)
     stop = manager.GracefulStop()
     stop.stop_signal = received
     monkeypatch.setattr(penguin_main, "GRACEFUL_STOP", stop)
-    assert penguin_main._exit_status(*end_reasons) == status
+    assert penguin_main._exit_status(*end_reasons, failed=True) == status
 
 
 @pytest.mark.parametrize("end_reason, console, nopanic", [
@@ -275,7 +355,8 @@ def test_no_nopanic_point_without_a_guest(tmp_path, end_reason, console, nopanic
     assert calculate_score(str(tmp_path), end_reason=end_reason).get("nopanic") == nopanic
 
 
-def test_a_failed_setup_is_in_the_summary_and_the_exit_status(tmp_path, monkeypatch):
+def _exit_code(monkeypatch, tmp_path, end_reason, error, ran=True, plugin_errors=None):
+    """What `penguin run` exits with after a run that ended like this."""
     config = {"core": {"kernel": "k"}, "env": {"igloo_init": "/init"}}
     monkeypatch.setattr(penguin_main, "_validate_project", lambda *a: config)
     stop = manager.GracefulStop()
@@ -284,17 +365,45 @@ def test_a_failed_setup_is_in_the_summary_and_the_exit_status(tmp_path, monkeypa
 
     class Runner:
         def run(self, *a, **kw):
+            self.end_reason, self.error = end_reason, error
+            if not ran:
+                raise manager.EmulationFailed(error or "Missing .ran", end_reason)
             (tmp_path / ".ran").touch()
             (tmp_path / "console.log").write_text("booting\n")
-            self.error = "host_path missing"
-            return "setup_error"
+            if plugin_errors:
+                (tmp_path / common.HANDLER_ERRORS_FILE).write_text(yaml.safe_dump(plugin_errors))
+            return end_reason
 
     monkeypatch.setattr(penguin_main, "PandaRunner", Runner)
-    with pytest.raises(SystemExit) as e:
+    try:
         penguin_main._run_then_exit(
             lambda: [penguin_main.run_from_config("proj", "config.yaml", str(tmp_path), timeout=1)], "run")
-    assert e.value.code == 1
+    except SystemExit as e:
+        return e.code
+    return 0
+
+
+@pytest.mark.parametrize("end_reason, error, status", [
+    ("setup_error", "host_path missing", 1),
+    ("plugin_error", "TypeError: x", 1),       # core.on_plugin_error: fail
+    ("plugin_error", None, 0),                 # log
+    ("timeout", None, 0),
+    ("guest_exit", None, 0),
+])
+def test_exit_status_and_summary(tmp_path, monkeypatch, end_reason, error, status):
+    assert _exit_code(monkeypatch, tmp_path, end_reason, error) == status
     summary = json.loads((tmp_path / "summary.json").read_text())
-    assert summary["end_reason"] == "setup_error"
-    assert summary["error"] == "host_path missing"
-    assert summary["score"] == 0
+    assert (summary["end_reason"], summary["error"]) == (end_reason, error)
+    assert summary["plugin_errors"] == []
+    assert summary["score"] == (0 if end_reason == "setup_error" else 1)
+
+
+def test_a_run_without_results_that_failed_exits_1_without_a_summary(tmp_path, monkeypatch):
+    assert _exit_code(monkeypatch, tmp_path, "emulator_error", "died", ran=False) == 1
+    assert not (tmp_path / "summary.json").exists()
+
+
+def test_logged_handler_errors_are_in_the_summary(tmp_path, monkeypatch):
+    errors = [{"error": "TypeError: x", "where": "p.py:9 in on_exec", "count": 2}]
+    assert _exit_code(monkeypatch, tmp_path, "timeout", None, plugin_errors=errors) == 0
+    assert json.loads((tmp_path / "summary.json").read_text())["plugin_errors"] == errors

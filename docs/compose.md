@@ -57,7 +57,8 @@ A stop with `ctrl + c`, `penguin down` or a SIGTERM stops every device
 gracefully, as for `penguin run`, and compose then exits with status 130
 (`ctrl + c`) or 143 (SIGTERM). It does the same when a stop signal was sent
 to one device's emulation process directly. If a device failed (its
-emulation did not start, its emulator died, or a plugin callback raised),
+emulation did not start, its emulator died, or, with
+`core.on_plugin_error: fail` in its config, a plugin's handler raised),
 the other devices still run to their end and compose then exits with status 1.
 Otherwise it exits 0.
 

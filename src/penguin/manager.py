@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 from penguin import getColoredLogger
-from .common import (yaml, CoreLoader, END_ERROR_FILE, END_REASON_FILE, SIGUSR1_DEPRECATED,
+from .common import (yaml, CoreLoader, END_ERROR_FILE, END_REASON_FILE, HANDLER_ERRORS_FILE, SIGUSR1_DEPRECATED,
                      read_end_error, read_end_reason, record_end)
 from .run_summary import guest_setup_failure, load_crash_records, scan_console
 
@@ -551,7 +551,7 @@ class PandaRunner:
         GRACEFUL_STOP.check_not_stopped()
         # The emulation process records why it ended here; drop one left by an
         # earlier run into the same directory.
-        for name in (END_REASON_FILE, END_ERROR_FILE):
+        for name in (END_REASON_FILE, END_ERROR_FILE, HANDLER_ERRORS_FILE):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(out_dir, name))
         p = None

@@ -401,6 +401,7 @@ class SysfsBridge(SysFile):
             return res
         except Exception as e:
             self.logger.error(f"{op} model failed: {type(e).__name__}: {e}")
+            plugins.handler_failed(e)
             return -errno.EIO
         finally:
             self._free_offsets.append(offset_ptr)

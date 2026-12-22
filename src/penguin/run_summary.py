@@ -87,7 +87,8 @@ Schema (``schema_version`` 5)
     so ``penguin run`` stopped it with a SIGTERM.
   - ``"plugin_request"``: a plugin ended the run (``plugins.request_shutdown``,
     e.g. the verifier once all tests passed, or ``fetch_web`` when done).
-  - ``"plugin_error"``: a plugin callback raised, which stops the emulation.
+  - ``"plugin_error"``: a plugin's handler raised, which ended the emulation
+    (see ``plugin_errors``).
   - ``"setup_error"``: the firmware's init never ran: a plugin did not load,
     the emulator could not be set up, or the guest's files could not be put in
     place (added in schema 5).
@@ -101,9 +102,15 @@ Schema (``schema_version`` 5)
   - ``"sigusr1"``: stopped by SIGUSR1, the deprecated alias for SIGTERM.
 
   ``null`` if the caller did not say. ``penguin run`` exits with status 1 for
-  the three errors, 128 + the signal for the stop signals, and 0 otherwise.
-- ``error`` (str|null): what went wrong, for the three errors (added in
-  schema 5).
+  ``setup_error`` and ``emulator_error``, and for
+  ``plugin_error`` with ``core.on_plugin_error: fail``; with 128 + the signal
+  for the stop signals; and with 0 otherwise.
+- ``error`` (str|null): what went wrong if the run failed, that is, when
+  ``penguin run`` exits with status 1 for it (added in schema 5).
+- ``plugin_errors`` (list): the exceptions plugins' handlers raised, from
+  ``plugin_errors.yaml``: ``{error, where, count}`` for each distinct one,
+  first seen first (added in schema 5). ``[]`` if there were none. Listed also
+  when they did not make the run fail.
 - ``suggest`` (list|null): starting models for the unmodeled pseudofiles that
   matter most: the first 10 entries of ``pseudofiles_failures.yaml`` that carry
   a suggestion, in that file's order (highest impact first). Each is
@@ -140,7 +147,7 @@ import json
 import os
 import re
 from penguin import getColoredLogger
-from .common import yaml
+from .common import HANDLER_ERRORS_FILE, yaml
 
 logger = getColoredLogger("penguin.run_summary")
 
@@ -452,6 +459,12 @@ def build_run_summary(
             "the host never saw those events. See console.log.")
     panic, init_exit = _console_state(result_dir, scores, have_console)
     failures = _load_path_map(result_dir, "pseudofiles_failures.yaml")
+    plugin_errors = _load_yaml(os.path.join(result_dir, HANDLER_ERRORS_FILE)) or []
+    if plugin_errors:
+        logger.error(
+            f"Plugin handlers raised {len(plugin_errors)} different error(s), the first: "
+            f"{plugin_errors[0]['error']} ({plugin_errors[0]['where']}). "
+            "All are in plugin_errors in summary.json.")
     return {
         "schema_version": SUMMARY_SCHEMA_VERSION,
         "score": float(sum(scores.values())),
@@ -468,6 +481,7 @@ def build_run_summary(
         "wallclock_s": round(wallclock_s, 3) if wallclock_s is not None else None,
         "end_reason": end_reason,
         "error": error,
+        "plugin_errors": plugin_errors,
         "suggest": _suggestions(failures),
     }
 

@@ -181,6 +181,7 @@ class SendHypercall(Plugin):
         except Exception as e:
             self.logger.error(f"Exception while processing {cmd}:")
             self.logger.exception(e)
+            plugins.handler_failed(e)
             return
 
         # Send output to guest

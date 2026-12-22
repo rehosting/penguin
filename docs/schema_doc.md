@@ -751,6 +751,23 @@ false
 true
 ```
 
+### `core.on_plugin_error` What an exception in a plugin's handler does to the run
+
+|||
+|-|-|
+|__Type__|`"log"` or `"fail"`|
+|__Default__|`log`|
+
+'log' (default): the exception is logged and recorded in plugin_errors.yaml and summary.json, and does not make the run fail: `penguin run` still exits with status 0. An exception in a syscall, kprobe, uprobe or hypercall handler still ends the run; after one in another handler the run goes on. 'fail': an exception in any handler ends the run, and `penguin run` exits with status 1. Use it in CI. In both modes, a plugin that does not load makes the run fail.
+
+```yaml
+log
+```
+
+```yaml
+fail
+```
+
 ### `core.startup_script` Inline guest startup script
 
 |||

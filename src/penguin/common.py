@@ -492,11 +492,21 @@ EMULATION_STOP = EmulationStop()
 #: it is known ("timeout", "setup_error", the stop signal the emulation process
 #: received itself, ...; see ``end_reason`` in penguin.run_summary).
 END_REASON_FILE = ".end_reason"
-#: Written next to it when the run failed: what went wrong, in one line.
+#: Written next to it when, and only when, the run failed (``penguin run``
+#: then exits with status 1): what went wrong, in one line.
 END_ERROR_FILE = ".end_error"
 
-#: The end reasons of a run that failed: ``penguin run`` exits with status 1.
-FAILURE_REASONS = frozenset({"setup_error", "emulator_error", "plugin_error"})
+#: Exceptions that plugins' handlers raised, in the output directory.
+HANDLER_ERRORS_FILE = "plugin_errors.yaml"
+
+
+class RunFailed(Exception):
+    """A run failed, after its results were written. ``end_reasons`` says how
+    each of its emulations ended."""
+
+    def __init__(self, *end_reasons) -> None:
+        super().__init__(", ".join(str(r) for r in end_reasons))
+        self.end_reasons = end_reasons
 
 
 def record_end(out_dir, reason: str, error: str | None = None) -> None:

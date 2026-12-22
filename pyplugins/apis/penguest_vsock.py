@@ -23,7 +23,7 @@ import socket
 import struct
 import threading
 
-from penguin import Plugin
+from penguin import Plugin, plugins
 
 # Guest-visible vsock port for this endpoint. Must match PENGUEST_VSOCK_PORT in
 # src/resources/penguest/vsock.py.
@@ -127,6 +127,7 @@ class PenguestVsock(Plugin):
             return handler(request)
         except Exception as e:  # a handler bug must not kill the accept loop
             self.logger.error(f"penguest vsock handler {op!r} raised: {e}")
+            plugins.handler_failed(e)
             return {"error": str(e)}
 
     # -- transport ---------------------------------------------------------- #

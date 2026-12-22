@@ -13,7 +13,7 @@ import socket
 import click
 import yaml
 
-from .common import FAILURE_REASONS, read_end_reason
+from .common import read_end_error
 
 
 _TELNET_RE = re.compile(r"telnet:0\.0\.0\.0:(\d+)")
@@ -225,7 +225,7 @@ def _device_status(output_dir: str, live_procs: list[dict]) -> tuple[str, int | 
         chosen = qemu or matches[0]
         return "running", chosen["pid"], matches
     if (os.path.isfile(os.path.join(output_dir, ".ran"))
-            and read_end_reason(output_dir) not in FAILURE_REASONS):
+            and read_end_error(output_dir) is None):
         return "ok", None, []
     return "failed", None, []
 

@@ -131,14 +131,7 @@ class Hypercall(Plugin):
                 # emulation rather than letting the guest continue with a
                 # half-serviced hypercall.
                 self.logger.exception("Fatal error in hypercall handler for %#x: %s", nr, exc)
-                if getattr(plugins, "unloading", False) is True:
-                    # The run already ended (say, at its timeout) and the guest
-                    # called a plugin that has unloaded. Not why it ended.
-                    break
-                record = getattr(self.panda, "_record_callback_exception", None)
-                if record is None:
-                    raise
-                record(exc)
+                plugins.handler_failed(exc, stop=True)
                 break
 
         if ret_ptr[0] == 0:
