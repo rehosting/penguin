@@ -108,6 +108,21 @@ def timing_cmdline_args(archend: str) -> str:
     return args
 
 
+def limit_smp(conf: dict, logger) -> None:
+    """Reduce ``core.smp`` in place to what the guest's arch can boot with.
+
+    Done on the config itself, so everything that depends on the vCPU count
+    (QEMU's ``-smp``, the kernel cmdline, plugins) sees the same number. See
+    ``max_smp`` in :mod:`penguin.arch_registry`.
+    """
+    arch, smp = conf["core"]["arch"], conf["core"].get("smp") or 1
+    limit = arch_registry.spec(arch).max_smp if arch_registry.is_known(arch) else None
+    if limit is not None and smp > limit:
+        logger.warning(f"core.smp is {smp}, but {arch} guests cannot boot with more "
+                       f"than {limit} CPU; running with core.smp: {limit}")
+        conf["core"]["smp"] = limit
+
+
 def check_cmdline_size(cmdline: str, archend: str, logger) -> None:
     """Guard against silent kernel-cmdline truncation.
 
@@ -701,6 +716,7 @@ def run_config(
                     "rather than the snapshot's saved config")
 
     pkversion = get_penguin_kernel_version(conf)
+    limit_smp(conf, logger)
 
     if timeout is not None:
         # A --timeout argument overrides the config's core.timeout

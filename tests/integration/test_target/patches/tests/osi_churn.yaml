@@ -5,7 +5,8 @@
 # on its own:
 #   test.py -t osi_churn.yaml
 # CI runs it nightly (.github/workflows/nightly-stress.yaml).
-# On UP kernels the second vCPU is unused and the test still has to pass.
+# On MIPS, Penguin reduces core.smp to 1 (those guests cannot boot with more), so
+# there the queries only interleave with the churn; the test still has to pass.
 #
 # What it aims at: igloo_driver's per-task OSI handlers look a task up by pid
 # and then read its mm, VMAs, exe file, fd table, cwd, creds and parent. Each
