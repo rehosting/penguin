@@ -252,6 +252,15 @@ def _build_gdb_regnums():
 _GDB_REGNUMS = _build_gdb_regnums()
 
 
+def _pandare2_arch(lib_path) -> str:
+    """pandare2's arch for an engine library (libqemu-{system,kvm}-<target>.so, libpanda-<target>-softmmu.so)."""
+    name = Path(os.path.realpath(lib_path)).name
+    for prefix in ("libpanda-", "libqemu-system-", "libqemu-kvm-"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    return name.split(".so")[0].removesuffix("-softmmu")
+
+
 class QemuArch:
     _CONVENTIONS = {
         "x86_64": {
@@ -545,6 +554,63 @@ class QemuCompat:
         self.lib_path, self.header_path = resolve_qemu_paths(
             self.mode, arch, lib_path=lib_path, header_path=header_path
         )
+        # The seam: pandare2's Panda() owns the engine's life (init, main loop, shutdown), and its
+        # bindings are ours: ffi and lib are panda.ffi and panda.libpanda, which declare the
+        # embedding API and CPUArchState. "c" drives the library directly, with our own cdefs.
+        self.seam = os.environ.get("PENGUIN_SEAM", "pandare2")
+        self.pandare2 = None
+        if self.seam == "pandare2":
+            from pandare2 import Panda
+            # The real path: its plugin interface is next to it in the engine package.
+            self.pandare2 = Panda(arch=_pandare2_arch(self.lib_path), libpanda_path=os.path.realpath(self.lib_path),
+                                  host_args=[], capabilities=[],
+                                  accel="kvm" if self.mode == "kvm" else None)
+            self._pd2_prefix = len(self.pandare2.panda_args)
+            self.ffi, self.lib = self.pandare2.ffi, self.pandare2.libpanda
+        else:
+            self._open_library()
+        self.libpanda = KVMLibPandaMock(self.lib, self.ffi, self)
+
+        # Typed CPUArchState access (full per-target env: coprocessor,
+        # timer, FPU state). Prefer the compiled CFFI API-mode module
+        # (compiler-verified layout, full bitfield/anonymous-member
+        # support); fall back to the generated ABI-mode *_env.h header.
+        self._env_cdef_loaded = False
+        self._env_ffi = None
+        self._cpu_state_size = None
+        if self.pandare2 is None:
+            self._load_env_module()
+            self._load_env_cdef()
+
+        self._callback = None
+        self._after_guest_init_callback = None
+        self._bound_hypercall_plugin = None
+        self._pending_exception = None
+        self.arch = QemuArch(self)
+        self._thread_state = threading.local()
+        self._pre_shutdown_cb = None
+        self._qmp_callback = None
+        self._bound_qmp_plugin = None
+        self.panda_args = []
+
+        self._active_instances.append(self)
+        self.set_hypercall_callback(self._dispatch_hypercall)
+        plugin = self.hypercall_plugin
+        if plugin is not None:
+            self.bind_hypercall_plugin(plugin)
+        qmp_plugin = self.qmp_plugin
+        if qmp_plugin is not None:
+            # Let the plugin decide whether to install now: it binds this
+            # instance and installs the C trampoline lazily, only if it already
+            # has commands registered.
+            bind = getattr(qmp_plugin, "bind_qemu_compat", None)
+            if bind is not None:
+                bind(self)
+            else:
+                self.install_qmp_dispatch(qmp_plugin)
+
+    def _open_library(self):
+        """The C seam's own FFI: our declarations, and the engine library opened with them."""
         self.ffi = cffi.FFI()
         cdef_source = self.header_path.read_text() if self.header_path else MINIMAL_CDEF
         # target_long/target_ulong must match the *guest* word size so that
@@ -633,47 +699,8 @@ class QemuCompat:
         if "char *strdup" not in cdef_source:
             cdef_source += "\nchar *strdup(const char *s);\n"
         self.ffi.cdef(cdef_source)
-
         flags = getattr(os, "RTLD_GLOBAL", 0) | getattr(os, "RTLD_NOW", 0)
         self.lib = self.ffi.dlopen(str(self.lib_path), flags=flags)
-        self.libpanda = KVMLibPandaMock(self.lib, self.ffi, self)
-
-        # Typed CPUArchState access (full per-target env: coprocessor,
-        # timer, FPU state). Prefer the compiled CFFI API-mode module
-        # (compiler-verified layout, full bitfield/anonymous-member
-        # support); fall back to the generated ABI-mode *_env.h header.
-        self._env_cdef_loaded = False
-        self._env_ffi = None
-        self._cpu_state_size = None
-        self._load_env_module()
-        self._load_env_cdef()
-
-        self._callback = None
-        self._after_guest_init_callback = None
-        self._bound_hypercall_plugin = None
-        self._pending_exception = None
-        self.arch = QemuArch(self)
-        self._thread_state = threading.local()
-        self._pre_shutdown_cb = None
-        self._qmp_callback = None
-        self._bound_qmp_plugin = None
-        self.panda_args = []
-
-        self._active_instances.append(self)
-        self.set_hypercall_callback(self._dispatch_hypercall)
-        plugin = self.hypercall_plugin
-        if plugin is not None:
-            self.bind_hypercall_plugin(plugin)
-        qmp_plugin = self.qmp_plugin
-        if qmp_plugin is not None:
-            # Let the plugin decide whether to install now: it binds this
-            # instance and installs the C trampoline lazily, only if it already
-            # has commands registered.
-            bind = getattr(qmp_plugin, "bind_qemu_compat", None)
-            if bind is not None:
-                bind(self)
-            else:
-                self.install_qmp_dispatch(qmp_plugin)
 
     def _callback_state(self):
         state = self._thread_state
@@ -820,6 +847,13 @@ class QemuCompat:
         return True
 
     def set_hypercall_callback(self, cb: Callable):
+        if self.pandare2 is not None:
+            # One engine callback for TCG and KVM (the registered numbers only)
+            self._callback = self.ffi.callback(
+                "panda_guest_hypercall_cb_t", cb, error=1,
+                onerror=lambda kind, exc, tb: self._record_callback_exception(exc.with_traceback(tb)))
+            self.lib.panda_set_guest_hypercall_callback(self._callback, self.ffi.NULL)
+            return
         if self.mode == "kvm":
             ctype = (
                 "int(CPUState *, uint64_t, uint64_t, uint64_t, uint64_t, "
@@ -836,6 +870,15 @@ class QemuCompat:
             self.lib.panda_set_guest_hypercall_callback(self._callback, self.ffi.NULL)
 
     def set_after_guest_init_callback(self, cb: Callable):
+        """
+        Call ``cb(machine, opaque)`` once, when the machine is built and before
+        the guest runs, with the BQL held (so it can add MMIO regions). A
+        nonzero result ends the run. pandare2 has no such hook of its own:
+        _run_pandare2 calls it from after_machine_init, with a NULL machine.
+        """
+        if self.pandare2 is not None:
+            self._after_guest_init_callback = cb
+            return
         ctype = "int(MachineState *, void *)"
         self._after_guest_init_callback = self.ffi.callback(ctype)(cb)
         self.lib.panda_set_kvm_after_guest_init_callback(
@@ -932,8 +975,7 @@ class QemuCompat:
                 "custom QMP commands need panda-ng's embedding API")
             return
         if self._qmp_callback is None:
-            ctype = "bool(const char *, const char *, char **, void *)"
-            self._qmp_callback = self.ffi.callback(ctype)(self._dispatch_qmp)
+            self._qmp_callback = self.ffi.callback("panda_qmp_cb_t")(self._dispatch_qmp)
             setter(self._qmp_callback, self.ffi.NULL)
 
     def _dispatch_qmp(self, command_ptr, args_ptr, result_ptr, opaque=None):
@@ -1109,7 +1151,7 @@ class QemuCompat:
 
     @property
     def env_supported(self) -> bool:
-        return self._env_ffi is not None or self._env_cdef_loaded
+        return self.pandare2 is not None or self._env_ffi is not None or self._env_cdef_loaded
 
     def sync_cpu_state(self, cpu):
         """
@@ -1315,12 +1357,44 @@ class QemuCompat:
         return True
 
     def end_analysis(self):
+        if self.pandare2 is not None:
+            self.pandare2.end_analysis()
+            return
         if hasattr(self.lib, "qemu_system_shutdown_request"):
             self.lib.qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT)
         else:
             logger.warning("QEMU library does not expose qemu_system_shutdown_request; end_analysis requested but cannot force shutdown")
 
+    def _run_pandare2(self):
+        p = self.pandare2
+        p.panda_args[self._pd2_prefix:] = self.panda_args[1:]
+        from penguin.common import EMULATION_STOP
+
+        @p.cb_after_machine_init
+        def _machine_up(cpu):
+            if self._after_guest_init_callback is not None:
+                ret = self._after_guest_init_callback(self.ffi.NULL, self.ffi.NULL)
+                if ret:
+                    raise RuntimeError(f"after-guest-init callback failed: {ret}")
+            EMULATION_STOP.machine_up(self.end_analysis)
+            if EMULATION_STOP.requested:
+                logger.info("Stop requested (%s) during startup; shutting down", EMULATION_STOP.reason)
+        try:
+            p.run()
+        finally:
+            if self._pre_shutdown_cb:
+                self._pre_shutdown_cb()
+        if self._pending_exception is not None:
+            exc = self._pending_exception
+            self._pending_exception = None
+            raise exc
+        return 0
+
     def run(self):
+        if self.pandare2 is not None:
+            logger.info("QEMU (pandare2) starting from %s", self.lib_path)
+            logger.debug("QEMU argv: %s", shlex.join(self.panda_args))
+            return self._run_pandare2()
         logger.info("QEMU starting main loop from %s", self.lib_path)
         logger.debug("QEMU argv: %s", shlex.join(self.panda_args))
 

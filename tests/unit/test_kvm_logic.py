@@ -13,7 +13,7 @@ import cffi
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../src")))
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
-from penguin import plugins  # noqa: E402
+from penguin import common, plugins  # noqa: E402
 from pyplugins.compat import qemu_compat  # noqa: E402
 from pyplugins.compat.qemu_compat import (  # noqa: E402
     KVMArch, KVMQemu, MINIMAL_CDEF, QemuCompat, resolve_qemu_paths,
@@ -127,6 +127,8 @@ class TestHypercallRegistry(unittest.TestCase):
         hypercall.logger.exception.assert_called_once()
 
 
+# These drive the direct library seam (a mocked dlopen); the pandare2 seam needs an engine.
+@patch.dict(os.environ, {"PENGUIN_SEAM": "c"})
 class TestKVMQemu(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
@@ -278,6 +280,8 @@ class TestKVMQemu(unittest.TestCase):
             qemu.virtual_memory_read(qemu.ffi.NULL, 0, 1, fmt="ptrlist")
 
 
+# These drive the direct library seam (a mocked dlopen); the pandare2 seam needs an engine.
+@patch.dict(os.environ, {"PENGUIN_SEAM": "c"})
 class TestQmpCallback(unittest.TestCase):
     """Branch coverage for QemuCompat._dispatch_qmp (the QMP command hook).
 
@@ -479,6 +483,8 @@ class TestQmpCallback(unittest.TestCase):
         self.assertEqual(res[0], qemu.ffi.NULL)
 
 
+# These drive the direct library seam (a mocked dlopen); the pandare2 seam needs an engine.
+@patch.dict(os.environ, {"PENGUIN_SEAM": "c"})
 class TestQmpRegistry(unittest.TestCase):
     """Registration semantics owned by the Qmp plugin (no QEMU library needed)."""
 
@@ -536,6 +542,8 @@ class TestQmpRegistry(unittest.TestCase):
             qmp.dispatch("gen", {})
 
 
+# These drive the direct library seam (a mocked dlopen); the pandare2 seam needs an engine.
+@patch.dict(os.environ, {"PENGUIN_SEAM": "c"})
 class TestQmpEmitEvent(unittest.TestCase):
     """Coverage for the outbound QMP event path.
 
@@ -751,6 +759,68 @@ class TestEngineLibraryNames(unittest.TestCase):
             for arch, target in cases.items():
                 lib, _ = resolve_qemu_paths("system", arch)
                 self.assertEqual(lib.name, f"libqemu-system-{target}.so", arch)
+
+
+class FakePanda:
+    """pandare2's Panda() as the seam uses it, without an engine."""
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.panda_args = ["engine"]
+        self.ffi = cffi.FFI()
+        self.ffi.cdef(MINIMAL_CDEF)
+        self.libpanda = MagicMock(spec=[
+            "panda_set_guest_hypercall_callback", "panda_add_mmio_region"])
+        self.after_machine_init = []
+        self.ran_with = None
+
+    def cb_after_machine_init(self, fun):
+        self.after_machine_init.append(fun)
+        return fun
+
+    def end_analysis(self):
+        pass
+
+    def run(self):
+        self.ran_with = list(self.panda_args)
+        for fun in self.after_machine_init:
+            fun(self.ffi.NULL)
+
+
+class TestPandare2Seam(unittest.TestCase):
+    def setUp(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        lib = Path(tmpdir.name) / "libqemu-system-mips.so"
+        lib.write_text("fake")
+        stop = common.EmulationStop()
+        for p in (patch.dict(sys.modules, {"pandare2": MagicMock(Panda=FakePanda)}),
+                  patch.dict(os.environ),
+                  patch.object(common, "EMULATION_STOP", stop)):
+            p.start()
+            self.addCleanup(p.stop)
+        os.environ.pop("PENGUIN_SEAM", None)
+        self.qemu = QemuCompat(str(lib), "mipseb", mode="system")
+        self.addCleanup(QemuCompat._active_instances.remove, self.qemu)
+
+    def test_runs_penguins_command_line(self):
+        self.assertEqual(self.qemu.pandare2.kwargs["arch"], "mips")
+        self.qemu.panda_args = ["qemu", "-M", "malta"]
+        self.assertEqual(self.qemu.run(), 0)
+        self.assertEqual(self.qemu.pandare2.ran_with, ["engine", "-M", "malta"])
+
+    def test_after_guest_init_callback_runs_once_the_machine_is_up(self):
+        # the lib has no panda_set_kvm_after_guest_init_callback here, as in pandare2's bindings
+        cb = MagicMock(return_value=0)
+        self.qemu.set_after_guest_init_callback(cb)
+        cb.assert_not_called()
+        self.qemu.run()
+        cb.assert_called_once_with(self.qemu.ffi.NULL, self.qemu.ffi.NULL)
+
+    def test_after_guest_init_failure_ends_the_run(self):
+        self.qemu.set_after_guest_init_callback(MagicMock(return_value=1))
+        with self.assertRaisesRegex(RuntimeError, "after-guest-init"):
+            self.qemu.run()
 
 
 if __name__ == "__main__":

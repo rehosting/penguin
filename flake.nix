@@ -490,8 +490,11 @@
           };
 
           # The interpreter the image runs: the shared runtime deps plus penguin
-          # itself.
-          pythonEnv = py.withPackages (_ps: penguinRuntimeDeps ++ [ penguin ]);
+          # itself, and pandare2, whose Panda() runs the engine for
+          # pyplugins/compat/qemu_compat.py. mkPandare2Embed is pandare2 on
+          # engine-embed (the default), without the full engine or gdb.
+          pandare2 = panda-ng.lib.${system}.mkPandare2Embed { } py.pkgs;
+          pythonEnv = py.withPackages (_ps: penguinRuntimeDeps ++ [ penguin pandare2 ]);
 
           # The same interpreter plus the test runner, for checks.unit-tests.
           # src/pyproject.toml's [test] extra is penguinRuntimeDeps + pytest, so
@@ -556,6 +559,7 @@
             penguinRuntimeDeps
             ++ [
               penguin
+              pandare2
               sphinxLastUpdatedByGit
             ]
             ++ (with ps; [
