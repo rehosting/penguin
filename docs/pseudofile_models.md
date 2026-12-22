@@ -218,7 +218,8 @@ last time and some of the callers. It covers three `provenance` values:
 `summary.json` has the totals and the five most-used entries as
 `default_answers`. A process that makes thousands of reads per second of one of
 these is probably looping on an answer it can't use. `/sys` and `/proc/sys`
-nodes, and the driver's default `mmap`, are not counted. Projects created before
+nodes, the driver's default `mmap`, and terminal ioctls (`isatty()` and the like)
+are not counted. Projects created before
 the `expert` tag existed need a new `penguin init` for those entries to count.
 
 Leave `provenance` unset on models you author intentionally — only tagged

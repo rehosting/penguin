@@ -37,6 +37,10 @@ Entries in `pseudofiles_failures.yaml` are ranked by impact
 `suggest` is a valid `pseudofiles:` value: paste it into your config as
 `pseudofiles: {<path>: <suggest block>}` and refine from there.
 
+An entry without `suggest` is a real failure for which no model would help, such
+as a shell pattern that matched nothing (`/sys/class/net/wl*`), a process's own
+file, or a dotted sysctl key (see `model_would_not_help`).
+
 Usage
 -----
 
@@ -83,7 +87,7 @@ failures_header = """\
 # Guest accesses to unmodeled /dev, /proc, and /sys paths, ranked by impact
 # (crashing_callers >> crashing_callers_by_name >> distinct_callers > hits).
 #
-# Each entry's `suggest` block is a heuristic starting model and is a valid
+# An entry's `suggest` block, if it has one, is a heuristic starting model and is a valid
 # `pseudofiles:` value -- paste it into your config as:
 #   pseudofiles:
 #     <path>:
@@ -101,6 +105,7 @@ defaults_header = """\
 # provenance: default   stub for a path found by static analysis
 #             expert    built-in list applied to every target
 #             implicit  the config has no model for this op (poll says "ready")
+# Terminal ioctls (isatty() and the like) are not counted.
 # first/last are seconds since the run started. callers are sampled (hits 1, 2,
 # 4, 8, ...), so a rare caller can be missing. If the run was killed, the last
 # few samples can be missing too.
@@ -127,9 +132,117 @@ def path_interesting(path: str) -> bool:
     return False
 
 
-def ignore_cmd(ioctl: int) -> bool:
+# MIPS and PowerPC number many terminal ioctls with type 't' (0x74) instead of
+# 'T' (0x54). PPP uses 't' too (PPPIOCGFLAGS is _IOR('t', 90, int)), as do some
+# other drivers, so these are whole command numbers, not a range. They are every
+# 0x74 command in the arch's uapi asm/ioctls.h (same in 4.10 and 6.13, 32 and 64 bit).
+MIPS_TTY_CMDS = frozenset({
+    0x7400, 0x7401,                  # TIOCGETD, TIOCSETD
+    0x7408, 0x7409, 0x740A,          # TIOCGETP, TIOCSETP, TIOCSETN
+    0x740D, 0x740E,                  # TIOCEXCL, TIOCNXCL
+    0x7416,                          # TIOCGSID
+    0x741A, 0x741B, 0x741C, 0x741D,  # TIOCMSET, TIOCMBIS, TIOCMBIC, TIOCMGET
+    0x7472, 0x7474, 0x7475,          # TIOCOUTQ, TIOCGLTC, TIOCSLTC
+    0x80087467, 0x40087468,          # TIOCSWINSZ, TIOCGWINSZ
+    0x80047476, 0x40047477,          # TIOCSPGRP, TIOCGPGRP
+    0x80047478,                      # TIOCCONS
+})
+POWERPC_TTY_CMDS = frozenset({
+    0x40067408, 0x80067409, 0x8006740A,  # TIOCGETP, TIOCSETP, TIOCSETN
+    0x80067411, 0x40067412,              # TIOCSETC, TIOCGETC
+    0x402C7413,                          # TCGETS
+    0x802C7414, 0x802C7415, 0x802C7416,  # TCSETS, TCSETSW, TCSETSF
+    0x40147417,                          # TCGETA
+    0x80147418, 0x80147419, 0x8014741C,  # TCSETA, TCSETAW, TCSETAF
+    0x2000741D, 0x2000741E, 0x2000741F,  # TCSBRK, TCXONC, TCFLSH
+    0x80087467, 0x40087468,              # TIOCSWINSZ, TIOCGWINSZ
+    0x2000746E, 0x2000746F,              # TIOCSTART, TIOCSTOP
+    0x40047473,                          # TIOCOUTQ
+    0x40067474, 0x80067475,              # TIOCGLTC, TIOCSLTC
+    0x80047476, 0x40047477,              # TIOCSPGRP, TIOCGPGRP
+})
+
+
+def arch_tty_cmds(arch: str) -> frozenset:
+    """Terminal ioctls outside 0x5400-0x54ff on a config arch name."""
+    if arch.startswith("mips"):
+        return MIPS_TTY_CMDS
+    if arch.startswith("powerpc"):
+        return POWERPC_TTY_CMDS
+    return frozenset()
+
+
+# The arch_tty_cmds() programs try on every stdio stream: TIOCGWINSZ (ls, and
+# isatty() in some libcs) and TCGETS (isatty() in the others).
+COMMON_TTY_CMDS = frozenset({0x40087468, 0x402C7413})
+
+
+def ignore_cmd(ioctl: int, arch: str = "") -> bool:
     """Ignore TTY ioctls, see ioctls.h for T*, TC*, and TIO* ioctls."""
-    return 0x5400 <= ioctl <= 0x54FF
+    # A 64-bit guest's register can hold the 32-bit command sign-extended.
+    ioctl &= 0xFFFFFFFF
+    return 0x5400 <= ioctl <= 0x54FF or ioctl in arch_tty_cmds(arch)
+
+
+SYSCTL_ROOT = "/proc/sys/"
+# The kernel makes these directories, one per network interface, and interface
+# names can contain dots (eth0.1).
+SYSCTL_INTERFACE_DIR = re.compile(r"net/(?:ipv4|ipv6|mpls)/(?:conf|neigh)/[^/]+")
+# Shell pattern characters, left in a path when the pattern matched nothing
+SHELL_PATTERN = re.compile(r"[*?]|\[[^/\]]+\]")
+PROCESS_PATH = re.compile(r"/proc/(?:PID|self|thread-self)(?:/|$)")
+# The kernel always provides these, and scripts rely on what they do
+STANDARD_DEVICES = frozenset({"/dev/null", "/dev/zero", "/dev/full", "/dev/tty"})
+
+
+def is_sysctl_key(path: str) -> bool:
+    """
+    Whether a /proc/sys path still has sysctl's own syntax in it: a dotted key
+    (net.ipv4.ip_forward, net/ipv4.ip_forward) or a setting (ip_forward=1). The
+    dots of an interface's directory (net/ipv4/conf/eth0.1/forwarding) are part
+    of a real name and don't count. As the last component they do: there is a
+    directory there, not a file, and sysctl tries conf/default.arp_ignore too.
+    """
+    if not path.startswith(SYSCTL_ROOT):
+        return False
+    name = path[len(SYSCTL_ROOT):]
+    return "=" in name or "." in re.sub(SYSCTL_INTERFACE_DIR.pattern + "/", "", name, count=1)
+
+
+def is_sysctl_probe(syscall: str, filename: str, path: str) -> bool:
+    """
+    Whether this failure is BusyBox `sysctl` working out where a key's dots are
+    slashes. From inside /proc/sys it calls access() on "net.ipv4.ip_forward",
+    "net.ipv4", ... and expects most to fail. Old versions also stat() the result
+    with the value still on it ("net/ipv4/ip_forward=1"). It then opens the file
+    it settled on, so a sysctl that is really missing still fails in open().
+    """
+    if filename.startswith("/") or not is_sysctl_key(path):
+        return False
+    return "access" in syscall or ("stat" in syscall and "=" in filename)
+
+
+def model_would_not_help(path: str, sysctl_keys) -> bool:
+    """
+    Whether a model at this path can't work or breaks the guest, so none should
+    be suggested. `sysctl_keys` are the is_sysctl_key() paths the guest tried.
+    """
+    if path in STANDARD_DEVICES or PROCESS_PATH.match(path) or SHELL_PATTERN.search(path):
+        return True
+    if not path.startswith(SYSCTL_ROOT):
+        return False
+    name = path[len(SYSCTL_ROOT):]
+    return (
+        # A file with this name makes BusyBox sysctl stop at the wrong prefix
+        is_sysctl_key(path)
+        # sysctl tried this as the directory of a longer key (net/netfilter in
+        # net.netfilter.nf_conntrack_max)
+        or any(key.startswith(path + ".") for key in sysctl_keys)
+        # A directory the kernel makes when the interface appears
+        or SYSCTL_INTERFACE_DIR.fullmatch(name) is not None
+        # A mounted filesystem: the sysctl plugin refuses models in it
+        or name.startswith("fs/binfmt_misc/")
+    )
 
 
 def ignore_ioctl_path(path: str) -> bool:
@@ -290,10 +403,12 @@ class PseudofileTracker(Plugin):
         self.log_modeled = "all" in self.logging_enabled or "modeled" in self.logging_enabled
 
         self.ENOENT = 2
+        self.arch = ((self.config or {}).get("core") or {}).get("arch") or ""
         self.file_failures = {}
         self.start_time = time.time()
         self.default_answers = {}  # (path, op, cmd or None) -> record
         self._next_defaults_dump = 0.0
+        self.sysctl_keys = set()  # every is_sysctl_key() path, reported or not
 
         # 1. Output the Models File
         if self.log_modeled and self.config and "pseudofiles" in self.config:
@@ -386,13 +501,20 @@ class PseudofileTracker(Plugin):
         # ---------------------------------------------------------
         # Only "sys_ioctl" is needed because the C proxy's normalize_syscall_name
         # transparently folds "compat_sys_ioctl" into the same hash bucket!
-        # TTY ioctls (0x5400-0x54ff) are dropped by ignore_cmd() anyway, and
-        # they are most of the -ENOTTYs: libc's isatty() (TCGETS) on every
-        # stdio stream that isn't a tty. Keep them in the guest: one hook
-        # below the range, one above. (The kernel compares the command as a
-        # signed long, so a 32-bit command with the top bit set lands in the
-        # "below" hook: still delivered, never dropped.)
-        for cmd_filter in (ValueFilter.less(0x5400), ValueFilter.greater(0x54FF)):
+        # TTY ioctls are dropped by ignore_cmd() anyway, and they are most of
+        # the -ENOTTYs: libc's isatty() (TCGETS) on every stdio stream that
+        # isn't a tty. Keep them in the guest: one hook below 0x5400-0x54ff,
+        # one above, split again at the arch's own common ones. Its rare ones
+        # are left to ignore_cmd(), to not add a hook for each. (The kernel
+        # compares the command as a signed long, so a 32-bit command with the
+        # top bit set lands in the "below" hook: still delivered, never dropped.)
+        cmd_filters = [ValueFilter.less(0x5400)]
+        above = 0x54FF
+        for cmd in sorted(arch_tty_cmds(self.arch) & COMMON_TTY_CMDS):
+            cmd_filters.append(ValueFilter.range(above + 1, cmd - 1))
+            above = cmd
+        cmd_filters.append(ValueFilter.greater(above))
+        for cmd_filter in cmd_filters:
             syscalls.syscall(
                 "sys_ioctl", on_return=True,
                 arg_filters=[None, cmd_filter],
@@ -408,7 +530,7 @@ class PseudofileTracker(Plugin):
             filename = yield from mem.read_str(filename_ptr)
             if filename:
                 path = yield from self._resolve_absolute_path(AT_FDCWD, filename)
-                yield from self._log_open_failure(proto, path, args)
+                yield from self._log_open_failure(proto, path, args, filename)
 
     def _handle_enoent_arg1(self, regs, proto, syscall, dfd_raw, filename_ptr, *args):
         """Triggered when arg1 syscalls fail with -ENOENT."""
@@ -419,7 +541,7 @@ class PseudofileTracker(Plugin):
             filename = yield from mem.read_str(filename_ptr)
             if filename:
                 path = yield from self._resolve_absolute_path(dfd, filename)
-                yield from self._log_open_failure(proto, path, args)
+                yield from self._log_open_failure(proto, path, args, filename)
 
     def _handle_ioctl_enotty(self, regs, proto, syscall, fd_arg, cmd, arg):
         """Triggered when ioctl returns -ENOTTY (-25)."""
@@ -428,16 +550,20 @@ class PseudofileTracker(Plugin):
             path = yield from osi.get_fd_name(fd_arg)
             if not path or not path_interesting(path):
                 return
-            if ignore_ioctl_path(path) or ignore_cmd(cmd):
+            if ignore_ioctl_path(path) or ignore_cmd(cmd, self.arch):
                 return
             caller = yield from self._get_caller()
             self.log_ioctl_failure(path, cmd, caller=caller)
 
-    def _log_open_failure(self, proto, path, args):
+    def _log_open_failure(self, proto, path, args, filename):
         """Filter, attribute, and record an -ENOENT path failure."""
         path = self._normalize_path(path)
         if path is None:
             return
+        if is_sysctl_key(path):
+            self.sysctl_keys.add(path)
+            if is_sysctl_probe(proto.name, filename, path):
+                return
         caller = yield from self._get_caller()
         self.centralized_log(path, "open", caller=caller,
                              intents=self._open_intents(proto, args))
@@ -461,6 +587,10 @@ class PseudofileTracker(Plugin):
             self.logger.debug(f"Failed to resolve calling process: {e}")
         return None
 
+    def _is_tty_ioctl(self, op, cmd) -> bool:
+        """Whether an access to a model is a terminal ioctl (see ignore_cmd)."""
+        return op == "ioctl" and cmd is not None and ignore_cmd(cmd, self.arch)
+
     def record_default_hit(self, path, op, details=None):
         """Record that a synthesized default model actively served an access.
 
@@ -469,7 +599,7 @@ class PseudofileTracker(Plugin):
         active default surfaces as "needs a real model". Called by the
         Pseudofiles plugin, already deduplicated per (op, cmd) at the model.
         """
-        if not self.log_missing:
+        if not self.log_missing or self._is_tty_ioctl(op, (details or {}).get("cmd")):
             return
         path = self._normalize_path(path)
         if path is None:
@@ -486,9 +616,9 @@ class PseudofileTracker(Plugin):
         guest who is calling, and only writes the file, when the count reaches a
         power of two, and it spends at most about 5% of the time on writing:
         firmware that touches many nodes would otherwise rewrite a large file
-        for each one.
+        for each one. Terminal ioctls are left out, as they are of the failures.
         """
-        if not self.log_missing:
+        if not self.log_missing or self._is_tty_ioctl(op, cmd):
             return
         now = round(time.time() - self.start_time, 3)
         rec = self.default_answers.setdefault((path, op, cmd), {
@@ -601,7 +731,7 @@ class PseudofileTracker(Plugin):
                 ]
             entry["events"] = events
             suggest = suggest_models(record["events"], record["intents"])
-            if suggest:
+            if suggest and not model_would_not_help(path, self.sysctl_keys):
                 entry["suggest"] = suggest
             rendered[path] = entry
 

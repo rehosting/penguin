@@ -54,9 +54,12 @@ class _Osi:
         return self.fd_name
 
 
-def _load(tmp_path, isf, mem=None, osi=None, args=None):
+def _load(tmp_path, isf, mem=None, osi=None, args=None, arch=None):
+    args = dict(args or {})
+    if arch:
+        args["conf"] = {"core": {"arch": arch}}
     lp = load_pyplugin(
-        TRACKER, outdir=tmp_path, real_isf=isf, args=dict(args or {}),
+        TRACKER, outdir=tmp_path, real_isf=isf, args=args,
         doubles={"mem": mem or _Mem(), "osi": osi or _Osi()},
     )
     # The handlers normalize raw retvals via panda; tests pass signed values.
@@ -77,6 +80,8 @@ def _filter_matches(vft, f, value, string):
         return value < f.value
     if t == vft.SYSCALLS_HC_FILTER_GREATER:
         return value > f.value
+    if t == vft.SYSCALLS_HC_FILTER_RANGE:
+        return f.min_value <= value <= f.max_value
     if t == vft.SYSCALLS_HC_FILTER_STR_STARTSWITH:
         return string.startswith(pat)
     if t == getattr(vft, "SYSCALLS_HC_FILTER_STR_NOT_STARTSWITH", None):
@@ -304,11 +309,11 @@ def test_ioctl_tty_cmds_and_proc_paths_ignored(tmp_path, igloo_ko_isf):
 def test_record_default_hit_lands_in_events(tmp_path, igloo_ko_isf):
     lp = _load(tmp_path, igloo_ko_isf)
     lp.plugin.record_default_hit("/dev/stub", "read")
-    lp.plugin.record_default_hit("/dev/stub", "ioctl", details="cmd 0x31f")
+    lp.plugin.record_default_hit("/dev/stub", "ioctl", details={"cmd": 0x31F})
     _, data = _failures(lp)  # record_default_hit flushes itself
     entry = data["/dev/stub"]
     assert entry["events"]["default_read"]["count"] == 1
-    assert entry["events"]["default_ioctl"]["details"] == ["cmd 0x31f"]
+    assert entry["events"]["default_ioctl"]["details"] == [{"cmd": 0x31F}]
     # default hits carry no caller identity and must not pollute callers
     assert "callers" not in entry
     assert entry["impact"]["hits"] == 2
@@ -371,6 +376,166 @@ def test_ioctl_hooks_split_around_the_tty_range(tmp_path, igloo_ko_isf):
     for cmd in (0x5400, 0x5401, 0x54FF):
         assert _kernel_dispatch(lp, "sys_ioctl", -25, 4, cmd, 0) == 0, hex(cmd)
     assert _kernel_dispatch(lp, "sys_ioctl", -22, 4, 0x6700, 0) == 0  # not -ENOTTY
+
+
+# 't' (0x74) commands from the kernel's uapi headers, as MIPS and PowerPC number them
+TIOCGWINSZ, TIOCSWINSZ, TIOCGPGRP = 0x40087468, 0x80087467, 0x40047477
+TCGETS_PPC, TCFLSH_PPC, TIOCMGET_MIPS = 0x402C7413, 0x2000741F, 0x741D
+NOT_TTY = {
+    "PPPIOCGFLAGS": 0x4004745A, "PPPIOCSFLAGS": 0x80047459, "PPPIOCNEWUNIT": 0xC004743E,
+    "PPPIOCATTCHAN": 0x80047438, "PPPIOCDISCONN": 0x20007439, "PPPIOCGCHAN": 0x40047437,
+    "PPPIOCGL2TPSTATS": 0x40487436, "TOSH_SMM": 0xC0187490,
+    # a terminal ioctl's number (104, 19) with another size or direction
+    "vendor 104": 0x40047468, "vendor 104 write": 0x80087468, "vendor 19": 0x40047413,
+}
+
+
+@pytest.mark.parametrize("arch, tty, other", [
+    ("mipseb", [TIOCGWINSZ, TIOCSWINSZ, TIOCGPGRP, TIOCMGET_MIPS], [TCGETS_PPC, TCFLSH_PPC]),
+    ("mips64el", [TIOCGWINSZ, TIOCSWINSZ, TIOCGPGRP, TIOCMGET_MIPS], [TCGETS_PPC, TCFLSH_PPC]),
+    ("powerpc", [TIOCGWINSZ, TIOCSWINSZ, TIOCGPGRP, TCGETS_PPC, TCFLSH_PPC], [TIOCMGET_MIPS]),
+    ("powerpc64le", [TIOCGWINSZ, TIOCGPGRP, TCGETS_PPC, TCFLSH_PPC], [TIOCMGET_MIPS]),
+    ("armel", [], [TIOCGWINSZ, TIOCSWINSZ, TIOCGPGRP, TCGETS_PPC, TIOCMGET_MIPS]),
+])
+def test_tty_ioctls_per_arch(tmp_path, igloo_ko_isf, arch, tty, other):
+    """Terminal ioctls with type 0x74 are left out on the arches that use it.
+    Everything else reaches exactly one hook and is reported."""
+    lp = _load(tmp_path, igloo_ko_isf, osi=_Osi(fd_name="/dev/ppp"), arch=arch)
+    for cmd in tty + [0x5401, 0x5413]:
+        for value in {cmd, cmd - (1 << 32) if cmd >> 31 else cmd}:  # sign-extended or not
+            assert _kernel_dispatch(lp, "sys_ioctl", -25, 4, value, 0) <= 1, hex(cmd)
+    lp.plugin.dump_results()
+    assert _failures(lp)[1] == {}
+
+    kept = other + list(NOT_TTY.values()) + [
+        0, 0x53FF, 0x5500, 0x7402, TIOCGWINSZ - 1, TIOCGWINSZ + 1, TCGETS_PPC - 1, TCGETS_PPC + 1]
+    for cmd in kept:
+        assert _kernel_dispatch(lp, "sys_ioctl", -25, 4, cmd, 0) == 1, hex(cmd)
+    lp.finalize()
+    assert set(_failures(lp)[1]["/dev/ppp"]["events"]["ioctl"]) == set(kept)
+
+
+@pytest.mark.parametrize("arch, dropped", [
+    ("mipsel", [TIOCGWINSZ]), ("powerpc", [TIOCGWINSZ, TCGETS_PPC]), ("x86_64", [])])
+def test_common_tty_ioctls_stay_in_the_guest(tmp_path, igloo_ko_isf, arch, dropped):
+    lp = _load(tmp_path, igloo_ko_isf, osi=_Osi(fd_name="/dev/x"), arch=arch)
+    for cmd in (0x5400, 0x54FF, TIOCGWINSZ, TCGETS_PPC):
+        hooks = 0 if cmd < 0x5500 or cmd in dropped else 1
+        assert _kernel_dispatch(lp, "sys_ioctl", -25, 4, cmd, 0) == hooks, hex(cmd)
+
+
+# --- failures with no useful model ------------------------------------------- #
+
+def _access(lp, mem, name, proto="sys_access"):
+    """A relative access() from a process inside /proc/sys, like BusyBox sysctl."""
+    mem.s = name
+    lp.dispatch_syscall(proto, None, _proto(proto), _syscall(), 0xBEEF, 0, on_return=True)
+
+
+def _sysctl(lp, mem, setting, exists):
+    """BusyBox's sysctl_dots_to_slashes(), then the open of the result."""
+    name, last = list(setting), -1
+    again = True
+    while again:
+        again = False
+        for i in range(len(name), last, -1):
+            if i < len(name) and name[i] != ".":
+                continue
+            prefix = "".join(name[:i])
+            if prefix in exists:
+                if i < len(name):
+                    name[i] = "/"
+                    last, again = i, True
+                break
+            _access(lp, mem, prefix)
+    path = "".join(name)
+    if path not in exists:                  # 1.19: is it a directory to list?
+        _access(lp, mem, path, proto="sys_stat64")
+    path = path.split("=")[0]
+    if path not in exists:
+        mem.s = path
+        _open_enoent(lp, flags=0o1)
+
+
+NET = {"net/ipv4/conf/default", "net/ipv4/conf/default/arp_ignore", "net", "net/ipv4", "net/ipv4/ip_forward", "net/ipv4/conf", "net/ipv4/conf/eth0", "kernel"}
+
+
+def _sysctl_run(tmp_path, isf, *settings):
+    mem = _Mem()
+    lp = _load(tmp_path, isf, mem=mem, osi=_Osi("sysctl", fd_name="/proc/sys"))
+    for setting in settings:
+        _sysctl(lp, mem, setting, NET)
+    lp.finalize()
+    return {k[len("/proc/sys/"):]: v.get("suggest") for k, v in _failures(lp)[1].items()}
+
+
+def test_sysctl_that_exists_reports_nothing(tmp_path, igloo_ko_isf):
+    assert _sysctl_run(tmp_path, igloo_ko_isf, "net.ipv4.ip_forward=1", "net.ipv4.ip_forward",
+                       "net.ipv4.conf.default.arp_ignore=1") == {}
+
+
+def test_missing_sysctl_is_still_reported(tmp_path, igloo_ko_isf):
+    discard = {"model": "discard"}
+    assert _sysctl_run(tmp_path, igloo_ko_isf, "net.ipv4.invented=1", "kernel.other=1.2") == {
+        "net/ipv4/invented": {"write": discard}, "kernel/other": {"write": discard}}
+
+
+def test_missing_sysctl_directory_is_reported_without_a_model(tmp_path, igloo_ko_isf):
+    # A file at net/netfilter would stop the sysctls in it from ever working
+    assert _sysctl_run(tmp_path, igloo_ko_isf, "net.netfilter.nf_conntrack_max=9") == {
+        "net/netfilter": None, "net/netfilter.nf_conntrack_max": None}
+
+
+@pytest.mark.parametrize("path, suggested", [
+    ("/proc/sys/net/ipv4/conf/eth0.1/forwarding", True),
+    ("/proc/sys/net/ipv6/neigh/br0.10/retrans_time_ms", True),
+    ("/proc/sys/kernel/invented", True),
+    ("/sys/devices/platform/10000000.wmac/eeprom", True),
+    ("/sys/bus/usb/devices/1-1:1.0/authorized", True),
+    ("/dev/invented.0", True),
+    ("/dev/nullx", True),
+    ("/dev/a=b", True),
+    ("/proc/device.d/x", True),
+    ("/proc/selfish", True),
+    ("/proc/sys/net.ipv4", False),
+    ("/proc/sys/net/ipv4.ip_forward", False),
+    ("/proc/sys/net/ipv4/conf/eth0.1/forwarding.x", False),
+    ("/proc/sys/net/ipv4/conf/eth0.1", False),
+    ("/proc/sys/net/ipv4/tcp_ecn=0", False),
+    ("/proc/sys/fs/binfmt_misc/python3.11", False),
+    ("/sys/devices/invented/net/*/name", False),
+    ("/dev/mtd?", False),
+    ("/dev/mtd[0-9]", False),
+    ("/proc/12/exe", False),
+    ("/proc/self/attr/current", False),
+    ("/dev/null", False),
+    ("/dev/zero", False),
+    ("/dev/full", False),
+    ("/dev/tty", False),
+])
+def test_every_opened_path_is_reported_but_not_always_suggested(
+        tmp_path, igloo_ko_isf, path, suggested):
+    lp = _load(tmp_path, igloo_ko_isf, mem=_Mem(path), osi=_Osi(fd_name=path))
+    _open_enoent(lp)
+    if path.startswith("/dev/"):
+        assert _kernel_dispatch(lp, "sys_ioctl", -25, 4, 0x6700, 0) == 1
+    lp.finalize()
+    _, data = _failures(lp)
+    assert len(data) == 1
+    assert ("suggest" in next(iter(data.values()))) == suggested
+
+
+def test_only_sysctls_own_probe_is_left_out(tmp_path, igloo_ko_isf):
+    """The same name from stat() or as an absolute path is not that probe."""
+    mem = _Mem()
+    lp = _load(tmp_path, igloo_ko_isf, mem=mem, osi=_Osi(fd_name="/proc/sys"))
+    _access(lp, mem, "kernel.a")
+    _access(lp, mem, "kernel/invented")
+    _access(lp, mem, "kernel.b", proto="sys_stat")
+    _access(lp, mem, "/proc/sys/kernel.c")
+    lp.finalize()
+    assert set(_failures(lp)[1]) == {
+        "/proc/sys/kernel/invented", "/proc/sys/kernel.b", "/proc/sys/kernel.c"}
 
 
 # --- in-kernel path filtering ------------------------------------------------ #
@@ -496,6 +661,36 @@ def test_default_answers_are_counted_with_sampled_callers(tmp_path, igloo_ko_isf
     assert data["/dev/quiet"]["ioctl"][0x1234]["provenance"] == "expert"
     # the failures view is a separate file and doesn't change
     assert _failures(lp)[1] == {}
+
+
+@pytest.mark.parametrize("arch, tty", [
+    ("mipseb", [0x5401, TIOCGWINSZ, TIOCSWINSZ, TIOCMGET_MIPS]),
+    ("powerpc", [0x5413, TCGETS_PPC, TCFLSH_PPC]),
+    ("armel", [0x5401])])
+def test_default_answers_leave_out_terminal_ioctls(tmp_path, igloo_ko_isf, arch, tty):
+    lp = _load(tmp_path, igloo_ko_isf, arch=arch)
+    kept = list(NOT_TTY.values()) + ([TIOCGWINSZ] if arch == "armel" else [])
+    for cmd in tty + kept:
+        drive(lp.plugin.count_default_answer("/dev/stub", "ioctl", cmd, "default"))
+        lp.plugin.record_default_hit("/dev/stub", "ioctl", {"cmd": cmd})
+    lp.finalize()
+    assert set(_defaults(tmp_path)["/dev/stub"]["ioctl"]) == set(kept)
+    details = _failures(lp)[1]["/dev/stub"]["events"]["default_ioctl"]["details"]
+    assert [d["cmd"] for d in details] == kept
+
+
+def test_answers_from_a_harmful_default_model_are_shown_without_a_suggestion(tmp_path, igloo_ko_isf):
+    """If Penguin's own model is at such a path, its hits are what to look at."""
+    lp = _load(tmp_path, igloo_ko_isf, mem=_Mem("/dev/null"))
+    _open_enoent(lp)
+    drive(lp.plugin.count_default_answer("/dev/null", "read"))
+    for path in ("/dev/null", "/proc/sys/net.ipv4"):
+        lp.plugin.record_default_hit(path, "read")
+    lp.finalize()
+    _, data = _failures(lp)
+    assert set(data) == {"/dev/null", "/proc/sys/net.ipv4"}
+    assert not any("suggest" in entry for entry in data.values())
+    assert _defaults(tmp_path)["/dev/null"]["read"]["count"] == 1
 
 
 def test_default_answers_file_is_not_rewritten_for_every_node(tmp_path, igloo_ko_isf, monkeypatch):
