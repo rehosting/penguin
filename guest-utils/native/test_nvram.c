@@ -14,6 +14,8 @@ void print_usage(const char *progname) {
     printf("Commands:\n");
     printf("  get <key>           Get value for the specified key\n");
     printf("  set <key> <value>   Set key to the specified value\n");
+    printf("  unset <key>         Remove the specified key\n");
+    printf("  clear               Remove all keys\n");
     printf("  show                Show all NVRAM variables (if supported)\n");
     printf("  help                Show this help message\n");
     printf("\n");
@@ -74,6 +76,29 @@ int cmd_set(int argc, char *argv[]) {
     }
 }
 
+int cmd_unset(int argc, char *argv[]) {
+    if (argc < 3) {
+        fprintf(stderr, "Error: unset command requires a key\n");
+        return 1;
+    }
+
+    int (*real_nvram_unset)(const char*) = dlsym(RTLD_DEFAULT, "nvram_unset");
+    if (!real_nvram_unset) {
+        fprintf(stderr, "Error: nvram_unset not available: %s\n", dlerror());
+        return 1;
+    }
+    return real_nvram_unset(argv[2]) ? 0 : 1;
+}
+
+int cmd_clear(int argc, char *argv[]) {
+    int (*real_nvram_clear)(void) = dlsym(RTLD_DEFAULT, "nvram_clear");
+    if (!real_nvram_clear) {
+        fprintf(stderr, "Error: nvram_clear not available: %s\n", dlerror());
+        return 1;
+    }
+    return real_nvram_clear() ? 0 : 1;
+}
+
 int cmd_show(int argc, char *argv[]) {
     printf("Show command not implemented (libnvram doesn't provide enumeration)\n");
     return 0;
@@ -91,6 +116,10 @@ int main(int argc, char *argv[]) {
         return cmd_get(argc, argv);
     } else if (strcmp(command, "set") == 0) {
         return cmd_set(argc, argv);
+    } else if (strcmp(command, "unset") == 0) {
+        return cmd_unset(argc, argv);
+    } else if (strcmp(command, "clear") == 0) {
+        return cmd_clear(argc, argv);
     } else if (strcmp(command, "show") == 0) {
         return cmd_show(argc, argv);
     } else if (strcmp(command, "help") == 0 || strcmp(command, "--help") == 0 || strcmp(command, "-h") == 0) {

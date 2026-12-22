@@ -20,6 +20,11 @@ plugins:
         type: file_contains
         file: kffi_test.txt
         string: "Calling program is /igloo/utils/send_syscall"
+      # size_t comes from the arch's musl headers.
+      kffi+cdef_sizes:
+        type: file_contains
+        file: kffi_test.txt
+        string: "cdef type sizes match the arch"
       # More than eight argument words both ways (word mode), or the refusals
       # of a driver that predates it.
       kffi+wide:
