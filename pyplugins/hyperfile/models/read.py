@@ -32,7 +32,7 @@ class ReadBufWrapper:
         """
         report = getattr(self, "_report_default", None)
         if report:
-            report("read")
+            yield from report("read")
         size_val = int(size)
 
         if isinstance(self._data, bytes):

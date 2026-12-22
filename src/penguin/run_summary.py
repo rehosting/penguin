@@ -40,6 +40,13 @@ Schema (``schema_version`` 4)
 - ``unmodeled_pseudofiles`` (int|null): number of distinct paths in
   ``pseudofiles_failures.yaml``; ``null`` if the tracker didn't run or its
   file is empty or unparseable.
+- ``default_answers`` (dict|null): how often the guest was answered by a
+  pseudofile model that Penguin chose rather than one written for the target,
+  from ``pseudofiles_defaults.yaml``: ``{paths, hits, top}``. ``top`` lists up
+  to 5 ``{path, op, cmd, provenance, hits, per_s, callers}``, most hits first;
+  ``cmd`` is set for ioctls only, and ``per_s`` is null for a single hit. A
+  high ``per_s`` can mean a process spinning on an answer it can't use.
+  ``null`` if the tracker didn't run or its file is empty or unparseable.
 - ``devfs_failures`` (int|null): number of /dev nodes penguin meant to
   create but did not, from ``devfs_failures.yaml`` (the guest driver refused
   the device, or two modeled paths conflict, e.g. ``/dev/X`` and
@@ -280,6 +287,27 @@ def _load_path_map(result_dir: str, name: str) -> dict | None:
     return data
 
 
+def _default_answers(result_dir: str):
+    """Digest pseudofiles_defaults.yaml; None if it is absent or unusable."""
+    data = _load_path_map(result_dir, "pseudofiles_defaults.yaml")
+    if data is None:
+        return None
+    rows = []
+    for name, ops in data.items():
+        for op, rec in ops.items():
+            # ioctl records are one level deeper, keyed by command
+            for cmd, r in [(None, rec)] if "count" in rec else rec.items():
+                span = r["last"] - r["first"]
+                rows.append({
+                    "path": name, "op": op, "cmd": cmd,
+                    "provenance": r["provenance"], "hits": r["count"],
+                    "per_s": round(r["count"] / span, 1) if span > 0 else None,
+                    "callers": r["callers"],
+                })
+    rows.sort(key=lambda r: r["hits"], reverse=True)
+    return {"paths": len(data), "hits": sum(r["hits"] for r in rows), "top": rows[:5]}
+
+
 def _count(data: dict | None) -> int | None:
     return None if data is None else len(data)
 
@@ -396,6 +424,7 @@ def build_run_summary(
         "binds": _load_binds(result_dir),
         "crashes": load_crash_records(result_dir),
         "unmodeled_pseudofiles": _count(failures),
+        "default_answers": _default_answers(result_dir),
         "devfs_failures": _count(_load_path_map(result_dir, "devfs_failures.yaml")),
         "stalled_threads": _count_stalled_threads(result_dir),
         "portal_dropped": portal_dropped,

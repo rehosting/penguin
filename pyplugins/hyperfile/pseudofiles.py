@@ -119,6 +119,10 @@ class Pseudofiles(Plugin):
             return
         tracker.record_default_hit(path, op, details)
 
+    def _count_default_answer(self, path, op, cmd, provenance):
+        """Forward every answer from a model nobody wrote for this target."""
+        yield from plugins.pseudofile_tracker.count_default_answer(path, op, cmd, provenance)
+
     # 1. MAPPING LEGACY NAMES TO NEW CLASSES
     # --------------------------------------
     read_models = {
@@ -520,7 +524,7 @@ class Pseudofiles(Plugin):
         if poll_conf:
             return self._resolve_mixin("poll", poll_conf), self._translate_kwargs("poll", poll_conf)
         if filename.startswith("/dev/"):
-            return PollAlwaysReady, {}
+            return PollAlwaysReady, {"poll_provenance": "implicit"}
         return None, {}
 
     def _import_backing_module(self, path):
@@ -651,6 +655,7 @@ class Pseudofiles(Plugin):
         all_kwargs['fs'] = getattr(BaseClass, 'FS', None)
         if self._tracking:
             all_kwargs['default_hit_cb'] = self._record_default_hit
+            all_kwargs['default_answer_cb'] = self._count_default_answer
 
         # --- Compatibility bridge for SysctlFile ---
         # If the old config uses a const_buf read mixin to set a static sysctl value,

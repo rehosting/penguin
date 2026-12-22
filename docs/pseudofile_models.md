@@ -206,6 +206,21 @@ activity into `pseudofiles_failures.yaml` (events `default_read`,
 commands), so a stub that is actively shaping guest behavior shows up as
 "needs a real model" instead of silently succeeding with garbage.
 
+`pseudofiles_defaults.yaml` counts **every** answer the guest got from a model
+that Penguin chose, per path and op (and per ioctl command), with the first and
+last time and some of the callers. It covers three `provenance` values:
+
+- `default`: the stubs above.
+- `expert`: Penguin's built-in device list, which `init` adds to every project
+  whether or not the firmware uses those paths.
+- `implicit`: a `/dev` node with no `poll` model, which always reports ready.
+
+`summary.json` has the totals and the five most-used entries as
+`default_answers`. A process that makes thousands of reads per second of one of
+these is probably looping on an answer it can't use. `/sys` and `/proc/sys`
+nodes, and the driver's default `mmap`, are not counted. Projects created before
+the `expert` tag existed need a new `penguin init` for those entries to count.
+
 Leave `provenance` unset on models you author intentionally — only tagged
 defaults self-report.
 

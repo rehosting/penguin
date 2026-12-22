@@ -20,6 +20,16 @@ plugins:
         type: file_contains
         file: pseudofiles_failures.yaml
         string: "default_ioctl"
+      # The same node is polled and read in a loop: every answer is counted in
+      # pseudofiles_defaults.yaml, with the process that got it.
+      ext_default_answers:
+        type: file_contains
+        file: pseudofiles_defaults.yaml
+        strings:
+          - "/dev/ext_default:"
+          - "provenance: default"
+          - "provenance: implicit"
+          - "- python3:"
       # open()/release() from_plugin hooks fire on the guest opening/closing
       # the node; the handlers record into a host file.
       ext_open_fires:
@@ -83,7 +93,7 @@ static_files:
     mode: 0o755
     contents: |
       #!/igloo/utils/python3
-      import os, fcntl
+      import os, fcntl, select
 
       # lseek from_plugin: the handler sets a distinctive sentinel offset, so a
       # successful seek proves the kernel's lseek reached the plugin.
@@ -101,6 +111,9 @@ static_files:
       fd = os.open("/dev/ext_default", os.O_RDONLY)
       try:
           fcntl.ioctl(fd, 1234, 0)
+          for _ in range(50):
+              select.select([fd], [], [])
+              os.pread(fd, 1, 0)
       finally:
           os.close(fd)
 

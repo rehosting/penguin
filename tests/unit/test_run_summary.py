@@ -261,6 +261,31 @@ def test_missing_optional_artifacts(tmp_path):
     assert summary["wallclock_s"] is None
 
 
+def test_default_answers_digest(tmp_path):
+    assert build_run_summary(str(tmp_path), SCORES)["default_answers"] is None
+    path = tmp_path / "pseudofiles_defaults.yaml"
+    path.write_text("# header only\n{}\n")
+    assert build_run_summary(str(tmp_path), SCORES)["default_answers"] == {
+        "paths": 0, "hits": 0, "top": []}
+    for unusable in ("", "/dev/a: {read: {count"):  # empty, cut short
+        path.write_text(unusable)
+        assert build_run_summary(str(tmp_path), SCORES)["default_answers"] is None
+    path.write_text(
+        "/dev/a:\n"
+        "  read: {provenance: default, count: 500, first: 10.0, last: 12.0, callers: ['x:1']}\n"
+        "  ioctl:\n"
+        "    22277: {provenance: expert, count: 1, first: 3.0, last: 3.0, callers: []}\n"
+        "/dev/b:\n"
+        "  poll: {provenance: implicit, count: 7, first: 1.0, last: 2.0, callers: []}\n")
+    got = build_run_summary(str(tmp_path), SCORES)["default_answers"]
+    assert (got["paths"], got["hits"]) == (2, 508)
+    assert got["top"][0] == {"path": "/dev/a", "op": "read", "cmd": None,
+                             "provenance": "default", "hits": 500, "per_s": 250.0,
+                             "callers": ["x:1"]}
+    assert [r["op"] for r in got["top"]] == ["read", "poll", "ioctl"]
+    assert got["top"][2]["cmd"] == 22277 and got["top"][2]["per_s"] is None
+
+
 def test_empty_pseudofiles_failures_is_zero(tmp_path):
     (tmp_path / "pseudofiles_failures.yaml").write_text("{}\n")
     summary = build_run_summary(str(tmp_path), SCORES)

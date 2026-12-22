@@ -32,6 +32,13 @@ SizeT = Annotated[CInt, "size_t"]
 LoffT = Annotated[CInt, "loff_t"]
 
 
+# Provenance tags of models that Penguin chose, not the author of the config:
+#   default/discovered  stub for a path found by static analysis
+#   expert              built-in list applied to every target (penguin.defaults)
+#   implicit            fallback for an op the config says nothing about
+DEFAULT_PROVENANCE = ("default", "discovered", "expert", "implicit")
+
+
 class BaseFile:
     """
     The root base class for all file types.
@@ -42,7 +49,12 @@ class BaseFile:
     SIZE = 0
     SUPPORT_MMAP = False  # Explicitly declare mmap capability
 
-    def __init__(self, *, path: str = None, fs: str = None, size: int = None, mode: int = None, support_mmap: bool = None, default_hit_cb=None, **kwargs):
+    # For a backing class whose __init__ doesn't call super().
+    _default_hit_cb = None
+    _default_answer_cb = None
+    _provenance = {}
+
+    def __init__(self, *, path: str = None, fs: str = None, size: int = None, mode: int = None, support_mmap: bool = None, default_hit_cb=None, default_answer_cb=None, **kwargs):
         """
         Consumes 'path', 'fs', 'size', 'mode', and 'support_mmap' arguments.
         """
@@ -68,6 +80,7 @@ class BaseFile:
         # provenance tags (read_provenance, write_provenance, ...) and the hit
         # callback; absence makes _report_default a no-op (backwards compatible).
         self._default_hit_cb = default_hit_cb
+        self._default_answer_cb = default_answer_cb
         self._default_hit_seen = set()
         self._provenance = {}
         for _op in ("read", "write", "ioctl", "poll", "lseek", "mmap", "open", "release"):
@@ -78,15 +91,23 @@ class BaseFile:
         super().__init__()
 
     def _report_default(self, op: str, details: dict = None, provenance: str = None):
-        """Report that a synthesized default model served an access.
+        """Portal generator: report that a model nobody wrote for this target
+        served an access. No-op for a model without such a provenance tag.
 
-        Fires the hit callback once per (op, distinct cmd), so a hot default
-        device does not flood telemetry. ``provenance`` may be passed explicitly
-        (ioctl handlers track their own); otherwise the per-domain tag captured
-        at construction is used. No-op unless the model is a tracked default and
-        a callback is wired.
+        ``default_answer_cb`` gets every access, so it can count them.
+        ``default_hit_cb`` gets each (op, distinct cmd) of a synthesized
+        default once, so a hot device does not flood the failures view.
+        ``provenance`` may be passed explicitly (ioctl handlers track their
+        own); otherwise the per-domain tag captured at construction is used.
         """
         prov = provenance if provenance is not None else self._provenance.get(op)
+        if prov not in DEFAULT_PROVENANCE:
+            return
+        if self._default_answer_cb is not None:
+            try:
+                yield from self._default_answer_cb(self.PATH, op, (details or {}).get("cmd"), prov)
+            except Exception as e:  # counting must never change the answer
+                self.logger.debug(f"Failed to count a default answer: {e}")
         if prov not in ("default", "discovered"):
             return
         cb = getattr(self, "_default_hit_cb", None)

@@ -24,7 +24,7 @@ class WriteDiscard:
         report = getattr(self, "_report_default", None)
         if report:
             buf = yield from plugins.mem.read(user_buf, int(size), fmt="bytes")
-            report("write", {"payload": buf[:64].hex(), "len": int(size)})
+            yield from report("write", {"payload": buf[:64].hex(), "len": int(size)})
         ptregs.retval = int(size)
 
 
@@ -72,7 +72,7 @@ class WriteRecord:
 
         report = getattr(self, "_report_default", None)
         if report:
-            report("write", {"payload": buf[:64].hex(), "len": size_val})
+            yield from report("write", {"payload": buf[:64].hex(), "len": size_val})
 
         offset = yield from plugins.kffi.deref(offset_ptr)
         previous = self.written_data[:offset]
