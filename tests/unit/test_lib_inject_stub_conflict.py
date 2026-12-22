@@ -182,3 +182,31 @@ def test_artifact_link_cache_key_is_unaffected(nvram2, tmp_path):
     # trace flags regardless of drop-ins. (Match on "trace-symbol", not
     # "trace": the build legitimately compiles inject_ltrace.c.)
     assert not [a for a in links_with[0] if "trace-symbol" in a]
+
+
+def test_cached_build_is_not_reused_with_other_headers(nvram2, tmp_path, monkeypatch):
+    """A project's cached .so must be rebuilt when the image's musl headers
+    change: they supply the syscall numbers and types compiled into it."""
+    proj = _project(tmp_path, "long nvram_get(long a) { return 1; }\n")
+    builds = []
+    for digest in ("old", "old", "new"):
+        monkeypatch.setitem(nvram2, "headers_digest", lambda d, digest=digest: digest)
+        links, _, _ = _build(nvram2, proj, tmp_path, TRACE_CLEAN, stubs={})
+        builds.append(len(links))
+    assert builds == [1, 0, 1]
+
+
+def test_headers_digest_covers_names_and_contents(tmp_path):
+    from penguin.abi_info import headers_digest
+
+    def digest(name, files):
+        for rel, text in files.items():
+            path = tmp_path / name / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        return headers_digest(str(tmp_path / name))
+
+    base = digest("a", {"bits/syscall.h": "290", "stdio.h": "x"})
+    assert digest("same", {"bits/syscall.h": "290", "stdio.h": "x"}) == base
+    assert digest("contents", {"bits/syscall.h": "44", "stdio.h": "x"}) != base
+    assert digest("name", {"bits/syscalls.h": "290", "stdio.h": "x"}) != base

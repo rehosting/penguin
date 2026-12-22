@@ -1,3 +1,6 @@
+import functools
+import hashlib
+from pathlib import Path
 
 # Information about each ABI
 #   - `target_triple`: The target triple for the architecture
@@ -209,3 +212,17 @@ def arch_abi_info(arch: str) -> dict:
     """
     from penguin.arch_registry import spec
     return ARCH_ABI_INFO[spec(arch).abi_key]
+
+
+@functools.lru_cache(maxsize=None)
+def headers_digest(headers_dir: str) -> str:
+    """
+    Digest of every file under ``headers_dir``, for the cache keys of code
+    compiled against it: an image with different headers must not reuse a
+    project's cached build.
+    """
+    digest = hashlib.sha256()
+    for path in sorted(p for p in Path(headers_dir).rglob("*") if p.is_file()):
+        digest.update(f"{path.relative_to(headers_dir)}\0".encode())
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()

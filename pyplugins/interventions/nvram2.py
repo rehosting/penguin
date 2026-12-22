@@ -33,7 +33,7 @@ If logging is enabled, NVRAM operations are logged to `nvram.csv` in the specifi
 """
 
 from penguin import Plugin, plugins, PluginArgs, arch_registry
-from penguin.abi_info import arch_abi_info
+from penguin.abi_info import arch_abi_info, headers_digest
 from pydantic import Field
 import subprocess
 import os
@@ -262,7 +262,7 @@ def add_lib_inject_for_abi(config, abi, cache_dir, proj_dir=None, build_log_path
         except Exception:
             pass
 
-    hash_input = str((arch, abi, aliases, lib_inject.get("extra", ""), args, [n for n, _ in dropin_signature], [n for n, _ in stub_signature])).encode()
+    hash_input = str((arch, abi, aliases, lib_inject.get("extra", ""), args, headers_digest(headers_dir), [n for n, _ in dropin_signature], [n for n, _ in stub_signature])).encode()
     for content in source_files_content:
         hash_input += content
     for _, content in dropin_signature:
