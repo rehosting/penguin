@@ -412,3 +412,28 @@ def test_sysfs_discard_is_logged_at_info_once(sys_node):
     for _ in range(3):
         assert drive(node.store(None, None, None, 0x1000, 2)) == 2
     assert [level for level, _ in lines] == ["info", "debug", "debug"]
+
+
+@pytest.mark.parametrize("size,served,warned", [(4095, 4095, 0), (4096, 4095, 1), (10000, 4095, 1)])
+def test_sysfs_from_file_stays_below_a_page(sys_node, tmp_path, size, served, warned):
+    """A show() that returns PAGE_SIZE makes the kernel log "returned bad
+    count" on every read."""
+    (tmp_path / "attr.bin").write_bytes(b"x" * size)
+    node, mem = sys_node({"read": {"model": "from_file", "filename": "attr.bin"}})
+    warnings = []
+    node._logger = SimpleNamespace(warning=warnings.append)
+    for _ in range(2):
+        assert drive(node.show(None, None, None, 0x1000)) == served
+    assert [len(w) for w in mem.writes] == [served, served]
+    assert len(warnings) == warned
+
+
+def test_sysfs_from_file_missing_reads_empty_and_warns_once(sys_node):
+    """Same as from_file on /dev and /proc; it used to fail with EPERM and log
+    an error on every read."""
+    node, _ = sys_node({"read": {"model": "from_file", "filename": "absent"}})
+    warnings = []
+    node._logger = SimpleNamespace(warning=warnings.append)
+    for _ in range(2):
+        assert drive(node.show(None, None, None, 0x1000)) == 0
+    assert len(warnings) == 1 and "absent" in warnings[0]

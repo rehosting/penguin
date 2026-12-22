@@ -2,6 +2,7 @@ from wrappers.ptregs_wrap import PtRegsWrapper
 from typing import Union, Annotated
 from penguin import getColoredLogger, plugins
 from dwarffi import Ptr, BoundTypeInstance
+import errno
 import inspect
 
 # --- DWARFFI Kernel Pointer Aliases ---
@@ -337,6 +338,10 @@ class SysfsBridge(SysFile):
     filename = None
     write_filepath = None
     _discard_logged = False
+    _show_warned = False
+    # A show() that returns a whole page makes the kernel log "returned bad
+    # count" on every read and drop the last byte.
+    SHOW_MAX = 4095
 
     def __init__(self, *, data=None, filename=None, write_filepath=None, **kwargs):
         if data is not None:
@@ -360,19 +365,23 @@ class SysfsBridge(SysFile):
         elif self.filename is not None:
             try:
                 with open(self.filename, 'rb') as f:
-                    data = f.read()
-            except Exception as e:
-                self.logger.error(
-                    f"Failed to read backing file {self.filename}: {e}")
-                return -1  # Return negative error code (e.g., -EIO)
+                    data = f.read(self.SHOW_MAX + 1)
+                problem = (f"is cut to {self.SHOW_MAX} bytes, the most a /sys file "
+                           "can hold" if len(data) > self.SHOW_MAX else None)
+            except (OSError, ValueError) as e:
+                # Same as from_file on /dev and /proc
+                data = b""
+                problem = f"can't be read, so the guest sees an empty file: {e}"
+            if problem and not self._show_warned:
+                self._show_warned = True
+                self.logger.warning(f"from_file: {self.filename} {problem}")
 
         # Write data to the kernel buffer
         if data is not None:
             if isinstance(data, str):
                 data = data.encode('utf-8')
 
-            # Sysfs show buffers are strictly limited to PAGE_SIZE (typically 4096)
-            write_size = min(len(data), 4096)
+            write_size = min(len(data), self.SHOW_MAX)
             yield from plugins.mem.write(buf, data[:write_size])
             return write_size  # show() must return the number of bytes printed
 
@@ -395,7 +404,7 @@ class SysfsBridge(SysFile):
             except Exception as e:
                 self.logger.error(
                     f"Failed to write to backing file {self.write_filepath}: {e}")
-                return -1
+                return -errno.EIO
         # Priority 2: No backing file, just log it and consume. Firmware may
         # write the same attribute every second, so only the first is at INFO.
         else:

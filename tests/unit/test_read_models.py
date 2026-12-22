@@ -160,3 +160,19 @@ def test_from_file_missing_warns_once_and_reads_empty(env, tmp_path):
     assert _read(env, node, 16, 0)[0] == 0
     assert _read(env, node, 16, 0)[0] == 0
     assert len(warnings) == 1 and "absent.bin" in warnings[0]
+
+
+def test_from_file_offset_the_host_rejects_is_eof_not_a_failure(env, tmp_path):
+    mod, _ = env
+    warnings = []
+
+    class Node(mod.ReadFromFile):
+        logger = SimpleNamespace(warning=warnings.append)
+
+    (tmp_path / "f").write_bytes(b"data")
+    node = Node(filename=str(tmp_path / "f"))
+    assert _read(env, node, 16, (1 << 63) - 1)[0] == 0
+    assert warnings == []
+    (tmp_path / "f").unlink()           # a real failure is still reported
+    assert _read(env, node, 16, 0)[0] == 0
+    assert len(warnings) == 1
