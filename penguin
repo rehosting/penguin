@@ -1286,7 +1286,7 @@ penguin_run() {
         rm -rf .singularity || true
         mkdir -p .singularity
         docker run -v /var/run/docker.sock:/var/run/docker.sock \
-            -v $(pwd)/.singularity:/output \
+            -v "$(pwd)/.singularity:/output" \
             --privileged -t \
             --rm quay.io/singularity/docker2singularity:v3.9.0 \
             "$image"

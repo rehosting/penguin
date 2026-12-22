@@ -601,7 +601,7 @@ def test_failed_build(host):
     assert r.status == 7 and r.run is None and ["load"] not in r.calls
 
 
-@pytest.mark.parametrize("checkout", ["checkout", pytest.param("check out", marks=xfail("unquoted $(pwd)"))])
+@pytest.mark.parametrize("checkout", ["checkout", "check out"])
 def test_build_singularity(host, checkout):
     host.repo = host.repo.rename(host.root / checkout)
     (host.repo / "flake.nix").write_text("")
