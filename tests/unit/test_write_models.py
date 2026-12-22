@@ -104,3 +104,68 @@ def test_default_is_record(env):
     rec = mod.WriteDefault()
     _write(env, rec, payload=b"hi", offset=0)
     assert rec.written_data == b"hi"
+
+
+# --- to_file: position and O_APPEND ------------------------------------------ #
+
+class _FileKFFI(_KFFI):
+    """kffi double whose struct file carries the open(2) flags under test."""
+
+    def __init__(self):
+        self.f_flags = 0
+
+    def read_field(self, addr, type_, field):
+        yield from ()
+        assert (type_, field) == ("struct file", "f_flags")
+        return self.f_flags
+
+
+def _to_file(tmp_path, arch):
+    kffi, mem = _FileKFFI(), _Mem()
+    args = {"proj_dir": str(tmp_path), "conf": {"core": {"arch": arch}}}
+    mod, _mgr = load_module(
+        WRITE, doubles={"kffi": kffi, "mem": mem, "get_arg": args.get})
+    return mod.WriteToFile(write_filepath="out.bin"), kffi, mem
+
+
+def _file_write(model, mem, payload, offset=0, file=0x1000):
+    mem.read_data = payload
+    mem.writes.clear()
+    pt = _PtRegs()
+    drive(model.write(pt, file, USER_BUF, len(payload), offset))
+    return pt.retval
+
+
+@pytest.mark.parametrize("arch,o_append,other", [
+    ("armel", 0x400, 0x8),
+    ("mipsel", 0x8, 0x400),            # 0x400 is O_EXCL on MIPS
+    ("mips64eb_octeon", 0x8, 0x400),
+])
+def test_to_file_append_lands_at_the_end(tmp_path, arch, o_append, other):
+    """`echo x >> node` opens a new file each time, so the position passed in
+    is 0; O_APPEND is what says the write belongs at the end."""
+    model, kffi, mem = _to_file(tmp_path, arch)
+    out = tmp_path / "out.bin"
+    kffi.f_flags = 0o1 | o_append
+    assert _file_write(model, mem, b"one\n") == 4
+    assert _file_write(model, mem, b"two\n") == 4
+    assert out.read_bytes() == b"one\ntwo\n"
+    assert (0, 8) in mem.writes          # the file position moved to the end
+
+    kffi.f_flags = 0o1 | other           # some other flag on this arch
+    _file_write(model, mem, b"ONE\n")
+    assert out.read_bytes() == b"ONE\ntwo\n"
+
+
+def test_to_file_without_append_uses_the_file_position(tmp_path):
+    model, _kffi, mem = _to_file(tmp_path, "x86_64")
+    _file_write(model, mem, b"abcd")
+    _file_write(model, mem, b"XY", offset=1)
+    assert (tmp_path / "out.bin").read_bytes() == b"aXYd"
+
+
+def test_to_file_on_a_sysctl_has_no_struct_file(tmp_path):
+    model, kffi, mem = _to_file(tmp_path, "x86_64")
+    kffi.f_flags = 0x400
+    assert _file_write(model, mem, b"1\n", file=None) == 2
+    assert (tmp_path / "out.bin").read_bytes() == b"1\n"

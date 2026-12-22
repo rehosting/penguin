@@ -15,11 +15,13 @@ this covers how a pseudofile config is turned into a live node:
 The Pseudofiles ``__init__`` initializes the tracker and reads config, so we load
 with ``call_init=False`` and set ``config``/``_tracking`` directly.
 """
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from penguin.testing import load_pyplugin
+from penguin.testing import drive, load_pyplugin
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PSEUDOFILES = str(REPO_ROOT / "pyplugins" / "hyperfile" / "pseudofiles.py")
@@ -338,3 +340,75 @@ def test_no_conflict_for_siblings_shared_prefixes_or_other_trees():
     made, failures = _populate(tree)
     assert sorted(made) == ["/dev/d/a", "/dev/d/b", "/dev/foo", "/dev/foobar"]
     assert failures == {}
+
+
+@pytest.mark.parametrize("details,warns", [
+    ({"read": {"model": "const_buf", "val": "mtd0: ..."}}, True),
+    ({"read": {"model": "zero", "provenance": "default"},
+      "write": {"model": "discard", "provenance": "default"}}, False),
+    ({}, False),
+])
+def test_modeled_proc_mtd_is_reported_as_unused(details, warns):
+    """The guest kernel owns /proc/mtd; a model someone wrote for it used to be
+    dropped with only a debug message (penguin#345)."""
+    lp = load_pyplugin(PSEUDOFILES, call_init=False, class_name="Pseudofiles",
+                       doubles={"mtd": _Mtd()})
+    p = lp.plugin
+    p._tracking = False
+    p.config = {"pseudofiles": {"/proc/mtd": details}}
+    warnings = []
+    p.logger.warning = warnings.append
+    p._populate_hf_config()
+    assert bool(warnings) is warns
+    if warns:
+        assert "plugins.mtd.devices" in warnings[0]
+
+
+# --------------------------------------------------------------------------- #
+# /sys nodes: served by SysfsBridge.show()/store(), not by the read/write models
+# --------------------------------------------------------------------------- #
+class _SysMem:
+    def __init__(self):
+        self.writes = []
+
+    def write(self, addr, data):
+        yield from ()
+        self.writes.append(data)
+
+    def read(self, addr, size=None, fmt=None):
+        yield from ()
+        return b"1\n"
+
+
+@pytest.fixture
+def sys_node(tmp_path, monkeypatch):
+    mem = _SysMem()
+    lp = load_pyplugin(PSEUDOFILES, call_init=False, class_name="Pseudofiles",
+                       doubles={"mem": mem, "get_arg": {"proj_dir": str(tmp_path)}.get})
+    # The model modules may be cached from an earlier load, bound to its doubles.
+    for name in ("read", "write", "base"):
+        monkeypatch.setattr(sys.modules[f"hyperfile.models.{name}"], "plugins", lp.manager)
+    p = lp.plugin
+    p._tracking = False
+    base = type(p)._populate_hf_config.__globals__["SysFile"]
+
+    def make(details):
+        return p._create_dynamic_class("/sys/class/thing/attr", details, base), mem
+    return make
+
+
+def test_sysfs_from_file_serves_the_project_relative_file(sys_node, tmp_path):
+    (tmp_path / "attr.txt").write_text("42\n")
+    node, mem = sys_node({"read": {"model": "from_file", "filename": "attr.txt"}})
+    assert drive(node.show(None, None, None, 0x1000)) == 3
+    assert mem.writes == [b"42\n"]
+
+
+def test_sysfs_discard_is_logged_at_info_once(sys_node):
+    node, _ = sys_node({"write": {"model": "discard"}})
+    lines = []
+    node._logger = SimpleNamespace(info=lambda m: lines.append(("info", m)),
+                                   debug=lambda m: lines.append(("debug", m)))
+    for _ in range(3):
+        assert drive(node.store(None, None, None, 0x1000, 2)) == 2
+    assert [level for level, _ in lines] == ["info", "debug", "debug"]

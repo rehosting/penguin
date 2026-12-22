@@ -39,7 +39,7 @@ pseudofiles:
 | `cycle` | Repeat a buffer forever (never EOF). | An endless stream (entropy-like, repeating pattern). |
 | `const_map` | Sparse offset→value buffer of a given size. | A register/struct image with values at known offsets. |
 | `const_map_file` | `const_map` persisted to a host file. | Same, but you want the rendered image on disk. |
-| `from_file` | Serve bytes from a host file. | Back the node with a real file you provide. |
+| `from_file` | Serve bytes from a host file (path relative to the project directory unless absolute). | Back the node with a real file you provide. |
 | `stateful` | Read back whatever was last **written** to this node. | A read/write register or scratch node. |
 | `sequence` | Return each entry of a list on successive reads. | "busy… busy… ready" status polling. |
 | `from_plugin` | Call a plugin function. | Logic that can't be expressed declaratively. |
@@ -67,7 +67,7 @@ pseudofiles:
 |----------|----------|----------|
 | `discard` | Accept and drop writes (returns count). | Writes you can safely ignore. |
 | `default` | Record writes into an in-memory buffer. | Pair with `read: stateful` for a register. |
-| `to_file` | Append/write to a host file. | Capture what the guest writes for inspection. |
+| `to_file` | Write to a host file (same path rule), at the guest's file position, or at the end if it opened the node with `O_APPEND` (`>>`). | Capture what the guest writes for inspection. |
 | `return_const` | Return a fixed value/errno from `write()`. | Force a specific write result (e.g. an errno). |
 | `unhandled` | Return `-EINVAL`. | Explicitly reject writes. |
 | `from_plugin` | Call a plugin function. | Custom write logic. |
@@ -151,7 +151,9 @@ plugin function takes that op's native VFS arguments.
 MTD nodes (`/dev/mtdN`, `/proc/mtd`) are **not** modeled through `pseudofiles`
 — they have a dedicated native subsystem with its own `plugins.mtd.devices`
 config block (geometry, personality, backing). Legacy `pseudofiles: /dev/mtdN`
-entries are auto-migrated into it.
+entries are auto-migrated into it, with only the `const_buf` and `zero` read
+models. A `pseudofiles: /proc/mtd` entry is not used: the guest kernel generates
+that file from the MTD devices.
 
 ```yaml
 plugins:

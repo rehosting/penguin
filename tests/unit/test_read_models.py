@@ -13,6 +13,7 @@ The models are plain mixin classes (not ``Plugin`` subclasses), so we import the
 module via ``load_module`` and instantiate them directly.
 """
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -146,3 +147,16 @@ def test_const_map_renders_sparse_offsets_with_padding(env):
     m = mod.ReadConstMap(vals={0: "AB", 4: "CD"}, size=8, pad=b"\x00")
     rv, served = _read(env, m, size=100, offset=0)
     assert rv == 8 and served == b"AB\x00\x00CD\x00\x00"
+
+
+def test_from_file_missing_warns_once_and_reads_empty(env, tmp_path):
+    mod, _ = env
+    warnings = []
+
+    class Node(mod.ReadFromFile):
+        logger = SimpleNamespace(warning=warnings.append)
+
+    node = Node(filename=str(tmp_path / "absent.bin"))
+    assert _read(env, node, 16, 0)[0] == 0
+    assert _read(env, node, 16, 0)[0] == 0
+    assert len(warnings) == 1 and "absent.bin" in warnings[0]

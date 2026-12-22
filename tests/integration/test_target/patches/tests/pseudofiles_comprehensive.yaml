@@ -42,6 +42,18 @@ pseudofiles:
     write:
       model: to_file
       filename: "./results/latest/yaml_write_test.txt"
+  # Both models share one host file, so the guest reads back what landed in it.
+  /dev/yaml_append:
+    read:
+      model: from_file
+      filename: "./results/latest/yaml_append_test.txt"
+    write:
+      model: to_file
+      filename: "./results/latest/yaml_append_test.txt"
+  /sys/yaml_dir/from_file:
+    read:
+      model: from_file
+      filename: "./host_read_test.txt"
   /dev/yaml_ioctl_const:
     ioctl:
       1234:
@@ -309,6 +321,21 @@ static_files:
 
       $bb printf "to_ABC_content" > /dev/yaml_to_file
       $bb printf "to_FIX" > /dev/yaml_to_file
+
+      # to_file: `>>` appends, a plain `>` starts at the beginning again
+      echo "one" >> /dev/yaml_append
+      echo "two" >> /dev/yaml_append
+      echo "ONE" > /dev/yaml_append
+      appended=$($bb cat /dev/yaml_append)
+      if [ "$appended" != "$($bb printf 'ONE\ntwo')" ]; then
+        echo "Error: to_file append got '$appended'"
+        exit 1
+      fi
+
+      if ! $bb grep -q "host_read_content" /sys/yaml_dir/from_file; then
+        echo "Error: from_file fail on sysfs"
+        exit 1
+      fi
 
       /igloo/utils/python3 /tests/test_ioctl.py
 
