@@ -692,6 +692,8 @@
         {
           inherit pythonEnv testPythonEnv penguinQemu iglooStatic muslHeaders nativeHelpersTree penguin pengutils vhostDeviceVsock dockerImage dockerImageStream dockerImageStreamHashed docsImage docsImageStream portableImage;
           nativeHelper-x86_64 = nativeHelpers.x86_64;
+          # The shells the unit tests run the host wrapper under.
+          test-shells = import ./nix/test-shells.nix { inherit pkgs; };
           default = pythonEnv;
         }
       );
@@ -739,6 +741,9 @@
               # way mk-image.nix runs it. Without it the tests see python's
               # "can't open file" exit 2, not a relocation result.
               ./nix/relocate-store.py
+              # test_wrapper_shells.py runs these the way a user does.
+              ./src/resources/penguin_install
+              ./src/resources/penguin_install.local
               # test_test_target_patches.py checks the integration fixtures
               # (patch files exist, validate, and name real verifier checks).
               ./tests/integration/test_target
@@ -818,6 +823,7 @@
             {
               nativeBuildInputs = [ testPythonEnv ];
               PENGUIN_TEST_IGLOO_KO_ISF = iglooKoIsf;
+              PENGUIN_TEST_SHELLS = self.packages.${system}.test-shells;
             }
             ''
               cp -r ${testTree}/. .

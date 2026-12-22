@@ -302,11 +302,34 @@ def test_no_timeout_warns(caplog, monkeypatch):
     assert len(warnings) == 1 and "penguin down" in warnings.pop()
 
 
+# A container engine that logs its calls and answers from the environment. Used
+# here and by test_wrapper_shells.py. {log} gets one line per call.
+#   FAKE_ENGINE_ARGV          file for the exact arguments: per call, the number
+#                             of arguments, then each one, all NUL-terminated
+#   FAKE_ENGINE_PS            names of the containers `ps` lists
+#   FAKE_ENGINE_NO_CONTAINER  set: `inspect` finds nothing
+#   FAKE_ENGINE_INFO          shell code for `info` (engine selection)
+#   FAKE_ENGINE_ROOTLESS      answer to podman's rootless query
+#   FAKE_ENGINE_CREATE        shell code for `network create`
+#   FAKE_ENGINE_RUN           shell code for `run`
 FAKE_ENGINE = """#!/bin/sh
 echo "$*" >> "{log}"
-case "$1" in
-  ps) echo "proj-ctr" ;;
-  inspect) [ -z "$FAKE_ENGINE_NO_CONTAINER" ] || exit 1 ;;
+if [ -n "$FAKE_ENGINE_ARGV" ]; then
+  {{ printf '%s\\0' "$#"; for a; do printf '%s\\0' "$a"; done; }} >> "$FAKE_ENGINE_ARGV"
+fi
+case "$1 $2" in
+  "ps "*)
+    for n in ${{FAKE_ENGINE_PS-proj-ctr}}; do
+      case "$*" in
+        *"|"*) echo "0123456789abcdef|$n|2026-01-01 00:00:00.5 +0000 UTC" ;;
+        *) echo "$n" ;;
+      esac
+    done ;;
+  "inspect "*) [ -z "$FAKE_ENGINE_NO_CONTAINER" ] || exit 1 ;;
+  "info --format") echo "${{FAKE_ENGINE_ROOTLESS:-false}}" ;;
+  "info "*) eval "$FAKE_ENGINE_INFO" ;;
+  "network create") eval "$FAKE_ENGINE_CREATE" ;;
+  "run "*) eval "$FAKE_ENGINE_RUN" ;;
 esac
 exit 0
 """
@@ -368,18 +391,12 @@ def test_wrapper_run_exits_with_the_containers_status(tmp_path, status):
     log = tmp_path / "engine.log"
     engine = tmp_path / "bin" / "fake-engine"
     engine.parent.mkdir()
-    engine.write_text(f"""#!/bin/sh
-echo "$*" >> "{log}"
-case "$1" in
-  run) exit {status} ;;
-  inspect) exit 1 ;;
-esac
-exit 0
-""")
+    engine.write_text(FAKE_ENGINE.format(log=log))
     engine.chmod(0o755)
     (tmp_path / "proj" / "base").mkdir(parents=True)
     env = dict(os.environ, PENGUIN_CONTAINER_ENGINE=str(engine),
-               PATH=f"{engine.parent}:{os.environ['PATH']}")
+               PATH=f"{engine.parent}:{os.environ['PATH']}",
+               FAKE_ENGINE_NO_CONTAINER="1", FAKE_ENGINE_RUN=f"exit {status}")
     proc = subprocess.run(["bash", str(WRAPPER), "--image", "fake:img", "run", "proj"],
                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60,
                           stdin=subprocess.DEVNULL)
