@@ -14,7 +14,7 @@ several snapshots (QEMU's ``savevm`` tags)::
     snapshot_TAG.host.json     host-side plugin state, one per tag
 
 ``NAME`` is usually a tag, but a second tag saved in the same run lives in the
-first one's file. So don't look a tag up by file name.
+first one's file. So look a tag up with :func:`find`, never by file name.
 
 :class:`SnapshotDisk` is the file one run's guest writes to.
 """
@@ -92,6 +92,22 @@ def snapshot_files(qcow_dir: str) -> dict[str, list[str]]:
             continue
         found[basename(path)[len("snapshot_"):-len(_OVERLAY)]] = tags
     return found
+
+
+def find(qcow_dir: str, tag: str) -> str:
+    """Name of the snapshot file that holds ``tag``. Raises SnapshotError,
+    listing the tags that do exist, if there is none."""
+    files = snapshot_files(qcow_dir)
+    if tag in files.get(tag, ()):
+        return tag
+    for name, tags in files.items():
+        if tag in tags:
+            return name
+    have = sorted({t for tags in files.values() for t in tags})
+    raise SnapshotError(
+        f"There is no snapshot '{tag}' in {qcow_dir}. "
+        + (f"Available: {', '.join(have)}" if have else
+           "It has no snapshots at all; set core.snapshot.save_at and run to make one"))
 
 
 class SnapshotDisk:
