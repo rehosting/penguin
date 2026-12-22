@@ -133,13 +133,13 @@
     "igloo-driver": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-3Bf8byYC6bH0mzhgMmIX4uU+NBXre5XLTkylZhllkhw=",
+        "narHash": "sha256-sfjJEln2r+FZIx/LumcRGLnQnuzf9GfwRchEPOEZaX8=",
         "type": "tarball",
-        "url": "https://github.com/rehosting/igloo_driver/releases/download/v0.0.128/igloo_driver.tar.gz"
+        "url": "https://github.com/rehosting/igloo_driver/releases/download/v0.0.131/igloo_driver.tar.gz"
       },
       "original": {
         "type": "tarball",
-        "url": "https://github.com/rehosting/igloo_driver/releases/download/v0.0.128/igloo_driver.tar.gz"
+        "url": "https://github.com/rehosting/igloo_driver/releases/download/v0.0.131/igloo_driver.tar.gz"
       }
     },
     "igloo_driver": {

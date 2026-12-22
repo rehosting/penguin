@@ -108,8 +108,12 @@
   # v0.0.128 (also against v4.0.5) adds guest-built syscall log rows
   # (igloo_driver#132): syscall_event's tgid, time_ns, comm and compat, and
   # syscall_hook.log_row, which syscalls_logger's guest_rows uses.
+  #
+  # v0.0.131 (also against v4.0.5) reports only binds that succeeded, with the
+  # process id (igloo_driver#145), lets the host read the procfs files penguin
+  # models on 5.17+ (#147), and makes igloonet look like an Ethernet port (#148).
   inputs.igloo-driver = {
-    url = "https://github.com/rehosting/igloo_driver/releases/download/v0.0.128/igloo_driver.tar.gz";
+    url = "https://github.com/rehosting/igloo_driver/releases/download/v0.0.131/igloo_driver.tar.gz";
     flake = false;
   };
   # v0.0.25 is the slimmed penguin-tools: it no longer ships the forked guest
