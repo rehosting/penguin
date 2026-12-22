@@ -55,11 +55,16 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
 
     This function loads experiment results and computes a score based on
     various health and coverage metrics. It handles missing or corrupt files
-    gracefully by logging warnings and defaulting scores to 0. The coverage
-    categories (:data:`COVERAGE_CATEGORIES`) are left out when ``coverage.csv``
-    was not written, since nothing measured them, and ``crashes`` is left out
-    when there is no usable ``crashes.yaml`` (reporter off, or the file is
-    empty or unparseable).
+    gracefully by logging warnings. A category that nothing measured is left
+    out rather than scored 0, which leaves the total unchanged:
+
+    - ``execs``, ``bound_sockets``, ``devices_accessed`` without a usable
+      ``health_final.yaml`` (health plugin);
+    - ``script_lines_covered`` without a readable ``shell_cov.csv`` (shell
+      plugin);
+    - the coverage categories (:data:`COVERAGE_CATEGORIES`) without
+      ``coverage.csv``;
+    - ``crashes`` without a usable ``crashes.yaml`` (crash reporter).
 
     :param result_dir: Directory containing experiment results.
     :param have_console: Whether console output is available.
@@ -73,11 +78,10 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
         )
         return {}
 
-    # --- Initialize all potential score values to 0 ---
-    # This ensures we always return a full dictionary.
+    # None: not measured, so the category is left out of the result.
     config = {}
-    health_data = {}
-    shell_cov = 0
+    health_data = None
+    shell_cov = None
     coverage = None  # (processes_run, modules_loaded, blocks_covered) when measured
     blocked_signals = 0
 
@@ -97,10 +101,12 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
     # --- System Health: execs, sockets, devices ---
     try:
         with open(os.path.join(result_dir, "health_final.yaml")) as f:
-            health_data = yaml.safe_load(f) or {}  # Ensure health_data is a dict
+            health_data = yaml.safe_load(f)
+        if not isinstance(health_data, dict):
+            logger.warning(f"{result_dir}/health_final.yaml is empty or malformed - no health scores.")
+            health_data = None
     except FileNotFoundError:
-        # Instead of returning {}, just log a warning and continue. Scores will default to 0.
-        logger.warning(f"{result_dir}/health_final.yaml not found - health scores will be 0.")
+        logger.warning(f"{result_dir}/health_final.yaml not found - no health scores.")
     except yaml.YAMLError as e:
         logger.error(f"Error parsing health_final.yaml in {result_dir}: {e}")
 
@@ -110,7 +116,9 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
     # reports the two apart and that last case as null (see scan_console).
     console_log_path = os.path.join(result_dir, "console.log")
     panic, init_exit = scan_console(result_dir, have_console)
-    if have_console and not os.path.exists(console_log_path):
+    if not have_console:
+        logger.warning("This run has no serial console log - cannot check for kernel panic.")
+    elif not os.path.exists(console_log_path):
         logger.warning(f"{console_log_path} not found - cannot check for kernel panic.")
     if panic:
         logger.error(f"Kernel panic in {console_log_path}")
@@ -134,7 +142,7 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
     if os.path.isfile(shell_cov_path):
         try:
             with open(shell_cov_path) as f:
-                shell_cov = len(f.readlines()) - 1
+                shell_cov = max(len(f.readlines()) - 1, 0)  # minus the header
         except IOError as e:
             logger.error(f"Could not read {shell_cov_path}: {e}")
 
@@ -162,11 +170,13 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
         blocked_signals = -len(config.get("blocked_signals", []))
 
     score = {
-        "execs": health_data.get("nexecs", 0),
-        "bound_sockets": health_data.get("nbound_sockets", 0),
-        "devices_accessed": health_data.get("nuniquedevs", 0),
+        **({
+            "execs": health_data.get("nexecs", 0),
+            "bound_sockets": health_data.get("nbound_sockets", 0),
+            "devices_accessed": health_data.get("nuniquedevs", 0),
+        } if health_data is not None else {}),
         **(dict(zip(COVERAGE_CATEGORIES, coverage)) if coverage is not None else {}),
-        "script_lines_covered": shell_cov,
+        **({"script_lines_covered": shell_cov} if shell_cov is not None else {}),
         "nopanic": 0 if (panic or init_exit) else 1,
         "blocked_signals": blocked_signals,  # Negative because we want to minimize!
         **crashes_score,  # Negative because we want to minimize!

@@ -103,7 +103,7 @@ highlighting:
 `core`: This section indicates project-wide settings such as the architecture. Within this section there are 3 notable options:
 * `force_www`: if enabled, the rehosting will agressively attempt to start standard webservers
 * `strace`: if enabled, every process in the system will have its system calls traced and logged to the output.
-* `show_output`: if this is set to true, console output will be shown on standard out of penguin. Otherwise console output will be logged into the results directory at `console.log`
+* `show_output`: if this is set to true, console output is also shown on standard out of penguin. Either way it is logged into the results directory at `console.log`
 
 `static_files`: This section specifies static modifications to make to the root filesystem
 before boot. Of particular note is the `/igloo/init` script that you can edit to control what
@@ -169,7 +169,7 @@ rehosting continues to running.
 
 * Examine the console output by looking at `./projects/stride/results/0/console.log`. To view the output as it is updated you can run `tail -f ./projects/stride/results/0/console.log`.
 * Examine dynamically-traced shell script execution at `./projects/stride/results/0/shell_cov_trace.csv` and note that concrete values for each variable are included in the trace.
-* After the run completes, `./projects/stride/results/0/summary.json` holds a single machine-readable digest of the run (total and per-metric scores, network binds, unmodeled pseudofile count, panic state, whether init exited and its exit code, wallclock, and how the run ended in `end_reason`: `timeout`, `plugin_request`, `plugin_error`, `guest_exit`, or the stop signal `sigterm`, `sigint` or `sigusr1`) aggregated from the other output files — handy for scripting and CI, e.g. `jq .score results/latest/summary.json`. Fields backed by an optional producer are `null` when that producer did not run, which is not the same as it running and finding nothing (`0`/`[]`/`false`) — so check for `null` before reading a field as good news.
+* After the run completes, `./projects/stride/results/0/summary.json` holds a single machine-readable digest of the run (total and per-metric scores, network binds, unmodeled pseudofile count and suggested starting models for the highest-impact ones, panic state, whether init exited and its exit code, wallclock, and how the run ended in `end_reason`: `timeout`, `plugin_request`, `plugin_error`, `guest_exit`, or the stop signal `sigterm`, `sigint` or `sigusr1`) aggregated from the other output files — handy for scripting and CI, e.g. `jq .score results/latest/summary.json`. Fields backed by an optional producer are `null` when that producer did not run, which is not the same as it running and finding nothing (`0`/`[]`/`false`) — so check for `null` before reading a field as good news.
 
 Note that some files will not be created or populated until the emulation terminates. To learn
 more about the outputs created in this directory, check out [docs/plugins.md](docs/plugins.md).

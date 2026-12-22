@@ -11,20 +11,26 @@ module reads the artifacts that already exist — it never recomputes them —
 and writes one digest that humans triaging a run and outer loops
 (explore / CI / escalation) can parse without re-opening everything.
 
-Schema (``schema_version`` 3)
+Schema (``schema_version`` 4)
 -----------------------------
 
 - ``score`` (float): total score, the sum of the ``scores`` values (same
   number written to ``score.txt``).
 - ``scores`` (dict): the per-metric dict from ``calculate_score``, verbatim.
-  ``processes_run``, ``modules_loaded`` and ``blocks_covered`` appear only when
-  ``coverage.csv`` was written; nothing in this version writes it, so they are
-  normally absent rather than ``0``.
-- ``binds`` (list): one entry per working service bind from ``netbinds.csv``:
+  A metric whose producer did not run is absent rather than ``0``: ``execs``,
+  ``bound_sockets`` and ``devices_accessed`` (health plugin),
+  ``script_lines_covered`` (shell plugin), ``crashes`` (crash reporter), and
+  ``processes_run``, ``modules_loaded`` and ``blocks_covered``, which need a
+  ``coverage.csv`` that nothing in this version writes. ``nopanic`` is always
+  present and stays ``1`` when the console could not be checked; read ``panic``
+  to tell the two apart.
+- ``binds`` (list|null): one entry per working service bind from ``netbinds.csv``:
   ``{proc, proto, ipvn, ip, port, time}`` plus ``pid`` when the CSV carries a
   pid column and ``{state, closed_time}`` when it carries lifecycle columns.
   Only ``listening``/``closed`` sockets are included — ``pending``/
-  ``transient`` binds are not working services and are excluded.
+  ``transient`` binds are not working services and are excluded. ``null`` if
+  there is no readable ``netbinds.csv`` (netbinds plugin didn't run). Before
+  schema 4 that case was ``[]``.
 - ``crashes`` (list|null): entries from ``crashes.yaml``; ``[]`` if the crash
   reporter ran and found none, ``null`` if it did not run (no ``crashes.yaml``)
   or its report is empty, truncated or unparseable (e.g. the run was killed
@@ -32,11 +38,13 @@ Schema (``schema_version`` 3)
   The reporter is off in most runs, so ``[]`` must not be read as "nothing
   crashed" without first establishing that something was watching.
 - ``unmodeled_pseudofiles`` (int|null): number of distinct paths in
-  ``pseudofiles_failures.yaml``; ``null`` if the tracker didn't run.
+  ``pseudofiles_failures.yaml``; ``null`` if the tracker didn't run or its
+  file is empty or unparseable.
 - ``devfs_failures`` (int|null): number of /dev nodes penguin meant to
   create but did not, from ``devfs_failures.yaml`` (the guest driver refused
   the device, or two modeled paths conflict, e.g. ``/dev/X`` and
-  ``/dev/X/Y``); ``null`` if the devfs plugin didn't run.
+  ``/dev/X/Y``); ``null`` if the devfs plugin didn't run or its file is empty
+  or unparseable.
 - ``stalled_threads`` (int|null): number of blocked threads reported in
   ``waitgraph.yaml``; ``null`` if stall diagnostics didn't run. No plugin in
   this version writes ``waitgraph.yaml``, so this is currently always ``null``;
@@ -44,8 +52,8 @@ Schema (``schema_version`` 3)
 - ``panic`` (bool|null): kernel panic observed. ``True`` when one was seen,
   ``False`` when the console was read and none was found, and ``null`` when the
   check did not run -- there was no ``console.log`` or it could not be read, or the caller
-  scored with ``have_console=False`` (``core.show_output: true`` sends serial to
-  stdout *instead of* a log file, so the detector has nothing to read). A run
+  scored with ``have_console=False`` (``core.graphics: true`` runs without a
+  serial console log, so the detector has nothing to read). A run
   that stopped without panicking and a run whose panic detector never ran are
   different facts and must not both report ``False``. The panic the kernel
   raises because init exited is not counted here; see ``init_exit``.
@@ -80,9 +88,14 @@ Schema (``schema_version`` 3)
   - ``"sigusr1"``: stopped by SIGUSR1, the deprecated alias for SIGTERM.
 
   ``null`` if the caller did not say.
-- ``suggest`` (list): remediation suggestions. Always present (stable key
-  for consumers); currently always empty, populated as suggestion/escalation
-  work lands.
+- ``suggest`` (list|null): starting models for the unmodeled pseudofiles that
+  matter most: the first 10 entries of ``pseudofiles_failures.yaml`` that carry
+  a suggestion, in that file's order (highest impact first). Each is
+  ``{path, impact, suggest}``, copied verbatim from the tracker. They are
+  heuristics to check against the real driver, not fixes to apply blindly: the
+  tracker cannot tell what an ioctl should have returned. ``null`` under the
+  same conditions as ``unmodeled_pseudofiles``. Before schema 4 this was always
+  ``[]``.
 
 Fields sourced from optional artifacts distinguish "producer didn't run"
 (``null``) from "producer ran and found nothing" (``0`` / ``[]``). That rule is
@@ -114,7 +127,10 @@ from .common import yaml
 logger = getColoredLogger("penguin.run_summary")
 
 SUMMARY_FILE = "summary.json"
-SUMMARY_SCHEMA_VERSION = 3
+SUMMARY_SCHEMA_VERSION = 4
+
+# Most entries copied from pseudofiles_failures.yaml into ``suggest``.
+MAX_SUGGESTIONS = 10
 
 
 def _load_yaml(path):
@@ -129,7 +145,7 @@ def _load_yaml(path):
         return None
 
 
-def _load_binds(result_dir: str) -> list[dict]:
+def _load_binds(result_dir: str) -> list[dict] | None:
     """Read first-seen binds from netbinds.csv (written by the netbinds plugin).
 
     Base columns: procname,ipvn,domain,guest_ip,guest_port,[pid,]time. The
@@ -138,6 +154,8 @@ def _load_binds(result_dir: str) -> list[dict]:
     pending/transient socket must not read as a working service, so those rows
     are excluded from ``binds``; listening and (cleanly) closed sockets are
     kept. CSVs without a state column are read as before, all rows included.
+
+    Returns None when there is no readable CSV: nothing was watching for binds.
     """
     binds = []
     path = os.path.join(result_dir, "netbinds.csv")
@@ -167,9 +185,10 @@ def _load_binds(result_dir: str) -> list[dict]:
                 except (KeyError, TypeError, ValueError) as e:
                     logger.warning(f"Skipping malformed row {i + 1} in {path}: {e}")
     except FileNotFoundError:
-        pass
+        return None
     except (IOError, csv.Error) as e:
         logger.warning(f"Could not read {path}: {e}")
+        return None
     return binds
 
 
@@ -244,30 +263,38 @@ def scan_console(result_dir: str, have_console: bool | None = True):
     return panic, init_exit
 
 
-def _count_unmodeled_pseudofiles(result_dir: str):
-    """Count distinct failing paths in pseudofiles_failures.yaml.
+def _load_path_map(result_dir: str, name: str) -> dict | None:
+    """Read a path-keyed YAML artifact such as pseudofiles_failures.yaml.
 
-    Returns None when the pseudofile tracker didn't produce the file, so
-    consumers can tell "tracker off" apart from "no failures".
+    Its producers write ``{}`` when they ran and found nothing. None means
+    nothing was measured: the file is absent (producer off), or empty or
+    unparseable (run killed while writing it).
     """
-    path = os.path.join(result_dir, "pseudofiles_failures.yaml")
+    path = os.path.join(result_dir, name)
     if not os.path.isfile(path):
         return None
     data = _load_yaml(path)
-    return len(data) if isinstance(data, dict) else 0
-
-
-def _count_devfs_failures(result_dir: str):
-    """Count /dev nodes listed in devfs_failures.yaml (devfs plugin).
-
-    None when the file is absent (devfs didn't run), so "no failures" (0) is
-    distinguishable from "not measured".
-    """
-    path = os.path.join(result_dir, "devfs_failures.yaml")
-    if not os.path.isfile(path):
+    if not isinstance(data, dict):
+        logger.warning(f"{path} is empty or malformed; its results are unknown")
         return None
-    data = _load_yaml(path)
-    return len(data) if isinstance(data, dict) else 0
+    return data
+
+
+def _count(data: dict | None) -> int | None:
+    return None if data is None else len(data)
+
+
+def _suggestions(failures: dict | None) -> list[dict] | None:
+    """The top entries of pseudofiles_failures.yaml that suggest a model."""
+    if failures is None:
+        return None
+    # The tracker writes the file ranked by impact, so file order is the rank.
+    ranked = [
+        {"path": path, "impact": entry.get("impact"), "suggest": entry["suggest"]}
+        for path, entry in failures.items()
+        if isinstance(entry, dict) and entry.get("suggest")
+    ]
+    return ranked[:MAX_SUGGESTIONS]
 
 
 def _count_stalled_threads(result_dir: str):
@@ -361,21 +388,22 @@ def build_run_summary(
             f"({', '.join(portal_drop_calls)}): no memory for a region page, so "
             "the host never saw those events. See console.log.")
     panic, init_exit = _console_state(result_dir, scores, have_console)
+    failures = _load_path_map(result_dir, "pseudofiles_failures.yaml")
     return {
         "schema_version": SUMMARY_SCHEMA_VERSION,
         "score": float(sum(scores.values())),
         "scores": scores,
         "binds": _load_binds(result_dir),
         "crashes": load_crash_records(result_dir),
-        "unmodeled_pseudofiles": _count_unmodeled_pseudofiles(result_dir),
-        "devfs_failures": _count_devfs_failures(result_dir),
+        "unmodeled_pseudofiles": _count(failures),
+        "devfs_failures": _count(_load_path_map(result_dir, "devfs_failures.yaml")),
         "stalled_threads": _count_stalled_threads(result_dir),
         "portal_dropped": portal_dropped,
         "panic": panic,
         "init_exit": init_exit,
         "wallclock_s": round(wallclock_s, 3) if wallclock_s is not None else None,
         "end_reason": end_reason,
-        "suggest": [],
+        "suggest": _suggestions(failures),
     }
 
 

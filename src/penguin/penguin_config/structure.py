@@ -476,7 +476,7 @@ class Core(PartialModelMixin, BaseModel):
         Field(
             False,
             title="Write serial to stdout",
-            description="Whether to print QEMU serial output to stdout instead of writing to a log file",
+            description="Whether to also print QEMU serial output to stdout. The results directory gets a console.log either way.",
             examples=[False, True],
         ),
     ]

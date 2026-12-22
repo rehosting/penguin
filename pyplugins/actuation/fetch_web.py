@@ -44,6 +44,10 @@ from pydantic import Field
 from penguin import plugins, Plugin, PluginArgs
 
 
+# Longest one wget may take, in seconds.
+FETCH_TIMEOUT = 30
+
+
 def calculate_entropy(buffer: bytes) -> float:
     """
     Calculate the Shannon entropy of a byte buffer.
@@ -111,7 +115,10 @@ class FetchWeb(Plugin):
             return
 
         log_file_name = os.path.join(self.outdir, f"web_{guest_ip}_{guest_port}")
-        work = self.plugins.begin_work(f"fetch {guest_ip}:{guest_port}")
+        # The worker fetches one bind at a time, so this one waits for those before it.
+        fetches = self.task_queue.unfinished_tasks + 1
+        work = self.plugins.begin_work(f"fetch {guest_ip}:{guest_port}",
+                                       expected_s=fetches * (self.fetch_delay + FETCH_TIMEOUT + 5))
         self.task_queue.put((guest_ip, host_ip, guest_port, host_port, log_file_name, work))
 
     def worker(self) -> None:
@@ -168,12 +175,12 @@ class FetchWeb(Plugin):
                "--no-check-certificate", "-O", log_file_name]
         timestamp = f"{(time.time() - self.start_time):.02f}s"
         try:
-            subprocess.check_output(cmd, timeout=30)
+            subprocess.check_output(cmd, timeout=FETCH_TIMEOUT)
         except subprocess.CalledProcessError as e:
             self.logger.warning(f"{timestamp}: Error running wget: {e}")
             return False
         except subprocess.TimeoutExpired:
-            self.logger.warning(f"{timestamp}: No response to wget for {host_ip}:{host_port} after 30s")
+            self.logger.warning(f"{timestamp}: No response to wget for {host_ip}:{host_port} after {FETCH_TIMEOUT}s")
             return False
 
         with open(log_file_name, "rb") as f:

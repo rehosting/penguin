@@ -295,8 +295,8 @@ class Core(Plugin):
             # Check if the event is set
             if shutdown_event.is_set():
                 try:
-                    self.logger.warning(
-                        "Shutdown thread: Guest shutdown detected, exiting thread."
+                    self.logger.info(
+                        f"Run ended before its {timeout}s timeout: {self._describe_end()}"
                     )
                 except OSError:
                     pass  # Can't print but it's not important
@@ -419,6 +419,18 @@ class Core(Plugin):
         self.logger.info(f"Caught {signal.Signals(sig).name} - gracefully shutdown emulation")
         if sig == signal.SIGUSR1:
             self.logger.warning(SIGUSR1_DEPRECATED)
+
+    def _describe_end(self) -> str:
+        """Why the run ended before its timeout, for the log."""
+        reason = self._ended_by()
+        if reason == "plugin_request":
+            why = getattr(plugins, "shutdown_reason", None)
+            return f"requested by {plugins.shutdown_requested_by}" + (f" ({why})" if why else "")
+        if reason:
+            return reason
+        # SIGTERM goes to QEMU itself, so this process can't tell the two apart;
+        # end_reason in summary.json does.
+        return "the guest shut down, or penguin run stopped it"
 
     def _ended_by(self) -> str | None:
         """
