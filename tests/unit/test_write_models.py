@@ -8,6 +8,7 @@ pump with a ``mem`` double whose ``read`` returns the payload under test and a
 ``kffi`` double whose ``deref`` returns the offset we pass as the pointer.
 """
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -169,3 +170,18 @@ def test_to_file_on_a_sysctl_has_no_struct_file(tmp_path):
     kffi.f_flags = 0x400
     assert _file_write(model, mem, b"1\n", file=None) == 2
     assert (tmp_path / "out.bin").read_bytes() == b"1\n"
+
+
+@pytest.mark.parametrize("flags", [0x1, 0x401])
+def test_to_file_host_failure_gives_eio_and_logs_once(tmp_path, flags):
+    """With no return value the guest saw write() return 0 and could retry
+    forever."""
+    model, kffi, mem = _to_file(tmp_path, "x86_64")
+    model.write_filepath = str(tmp_path)        # a directory
+    errors = []
+    model.logger = SimpleNamespace(error=errors.append)
+    kffi.f_flags = flags
+    for _ in range(2):
+        assert _file_write(model, mem, b"x") == -5
+        assert mem.writes == []                 # the file position didn't move
+    assert len(errors) == 1 and str(tmp_path) in errors[0]
