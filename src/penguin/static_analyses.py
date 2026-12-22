@@ -221,11 +221,16 @@ def select_best_kernel(kernel_versions: set[str]) -> str:
 
     major_matches = [v for v in available_versions if v[0] == guest_major]
 
+    # Releases since 3.0. The last ones of each series are 3.19, 4.20 and 5.19,
+    # so 3.18 is 12 releases from 4.10 and not, as its digits suggest, 9.
+    first_release = {3: 0, 4: 20, 5: 41, 6: 61}
+
+    def release_number(v):
+        major, minor = (*v, 0)[:2]
+        return first_release.get(major, 61 + 20 * (major - 6)) + minor
+
     def version_distance(v):
-        maxlen = max(len(v), len(guest_version))
-        v_pad = v + (0,) * (maxlen - len(v))
-        g_pad = guest_version + (0,) * (maxlen - len(guest_version))
-        return sum(abs(a - b) for a, b in zip(v_pad, g_pad))
+        return abs(release_number(v) - release_number(guest_version))
 
     if major_matches:
         best = min(major_matches, key=version_distance)
