@@ -6,8 +6,8 @@ This module provides the FetchWeb plugin, which fetches a page from each web ser
 the VPN plugin's host-side ports. For every TCP bind on one of ``ports`` it:
 
 - waits ``fetch_delay`` seconds, so the service can start;
-- fetches ``/`` with wget. A service that doesn't answer, or answers with a 5xx status, is tried again until
-  ``retry_for`` seconds have passed;
+- fetches ``/`` with wget. A service that doesn't answer, redirects to one that doesn't, or answers with a 5xx
+  status, is tried again until ``retry_for`` seconds have passed;
 - logs the size and entropy of the response.
 
 Port 80 is fetched with http and port 443 with https. On other ports both are tried.
@@ -244,7 +244,8 @@ class FetchWeb(Plugin):
                     break
             # The most useful answer: a page, else an HTTP status, else none.
             best = max(answers, key=lambda r: (r.ok, r.status is not None))
-            final = best.ok or (best.status is not None and 300 <= best.status < 500)
+            # A last status of 3xx means the redirect's target didn't answer.
+            final = best.ok or (best.status is not None and 400 <= best.status < 500)
             if final or time.monotonic() + RETRY_INTERVAL > deadline:
                 break
             time.sleep(RETRY_INTERVAL)

@@ -109,6 +109,15 @@ def test_retries_until_the_service_answers(web, tmp_path):
     assert (tmp_path / "web_192.168.0.1_80").read_bytes() == b"up"
 
 
+def test_retries_when_the_redirect_target_does_not_answer(web):
+    lp = web({"http://127.0.0.1:80": [
+        (4, "  HTTP/1.1 302 Found\n  Location: /login.html\n", b""), (0, OK, b"login")]})
+    lp.bind(80)
+    lp.wait()
+    r = lp.results()[80]
+    assert (r["status"], r["attempts"], r["bytes"]) == (200, 2, 5)
+
+
 def test_gives_up_after_retry_for(web):
     lp = web({}, retry_for=0)
     lp.bind(80)
