@@ -469,6 +469,12 @@ jobs:
         if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'mipsel' && matrix.kernel == '4.10' && !matrix.fixture }}
         run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} --warn-report-only -t external_network.yaml
 
+      # Lookups in /proc/<pid> racing each other and the process's exit, on
+      # 2 vCPUs. The exit race only has a bug to hit on 4.10, so both kernels.
+      - name: Isolated fixture -- proc_lookup_race_smp (x86_64 only)
+        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'x86_64' && !matrix.fixture }}
+        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t proc_lookup_race_smp.yaml
+
       # Guest-built syscall log rows (syscalls_logger guest_rows, on by
       # default) against the host's own rendering of the same events: the
       # fixture sets verify_guest_rows (see syscalls_logger._verify_row). The

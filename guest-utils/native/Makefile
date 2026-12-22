@@ -102,6 +102,10 @@ out/%/getrandom_probe: getrandom_probe.c
 	@mkdir -p $(dir $@)
 	$(CC_$*) $(CFLAGS_$*) $< -o $@
 
+out/%/proc_lookup_race: proc_lookup_race.c
+	@mkdir -p $(dir $@)
+	$(CC_$*) $(CFLAGS_$*) -pthread $< -o $@
+
 out/%/test_executable: test_executable.c
 	@mkdir -p $(dir $@)
 	$(CC_$*) $(filter-out -s,$(CFLAGS_$*)) $< -o $@
