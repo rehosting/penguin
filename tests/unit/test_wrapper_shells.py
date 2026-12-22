@@ -440,20 +440,16 @@ def test_guest_cmd_passes_paths_that_also_exist_on_the_host(host):
 
 
 @pytest.mark.parametrize("bash", BASHES)
-@pytest.mark.parametrize("args", [
-    ["--help"],
-    pytest.param(["down"], marks=xfail("asks the engine for the label penguin.root=, which podman matches with every run")),
-    pytest.param(["shell"], marks=xfail("the same")),
-    pytest.param(["utils", "ps"], marks=xfail("the same")),
-])
+@pytest.mark.parametrize("args", [["--help"], ["down"], ["shell"], ["utils", "ps"]])
 def test_working_directory_deleted(host, bash, args):
     """What needs no directory works; what looks for this directory's run must
-    not find another one."""
+    not find another one (podman matches an empty label value with any)."""
     (host.cwd / "gone").mkdir()
     r = host(bash=bash, argv=["/bin/sh", "-c", f'cd gone && {shutil.which("rmdir")} ../gone && exec "$@"', "sh",
                               str(host.repo / "penguin"), *IMAGE, *args])
     assert (r.status == 0) == (args == ["--help"])
     assert not any("label=penguin.root=" in c for c in r.calls)
+    assert args == ["--help"] or "the current directory no longer exists" in r.err
 
 
 # --- engines ----------------------------------------------------------------------

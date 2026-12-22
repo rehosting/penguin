@@ -116,6 +116,15 @@ if [ -t 1 ] && [ -n "$TERM" ] && command_exists tput && tput setaf 1 >/dev/null 
     fi
 fi
 
+# The current directory as the penguin.root label has it. Fails if it was deleted:
+# asking the engine for an empty penguin.root would find every run on podman.
+current_dir() {
+    local dir
+    dir="$(pwd 2>/dev/null)" && dir="$(realpath "$dir" 2>/dev/null)" && [ -n "$dir" ] && echo "$dir" && return
+    echo "${RED}ERROR:${RESET} the current directory no longer exists." >&2
+    return 1
+}
+
 # Function to generate a random network name
 generate_network_name() {
     echo "nw_$RANDOM"
@@ -806,7 +815,8 @@ penguin_run() {
     # that is the only namespace where /proc and localhost telnet ports describe
     # the live guests. If exactly one container is active for cwd, exec into it.
     if [[ ${#cmd[@]} -gt 0 && "${cmd[0]}" == "utils" ]]; then
-        local target_path="$(realpath "$(pwd)")"
+        local target_path
+        target_path="$(current_dir)" || exit 1
         local matches
         matches=$("$ENGINE" ps --filter "label=penguin.root=$target_path" --filter "status=running" --format "{{.ID}}|{{.Names}}|{{.CreatedAt}}")
 
@@ -868,7 +878,8 @@ penguin_run() {
              shell_mode=true
         else
             # CRITICAL: Canonicalize the path so it matches the label format exactly
-            local target_path="$(realpath "$(pwd)")"
+            local target_path
+            target_path="$(current_dir)" || exit 1
 
             # 1. Ask Docker for running containers with this specific label
             local matches
@@ -941,7 +952,7 @@ penguin_run() {
         # Target dir is a path arg if given, else cwd. Include stopped containers
         # (-a): a leaked container may have stopped without being removed.
         if [ -z "$down_name" ]; then
-            local target_path="$(realpath "$(pwd)")"
+            local target_path=""
             for ((i=1; i<${#cmd[@]}; i++)); do
                 if [[ -e "${cmd[$i]}" ]]; then
                     local _p="$(realpath "${cmd[$i]}")"
@@ -950,6 +961,9 @@ penguin_run() {
                     break
                 fi
             done
+            if [ -z "$target_path" ]; then
+                target_path="$(current_dir)" || exit 1
+            fi
             local down_matches
             down_matches=$("$ENGINE" ps -a --filter "label=penguin.root=$target_path" --format "{{.Names}}")
             if [ -n "$down_matches" ]; then
