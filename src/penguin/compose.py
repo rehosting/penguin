@@ -391,13 +391,13 @@ DEFAULT_TELNET_PORT_BLOCK_SIZE = 100
 DEFAULT_VSOCK_CID_BASE = 16
 
 
-def _next_numbered_output_dir(base_dir: str) -> str:
+def next_numbered_output_dir(base_dir: str) -> str:
     """
     Allocate base_dir/<N> and update base_dir/latest -> ./<N>.
 
-    This mirrors `penguin run`'s default results layout: user-provided
-    --output paths are exact destinations, while default/configured compose
-    output bases get monotonically increasing numeric children.
+    `penguin run` and `penguin compose` both use it: user-provided --output
+    paths are exact destinations, while default/configured output bases get
+    monotonically increasing numeric children.
     """
     if os.path.exists(base_dir) and not os.path.isdir(base_dir):
         raise RuntimeError(f"Output base exists and is not a directory: {base_dir}")
@@ -416,17 +416,25 @@ def _next_numbered_output_dir(base_dir: str) -> str:
         if os.path.isdir(os.path.join(base_dir, name))
     ]
     idx = max(existing) + 1 if existing else 0
-    output_dir = os.path.join(base_dir, str(idx))
-    os.makedirs(output_dir)
+    while True:
+        output_dir = os.path.join(base_dir, str(idx))
+        try:
+            os.mkdir(output_dir)  # fails if another run just took this number
+            break
+        except FileExistsError:
+            idx += 1
 
     latest_dir = os.path.join(base_dir, "latest")
-    if os.path.lexists(latest_dir):
-        if not os.path.islink(latest_dir):
-            raise RuntimeError(
-                f"Cannot update latest symlink because path exists and is not a symlink: {latest_dir}"
-            )
-        os.unlink(latest_dir)
-    os.symlink(f"./{idx}", latest_dir)
+    if os.path.lexists(latest_dir) and not os.path.islink(latest_dir):
+        raise RuntimeError(
+            f"Cannot update latest symlink because path exists and is not a symlink: {latest_dir}"
+        )
+    # Renamed into place, so another run never finds the link missing or taken.
+    new_link = os.path.join(base_dir, f".latest.{idx}")
+    if os.path.lexists(new_link):
+        os.unlink(new_link)
+    os.symlink(f"./{idx}", new_link)
+    os.replace(new_link, latest_dir)
 
     return output_dir
 
@@ -646,7 +654,7 @@ def run_compose(
             )
         else:
             output_base_dir = os.path.join(os.path.dirname(compose_path), "results")
-        output_dir = _next_numbered_output_dir(output_base_dir)
+        output_dir = next_numbered_output_dir(output_base_dir)
     else:
         if os.path.exists(output_dir):
             if force:

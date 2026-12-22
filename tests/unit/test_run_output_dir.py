@@ -1,4 +1,9 @@
 """Where `penguin run` puts its results, and what it may delete there."""
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
 import pytest
 from click.testing import CliRunner
 
@@ -62,3 +67,47 @@ def test_run_config_deletes_nothing(tmp_path):
         case.mock_rmtree.assert_not_called()
     finally:
         case.doCleanups()
+
+
+def test_runs_started_together_get_their_own_results(project, monkeypatch):
+    (project / "results" / "7").mkdir(parents=True)
+    # Every run lists the directory before any of them creates its own.
+    listdir, together = os.listdir, Barrier(8)
+
+    def slow_listdir(path):
+        names = listdir(path)
+        if Path(path) == project / "results":
+            together.wait(20)
+        return names
+
+    outputs = []
+
+    def record(proj, config, output, **kwargs):
+        Path(output).mkdir(exist_ok=True)
+        (Path(output) / "console.log").touch()
+        outputs.append(int(Path(output).name))
+
+    monkeypatch.setattr(os, "listdir", slow_listdir)
+    monkeypatch.setattr(main, "run_from_config", record)
+
+    class Ctx:
+        obj = {"VERBOSE": False}
+
+    with ThreadPoolExecutor(8) as pool:
+        runs = [pool.submit(main._run, Ctx, str(project), None, None, False, None, None, False)
+                for _ in range(8)]
+        for run in runs:
+            run.result()
+    assert sorted(outputs) == list(range(8, 16))
+    latest = project / "results" / "latest"
+    assert latest.is_symlink() and int(latest.resolve().name) in outputs
+    assert sorted(p.name for p in (project / "results").iterdir()) == sorted(
+        [str(n) for n in range(7, 16)] + ["latest"])
+
+
+def test_run_that_wrote_nothing_leaves_no_results_directory(project, monkeypatch):
+    def invalid(*args, **kwargs):
+        raise SystemExit(1)
+    monkeypatch.setattr(main, "run_from_config", invalid)
+    assert _run(project).exit_code == 1
+    assert not (project / "results" / "0").exists()

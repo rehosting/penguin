@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import click
+import contextlib
 import logging
 import os
 import shutil
@@ -25,7 +26,7 @@ from . import snapshots
 from penguin.penguin_config import load_config
 
 from .plugin_manager import find_local_plugins
-from .compose import run_compose, scaffold_compose
+from .compose import next_numbered_output_dir, run_compose, scaffold_compose
 from .utils_cli import utils as _utils_group
 
 logger = getColoredLogger("penguin")
@@ -818,35 +819,9 @@ def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
             )
         shutil.rmtree(output, ignore_errors=True)
 
-    if output is None:
-        results_base = os.path.join(project_dir, "results")
-
-        if not os.path.exists(results_base):
-            os.makedirs(results_base)
-            idx = 0
-        else:
-            def getint(d):
-                try:
-                    return int(d)
-                except ValueError:
-                    return -1
-
-            results = [
-                getint(d)
-                for d in os.listdir(results_base)
-                if os.path.isdir(os.path.join(results_base, d))
-            ]
-            if len(results) == 0:
-                idx = 0
-            else:
-                idx = max(results) + 1
-
-        latest_dir = os.path.join(results_base, "latest")
-        if os.path.islink(latest_dir):
-            os.unlink(latest_dir)
-        os.symlink(f"./{idx}", latest_dir)
-
-        output = os.path.join(results_base, str(idx))
+    allocated = output is None
+    if allocated:
+        output = next_numbered_output_dir(os.path.join(project_dir, "results"))
 
     friendly_config = config
     if friendly_config.startswith(project_dir):
@@ -870,6 +845,12 @@ def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
         if os.path.exists(snapshot_failed):
             logger.error(Path(snapshot_failed).read_text().strip())
         raise
+    finally:
+        if allocated:
+            # A run that stopped before it wrote anything (say, for a mistake
+            # in its config) leaves no results directory. rmdir keeps others.
+            with contextlib.suppress(OSError):
+                os.rmdir(output)
     # With stop_after_save, or a restore, the snapshot is what the run was for.
     if os.path.exists(snapshot_failed) and not _exit_status(end_reason):
         raise click.ClickException(Path(snapshot_failed).read_text().strip())
