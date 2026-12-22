@@ -8,13 +8,16 @@ binary of a different ISA must not select the whole guest architecture.
 Fixtures are synthetic: header-only ELF files (no sections, no code).
 """
 
+import io
 import struct
 import tarfile
 from pathlib import Path
 
 import pytest
 import yaml
+from elftools.elf.elffile import ELFFile
 
+from penguin.arch import arch_filter
 from penguin.init_plugin import InitContext
 from penguin.init_runner import InitPluginRunner
 from pyplugins.init.arch_id import ArchId, arch_family, select_arch
@@ -267,9 +270,9 @@ def test_rootfs_absolute_shell_symlink_is_rerooted(tmp_path):
     assert report["ambiguous"] is False
 
 
-def arm_elf(cpu_arch):
+def arm_elf(cpu_arch, more_attrs=()):
     """A 32-bit ARM ELF whose .ARM.attributes section says Tag_CPU_arch."""
-    attrs = bytes([6, cpu_arch])                                  # Tag_CPU_arch
+    attrs = bytes([6, cpu_arch, *more_attrs])                     # Tag_CPU_arch
     file_attrs = b"\x01" + struct.pack("<I", 5 + len(attrs)) + attrs   # Tag_File
     vendor = b"aeabi\0" + file_attrs
     section = b"A" + struct.pack("<I", 4 + len(vendor)) + vendor
@@ -302,3 +305,9 @@ def test_plugin_one_aarch64_library_still_selects_aarch64(tmp_path):
              "lib64/libc.so.6": AARCH64}
     arch, _, _ = run_arch_id(tmp_path, files)
     assert arch == "aarch64"
+
+
+def test_arm_attributes_after_an_unknown_tag_are_optional():
+    # pyelftools raises on a tag it doesn't know; what came before still counts.
+    info = arch_filter(ELFFile(io.BytesIO(arm_elf(10, [28, 1, 99, 3]))))   # Tag_ABI_VFP_args
+    assert (info.arch, info.abi, info.arm_cpu_arch) == ("armel", "hard_float", 10)

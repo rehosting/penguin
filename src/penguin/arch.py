@@ -117,12 +117,15 @@ def _identify_arm_arch(elf):
     Check for hard/soft float
     """
     section = elf.get_section_by_name(".ARM.attributes")
-    attrs = [] if section is None else [
-        (attr.tag, attr.value)
-        for subsection in section.iter_subsections()
-        for subsubsection in subsection.iter_subsubsections()
-        for attr in subsubsection.iter_attributes()
-    ]
+    attrs = []
+    try:
+        for subsection in section.iter_subsections() if section else ():
+            for subsubsection in subsection.iter_subsubsections():
+                for attr in subsubsection.iter_attributes():
+                    attrs.append((attr.tag, attr.value))
+    except Exception as e:
+        # e.g. a tag pyelftools doesn't know: use the attributes before it
+        logger.debug(f"Stopped reading ARM attributes: {e}")
     hf = ("TAG_ABI_VFP_ARGS", 1) in attrs
     return ArchInfo(
         arch="armel",
