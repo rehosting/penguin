@@ -464,7 +464,12 @@ def _defaults(tmp_path):
     return yaml.safe_load((Path(tmp_path) / "pseudofiles_defaults.yaml").read_text())
 
 
-def test_default_answers_are_counted_with_sampled_callers(tmp_path, igloo_ko_isf):
+def _fake_clock(monkeypatch, lp, monotonic):
+    monkeypatch.setitem(type(lp.plugin).dump_default_answers.__globals__, "time",
+                        SimpleNamespace(time=lambda: 0.0, monotonic=monotonic))
+
+
+def test_default_answers_are_counted_with_sampled_callers(tmp_path, igloo_ko_isf, monkeypatch):
     lookups = []
 
     class Osi(_Osi):
@@ -475,6 +480,7 @@ def test_default_answers_are_counted_with_sampled_callers(tmp_path, igloo_ko_isf
     lp = _load(tmp_path, igloo_ko_isf, osi=Osi("spinner", 9))
     assert _defaults(tmp_path) == {}            # ran, nothing answered yet
     t = lp.plugin
+    _fake_clock(monkeypatch, lp, lambda: 0.0)   # writing is free
     drive(t.count_default_answer("/dev/quiet", "ioctl", 0x1234, "expert"))
     for _ in range(1000):
         drive(t.count_default_answer("/dev/hot", "read"))
@@ -490,3 +496,39 @@ def test_default_answers_are_counted_with_sampled_callers(tmp_path, igloo_ko_isf
     assert data["/dev/quiet"]["ioctl"][0x1234]["provenance"] == "expert"
     # the failures view is a separate file and doesn't change
     assert _failures(lp)[1] == {}
+
+
+def test_default_answers_file_is_not_rewritten_for_every_node(tmp_path, igloo_ko_isf, monkeypatch):
+    """The guest waits for each write, so many nodes must not mean many writes."""
+    lp = _load(tmp_path, igloo_ko_isf)
+    t, clock, writes = lp.plugin, [100.0], []
+
+    def slow_dump():
+        writes.append(clock[0])
+        clock[0] += 0.5
+
+    _fake_clock(monkeypatch, lp, lambda: clock[0])
+    monkeypatch.setattr(t, "dump_default_answers", slow_dump)
+    for i in range(100):
+        drive(t.count_default_answer(f"/dev/n{i}", "read", None, "expert"))
+        clock[0] += 0.1
+    assert len(writes) == 1
+    clock[0] += 10
+    drive(t.count_default_answer("/dev/later", "read", None, "expert"))
+    assert len(writes) == 2
+
+    monkeypatch.undo()
+    lp.finalize()
+    assert len(_defaults(tmp_path)) == 101      # nothing is lost at the end
+
+
+def test_default_answers_file_is_whole_if_a_write_is_cut_short(tmp_path, igloo_ko_isf, monkeypatch):
+    lp = _load(tmp_path, igloo_ko_isf)
+    drive(lp.plugin.count_default_answer("/dev/a", "read"))
+
+    def killed(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(yaml, "dump", killed)
+    with pytest.raises(KeyboardInterrupt):
+        lp.plugin.dump_default_answers()
+    assert list(_defaults(tmp_path)) == ["/dev/a"]
