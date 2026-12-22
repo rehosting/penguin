@@ -25,7 +25,7 @@ Publishes ``exec_event`` with a dictionary containing execution details:
         'argv': list[str],            # Argument vector for the new program
         'envp': dict[str, str],       # Environment for the new program
         'raw_args': tuple,            # Raw syscall arguments to the handler
-        'parent': Wrapper or None,    # Process info wrapper for the parent process
+        'parent': Wrapper or None,    # Process info wrapper for the parent process, None if it has exited
         'retval': int,                # Return value of the syscall (negative on failure)
     }
 
@@ -61,7 +61,7 @@ class Execs(Plugin):
         argv (List[str]): Argument vector for the new program
         envp (Dict[str, str]): Environment for the new program
         raw_args (tuple): Raw syscall arguments to the handler
-        parent (Wrapper or None): Process info wrapper for the parent process
+        parent (Wrapper or None): Process info wrapper for the parent process, None if it has exited
         retval (int): Return value of the syscall (negative on failure)
     """
 
@@ -208,24 +208,23 @@ class Execs(Plugin):
         procname = yield from plugins.mem.read_str(fname_ptr)
         argv_list, envp_dict = yield from self._parse_args_env(argv_ptr, envp_ptr)
         proc = yield from plugins.OSI.get_proc()
-        if proc:
-            parent = yield from plugins.OSI.get_proc(proc.ppid)
-            if parent:
-                procname_val = yield from self._resolve_procname_val(procname, dirfd, flags)
-                event = {
-                    'procname': procname_val,
-                    'proc': proc,
-                    'argv': argv_list,
-                    'envp': envp_dict,
-                    'raw_args': (regs, proto, syscall, dirfd, fname_ptr, argv_ptr, envp_ptr, flags) if dirfd is not None and flags is not None else (regs, proto, syscall, fname_ptr, argv_ptr, envp_ptr),
-                    'parent': parent,
-                    "retval": syscall.retval,
-                }
-                yield from plugins.portal_publish(self, "exec_event", Wrapper(event))
-            else:
-                self.logger.warning("Execs: Could not retrieve parent process info for exec event")
-        else:
+        if not proc:
             self.logger.warning("Execs: Could not retrieve current process info for exec event")
+            return
+        # None if the parent has already exited, as with "cmd &" at the end of
+        # a script: the guest can run it between the two lookups above.
+        parent = yield from plugins.OSI.get_proc(proc.ppid)
+        procname_val = yield from self._resolve_procname_val(procname, dirfd, flags)
+        event = {
+            'procname': procname_val,
+            'proc': proc,
+            'argv': argv_list,
+            'envp': envp_dict,
+            'raw_args': (regs, proto, syscall, dirfd, fname_ptr, argv_ptr, envp_ptr, flags) if dirfd is not None and flags is not None else (regs, proto, syscall, fname_ptr, argv_ptr, envp_ptr),
+            'parent': parent,
+            "retval": syscall.retval,
+        }
+        yield from plugins.portal_publish(self, "exec_event", Wrapper(event))
 
     @plugins.syscalls.syscall("on_sys_execve_enter")
     def on_execve(self, regs: PtRegsWrapper, proto: Any, syscall: int,
