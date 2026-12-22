@@ -262,18 +262,17 @@ def _validate_plugin_args(config, proj_dir, plugin_path):
     declared args happens later, against the real Pydantic model, in
     ``Plugin.__preinit__`` at plugin load (before the guest boots).
     """
-    from penguin.plugin_manager import plugin_declared_arg_fields
+    from penguin.plugin_manager import PLUGIN_CONFIG_KEYS, plugin_declared_arg_fields
 
-    reserved = {"enabled", "depends_on", "description", "version"}
     had_error = False
     for name, pargs in (config.get("plugins") or {}).items():
         if isinstance(pargs, dict) and pargs.get("enabled", True) is False:
             continue
         fields = plugin_declared_arg_fields(name, proj_dir, plugin_path)
         if fields is None:
-            continue  # legacy / non-declaring plugin -> no validation (BC)
+            continue  # legacy / non-declaring plugin -> load_plugin warns instead
         unknown = sorted(
-            k for k in (pargs or {}) if k not in reserved and k not in fields
+            k for k in (pargs or {}) if k not in PLUGIN_CONFIG_KEYS and k not in fields
         )
         if unknown:
             had_error = True

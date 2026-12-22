@@ -67,6 +67,10 @@ SHUTDOWN_WAIT = 120.0
 UNINIT_WAIT = 30.0
 
 
+# Keys of a plugin's config section that are not arguments of the plugin.
+PLUGIN_CONFIG_KEYS = frozenset({"enabled", "depends_on", "description", "version"})
+
+
 class PendingWork:
     """Work registered with ``begin_work``. ``done()`` releases it and is idempotent."""
 
@@ -163,6 +167,51 @@ class ArgsBox:
         return f"ArgsBox({self.args!r})"
 
 
+class _TrackedArgs(dict):
+    """
+    Plugin arguments that remember which keys were looked up, so that
+    ``load_plugin`` can report configured arguments the plugin never uses.
+    Reading the dict as a whole (iterating, copying) counts as reading every key.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.keys_read = set()
+        self.all_read = False
+
+    def __getitem__(self, key):
+        self.keys_read.add(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key):
+        self.keys_read.add(key)
+        return super().__contains__(key)
+
+    def get(self, key, default=None):
+        self.keys_read.add(key)
+        return super().get(key, default)
+
+    def __iter__(self):
+        self.all_read = True
+        return super().__iter__()
+
+    def keys(self):
+        self.all_read = True
+        return super().keys()
+
+    def values(self):
+        self.all_read = True
+        return super().values()
+
+    def items(self):
+        self.all_read = True
+        return super().items()
+
+    def copy(self):
+        self.all_read = True
+        return super().copy()
+
+
 class PluginArgs(BaseModel):
     """
     Base class for declaring a plugin's accepted arguments.
@@ -170,8 +219,8 @@ class PluginArgs(BaseModel):
     Declare a nested ``Args`` class inheriting from ``PluginArgs`` on a plugin to
     opt into argument validation, defaults, schema/docs generation, and the
     first-class top-level config syntax (``pluginname: {...}``). Plugins that do
-    not declare ``Args`` keep the legacy behavior: any args are accepted and no
-    defaults are applied.
+    not declare ``Args`` keep the legacy behavior: any args are accepted (with a
+    warning for ones the plugin never reads) and no defaults are applied.
 
     Example::
 
@@ -712,6 +761,33 @@ def plugin_declared_arg_fields(name: str, proj_dir: str,
     return None
 
 
+def _names_in_source(path: str) -> Tuple[set, set]:
+    """
+    Names a plugin file could read an argument by, found with ``ast``.
+
+    :return: ``(mentioned, arguments)``: every string constant and attribute
+        name in the file, and the constant names passed to ``get_arg`` /
+        ``get_arg_bool``. Both empty if the file cannot be parsed.
+    """
+    try:
+        with open(path, "r") as f:
+            tree = ast.parse(f.read(), filename=path)
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return set(), set()
+    mentioned, arguments = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            mentioned.add(node.value)
+        elif isinstance(node, ast.Attribute):
+            mentioned.add(node.attr)
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("get_arg", "get_arg_bool") and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)):
+            arguments.add(node.args[0].value)
+    return mentioned, arguments
+
+
 # A statically-extracted plugin argument. ``default`` is one of:
 #   None                      -> required (no default), or default unknown
 #   ("literal", value)        -> a literal default we could evaluate (e.g. 3, [], False)
@@ -1101,6 +1177,7 @@ class IGLOOPluginManager:
             plugin_name, self.args["proj_dir"], self.args["plugin_path"])
 
         args = dict(self.args)
+        supplied = []
 
         for k, v in plugin_args.items():
             # Extend the args with everything from the config that isn't in our
@@ -1114,6 +1191,7 @@ class IGLOOPluginManager:
                 continue
             self.logger.debug(f"Setting {plugin_name} arg: {k} to {v}")
             args[k] = v
+            supplied.append(k)
         if extra_args:
             for k, v in extra_args.items():
                 if k in args.keys():
@@ -1123,6 +1201,7 @@ class IGLOOPluginManager:
                     continue
                 self.logger.debug(f"Setting extra arg for {plugin_name}: {k} to {v}")
                 args[k] = v
+        args = _TrackedArgs(args)
         try:
             plugins_loaded = self.load_all(path, args)
         except SyntaxError as e:
@@ -1132,6 +1211,7 @@ class IGLOOPluginManager:
             with open(join(self.args["outdir"], "plugin_errors.txt"), "a") as f:
                 f.write(f"Failed to load plugin: {plugin_name}")
             raise ValueError(f"Failed to load plugin: {plugin_name}")
+        self._warn_unused_args(plugin_name, path, supplied, args, plugins_loaded)
         if len(plugins_loaded) == 1:
             # If the plugin name is different from the file name, add an alias
             loaded_plugin_name = plugins_loaded[0]
@@ -1140,6 +1220,44 @@ class IGLOOPluginManager:
                 self.aliases[base_fname] = loaded_plugin_name
         if local_plugin:
             shutil.copy2(path, self.args["outdir"])
+
+    def _warn_unused_args(self, plugin_name: str, path: str, supplied: List[str],
+                          args: _TrackedArgs, loaded: List[str]) -> None:
+        """
+        Warn about configured arguments a plugin without an ``Args`` schema
+        does not use, which are usually misspelt.
+
+        An argument counts as used if the plugin read it while loading, or if
+        its name appears in the plugin's source, as it may be read later (in a
+        hook, say). For plugins that declare ``Args``, config validation has
+        already rejected unknown arguments.
+        """
+        unread = [k for k in supplied
+                  if k not in args.keys_read and k not in PLUGIN_CONFIG_KEYS]
+        if not unread or args.all_read:
+            return
+        classes = [type(self.plugins[n]) for n in loaded if n in self.plugins]
+        if any(cls.declares_args() for cls in classes):
+            return
+        # The plugin's own file, and those of any base classes it imports.
+        paths = {path}
+        for base in {b for cls in classes for b in cls.__mro__} - {object, Plugin, ScriptingPlugin}:
+            base_path = getattr(sys.modules.get(base.__module__), "__file__", None)
+            if base_path:
+                paths.add(base_path)
+        mentioned, arguments = set(), set()
+        for p in paths:
+            m, a = _names_in_source(p)
+            mentioned |= m
+            arguments |= a
+        unused = sorted(str(k) for k in unread if k not in mentioned)
+        if not unused:
+            return
+        # Arguments every plugin gets are not ones to set in the config.
+        reads = ", ".join(sorted(arguments - self.args.keys())) or "(none found)"
+        self.logger.warning(
+            f"Plugin '{plugin_name}' does not use argument(s): {', '.join(unused)}. "
+            f"They have no effect. Arguments it reads: {reads}.")
 
     def load_plugins(self, conf_plugins: List[str]) -> None:
         """
