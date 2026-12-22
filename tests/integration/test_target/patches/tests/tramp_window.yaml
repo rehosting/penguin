@@ -1,21 +1,56 @@
-# A trampoline call leaves the host's queued work for a call that is known to
-# be able to sleep (see tramp_window_test.py).
+# A trampoline call leaves the host's queued work for the next syscall, whatever
+# its caller may do (see tramp_window_test.py).
 plugins:
   tramp_window_test: {}
   verifier:
     conditions:
-      tramp_window:
+      tramp_window+order:
         type: file_contains
         file: tramp_window_test.txt
-        string: "tramp window test passed"
+        string: "tramp window order passed"
+      tramp_window+rtnl:
+        type: file_contains
+        file: tramp_window_test.txt
+        string: "tramp window rtnl passed"
+      tramp_window+guest:
+        type: file_contains
+        file: console.log
+        string: "/tests/tramp_window.sh PASS"
 
 static_files:
   /tests/tramp_window.sh:
     type: inline_file
     contents: |
       #!/igloo/utils/sh
-      /igloo/utils/send_syscall ioctl 0x14 0x15 0x18
-      # More syscalls, for the queued work to run on.
-      /igloo/utils/busybox true
+      BB=/igloo/utils/busybox
+
+      for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        /igloo/utils/send_syscall ioctl 0x14 0x15 0x18
+      done
+
+      # In the background: with a driver that runs the queued work from the
+      # trampoline this never returns, and keeps rtnl.
+      RC=/tmp/tramp_window.rc
+      $BB rm -f $RC
+      /igloo/utils/send_syscall ioctl 0x14 0x15 0x19
+      ( $BB ifconfig twin0 mtu 1400; echo $? > $RC ) &
+      wait_for() {
+        n=0
+        while [ ! -e "$1" ]; do
+          [ $n -ge 30 ] && return 1
+          n=$((n + 1))
+          $BB sleep 1
+        done
+      }
+      if ! wait_for $RC; then
+        echo "SIOCSIFMTU deadlocked: queued work ran under rtnl"
+        # Release rtnl, so that later tests don't hang on it.
+        /igloo/utils/send_syscall ioctl 0x14 0x15 0x1a
+        wait_for $RC && echo "recovered"
+        exit 1
+      fi
+      [ "$($BB cat $RC)" = 0 ] || { echo "ifconfig failed"; exit 1; }
+      # The queued registration still happens.
+      wait_for /sys/class/net/twin1 || { echo "twin1 never registered"; exit 1; }
       exit 0
     mode: 73
