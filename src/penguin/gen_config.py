@@ -13,6 +13,7 @@ import click
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -728,9 +729,18 @@ def fakeroot_gen_config(
         cmd.extend(["--arch", arch])
     if verbose:
         cmd.extend(["--verbose"])
-    p = subprocess.Popen(cmd, stdout=sys.stdout, stderr=sys.stderr)
-    p.wait()
-    if o.exists():
+    # In its own process group, so that when we are interrupted we can stop all
+    # of it (fakeroot is a shell script) before the caller cleans up.
+    p = subprocess.Popen(cmd, stdout=sys.stdout, stderr=sys.stderr,
+                         start_new_session=True)
+    try:
+        p.wait()
+    except BaseException:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        raise
+    # A config.yaml can be there but cut short, e.g. when the disk fills up.
+    if p.returncode == 0 and o.exists():
         return str(o)
 
 
@@ -823,10 +833,9 @@ def generate(
         with open(os.path.join(result_dir, "result"), "w") as f:
             f.write(str(e)+"\n")
         logger.error(e)  # Here we use .error to print the message without the traceback
-        return None
+        raise SystemExit(1)
     except Exception as e:
         # Otherwise log error to results directory and with logger
-        # Then return None
         # Ensure we have a directory to write result into
         result_dir = os.path.dirname(out)
         if not os.path.isdir(result_dir):
@@ -835,7 +844,7 @@ def generate(
             f.write(str(e)+"\n")
         logger.error(f"Error! Could not generate config for {fs}")
         logger.exception(e)  # Full traceback
-        return None
+        raise SystemExit(1)
 
 
 @main.command()

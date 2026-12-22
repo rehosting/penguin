@@ -3,12 +3,14 @@
 It used to delete the whole project directory: hand-written patches, plugins
 and results included.
 """
+import subprocess
 import tarfile
 
 import pytest
 from click.testing import CliRunner
 
 import penguin.__main__ as main
+import penguin.gen_config as gen_config
 from penguin.gen_config import ConfigBuilder
 
 USER_FILES = {
@@ -99,3 +101,19 @@ def test_init_from_the_projects_own_archive(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="No init plugins discovered"):
         ConfigBuilder(str(archive), tmp_path)
     assert archive.read_bytes() == before
+
+
+def test_truncated_config_is_a_failure(tmp_path, monkeypatch):
+    """gen_config can fail after it created config.yaml, e.g. on a full disk."""
+    real = subprocess.Popen
+    out = tmp_path / "config.yaml"
+    out.write_text("core:")
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: real(["false"], start_new_session=True))
+    assert gen_config.fakeroot_gen_config("fs.tar.gz", out, str(tmp_path), 0) is None
+
+
+def test_generate_exits_nonzero_on_failure(tmp_path):
+    result = CliRunner().invoke(gen_config.main, [
+        "generate", "--fs", str(tmp_path / "none.tar.gz"),
+        "--out", str(tmp_path / "config.yaml"), "--artifacts", str(tmp_path)])
+    assert result.exit_code == 1
