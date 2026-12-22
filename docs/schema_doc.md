@@ -665,7 +665,7 @@ Allows users to customize memory allocation for guest
 |__Type__|boolean|
 |__Default__|`true`|
 
-If true, the kernel command line will include the quiet flag, otherwise all kernel boot messages will be printed to the console
+If true, the kernel command line includes the quiet flag, and only warnings and errors reach the console. If false, everything except debug messages does. To see debug messages too (for example from `user_debug=31`), add `ignore_loglevel` to `kernel_cmdline_append`, which also overrides this option
 
 ```yaml
 false
