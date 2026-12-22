@@ -16,6 +16,7 @@ import subprocess
 import zipfile
 from pathlib import Path
 from penguin import Plugin, VERSION
+from penguin.common import record_end
 from sphinx.cmd import build as sphinx_build
 
 
@@ -64,6 +65,8 @@ class SphinxGenerator(Plugin):
         zip_path = self._zip_html()
         self.logger.info(f"Zipped documentation at: {zip_path}")
 
+        # Done without booting a guest: say so, or the run counts as failed.
+        record_end(self.outdir, "plugin_request")
         os._exit(0)
 
     # -------------------------------------------------------------------------

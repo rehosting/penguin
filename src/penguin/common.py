@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import os
 import re
 import coloredlogs
 import yaml
@@ -487,10 +488,53 @@ class EmulationStop:
 #: The emulation process's one stop request.
 EMULATION_STOP = EmulationStop()
 
-#: Written by the core plugin into the run's output directory: how the
-#: emulation ended, as far as the emulation process knows ("timeout", or the
-#: stop signal it received itself: "sigusr1", "sigterm").
+#: Written into the run's output directory: how the emulation ended, as far as
+#: it is known ("timeout", "setup_error", the stop signal the emulation process
+#: received itself, ...; see ``end_reason`` in penguin.run_summary).
 END_REASON_FILE = ".end_reason"
+#: Written next to it when the run failed: what went wrong, in one line.
+END_ERROR_FILE = ".end_error"
+
+#: The end reasons of a run that failed: ``penguin run`` exits with status 1.
+FAILURE_REASONS = frozenset({"setup_error", "emulator_error", "plugin_error"})
+
+
+def record_end(out_dir, reason: str, error: str | None = None) -> None:
+    """Record why the run ended, and the error if it failed. The first record
+    is kept: what comes later (plugins unloading, QEMU shutting down) is a
+    consequence of it."""
+    os.makedirs(out_dir, exist_ok=True)
+    try:
+        with open(join(out_dir, END_REASON_FILE), "x") as f:
+            f.write(reason + "\n")
+    except FileExistsError:
+        return
+    if error:
+        with open(join(out_dir, END_ERROR_FILE), "w") as f:
+            f.write(error + "\n")
+
+
+def _read_end_file(out_dir, name: str) -> str | None:
+    try:
+        with open(join(out_dir, name)) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def read_end_reason(out_dir) -> str | None:
+    """The recorded end reason, if any."""
+    return _read_end_file(out_dir, END_REASON_FILE)
+
+
+def read_end_error(out_dir) -> str | None:
+    """The recorded error of a failed run, if any."""
+    return _read_end_file(out_dir, END_ERROR_FILE)
+
+
+def describe_error(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
 
 SIGUSR1_DEPRECATED = ("SIGUSR1 to stop a run is deprecated; send SIGTERM instead "
                       "(penguin down, docker stop, kill)")

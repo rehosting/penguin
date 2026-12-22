@@ -14,7 +14,7 @@ from time import sleep
 from penguin import getColoredLogger, plugins
 
 from .common import (yaml, style_config_for_dump, get_inits_from_proj, ignoring_graceful_stop,
-                     EMULATION_STOP)
+                     EMULATION_STOP, describe_error, record_end)
 from yamlcore import CoreDumper
 from .defaults import default_plugin_path, vnc_password
 from . import snapshots
@@ -1435,6 +1435,8 @@ def run_config(
             logger.info("Stopping for ctrl-c")
         except Exception as e:
             logger.exception(e)
+            # A plugin callback's exception was recorded when the plugins unloaded.
+            record_end(out_dir, "emulator_error", describe_error(e))
         finally:
             # think about this and maybe join on the thread.
             # Guard plugin unload so a throwing uninit() (e.g. vpn's
@@ -1542,6 +1544,25 @@ def _defer_stop_signals() -> None:
     signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
 
 
+def _exit_setup_failed(out_dir, exc, logger) -> None:
+    """Record that the emulation never started, and exit with status 1.
+
+    Exits without waiting for the threads of the plugins that did load, such
+    as core's timeout thread: the interpreter would, so the run used to hang
+    until its timeout and then report that it had timed out.
+    """
+    if isinstance(exc, SystemExit):
+        error = f"setup exited with status {exc.code}; the log says why"
+    else:
+        error = describe_error(exc)
+        logger.error("The emulation did not start", exc_info=exc)
+    record_end(out_dir, "setup_error", error)
+    atexit._run_exitfuncs()   # stops helper processes, removes temporary files
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(1)
+
+
 def main():
     _defer_stop_signals()
     logger = getColoredLogger("penguin.runner")
@@ -1576,9 +1597,12 @@ def main():
     logger.debug(f"show_output={show_output}")
     logger.debug(f"resolved_kernel={resolved_kernel}")
 
-    run_config(
-        proj_dir, config, out_dir, logger, init, timeout, show_output, verbose=verbose, resolved_kernel=resolved_kernel
-    )
+    try:
+        run_config(
+            proj_dir, config, out_dir, logger, init, timeout, show_output, verbose=verbose, resolved_kernel=resolved_kernel
+        )
+    except (Exception, SystemExit) as e:
+        _exit_setup_failed(out_dir, e, logger)
 
 
 if __name__ == "__main__":

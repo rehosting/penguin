@@ -1094,6 +1094,8 @@ class IGLOOPluginManager:
         self._drain_lock = threading.Lock()
         self._drain_thread: Optional[int] = None
         self._drained = False
+        #: Set once unload_all() has been called: the run is over.
+        self.unloading = False
         self._pending_work: List[PendingWork] = []
         self._shutdown_thread: Optional[threading.Thread] = None
         #: Name of the plugin whose :meth:`request_shutdown` ends the run, if any.
@@ -1487,6 +1489,7 @@ class IGLOOPluginManager:
         one failure must not cost every later plugin its final files, nor
         stop the caller from ending the run.
         """
+        self.unloading = True
         by_load = sorted(self.plugins.values(), key=lambda p: p.load_time, reverse=True)
         ordered = ([p for p in by_load if not getattr(type(p), "unload_last", False)]
                    + [p for p in by_load if getattr(type(p), "unload_last", False)])

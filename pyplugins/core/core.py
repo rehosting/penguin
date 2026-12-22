@@ -12,8 +12,8 @@ and core logic for the penguin emulation environment. It is responsible for:
   treats a SIGUSR1 sent to it as a SIGTERM).
 - Creating a `.ran` file in the output directory after a non-crash shutdown.
 - Recording in `.end_reason` why the emulation ended, when this process knows:
-  a fatal plugin error, its timeout, a stop signal sent to it directly, or a
-  plugin's shutdown request (see
+  a fatal plugin error (with the exception in `.end_error`), its timeout, a
+  stop signal sent to it directly, or a plugin's shutdown request (see
   penguin.manager.PandaRunner, which adds what it knows and puts the result in
   summary.json).
 - Optionally enforcing a timeout for emulation and shutting down after the specified period.
@@ -46,7 +46,8 @@ import signal
 import threading
 import time
 from penguin import Plugin, yaml, plugins, common
-from penguin.common import EMULATION_STOP, END_REASON_FILE, SIGUSR1_DEPRECATED
+from penguin.common import (EMULATION_STOP, SIGUSR1_DEPRECATED, describe_error, read_end_error,
+                            record_end)
 from penguin.defaults import vnc_password
 
 
@@ -422,6 +423,8 @@ class Core(Plugin):
 
     def _describe_end(self) -> str:
         """Why the run ended before its timeout, for the log."""
+        if error := read_end_error(self.outdir):
+            return f"it failed ({error})"
         reason = self._ended_by()
         if reason == "plugin_request":
             why = getattr(plugins, "shutdown_reason", None)
@@ -457,8 +460,8 @@ class Core(Plugin):
 
         reason = self._ended_by()
         if reason:
-            with open(os.path.join(self.outdir, END_REASON_FILE), "w") as f:
-                f.write(reason + "\n")
+            exc = self.panda._pending_exception if reason == "plugin_error" else None
+            record_end(self.outdir, reason, describe_error(exc) if exc is not None else None)
 
         plugins = self.get_arg("plugins")
         # Record loaded plugins
