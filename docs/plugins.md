@@ -188,10 +188,19 @@ plugins:
 When the firmware mounts something over a directory that holds modeled
 pseudofiles or `static_files` (its own tmpfs on `/dev`, for example), those files
 disappear from its view. The plugin warns and lists them in `mounts_hidden.yaml`;
-`skip_mounts` keeps them visible. Both only apply to the firmware's own mounts as
-long as the `scope` plugin is loaded, as it is in generated configs. Without it,
-or with `core.analysis_scope: none`, they also apply to the mounts Penguin makes
-during boot, so do not skip `/dev`, `/proc` or `/sys` then.
+`skip_mounts` keeps them visible. A mount stays listed if the firmware unmounts it
+again, or copied the files into it first, so check whether it is a problem before
+skipping it. Do not skip one that the firmware writes to, such as a tmpfs on
+`/var` when the root filesystem is read-only.
+
+`skip_mounts` skips every kind of mount on exactly that path. `/proc/mounts` does not list a skipped mount, so firmware
+that looks for it there still sees that it is missing. Relative targets (after
+`cd /dev`), symlinks to the path and `fsopen`/`move_mount` are not caught.
+
+The options and the warning only apply to the firmware's own mounts as long as the
+`scope` plugin is loaded, as it is in generated configs. Without it, or with
+`core.analysis_scope: none`, they also apply to the mounts Penguin makes during
+boot, so do not skip `/dev`, `/proc` or `/sys` then.
 
 ## NVRAM2
 This plugin tracks accesses to keys and values stored in NVRAM. Results

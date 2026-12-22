@@ -51,10 +51,13 @@ class FakeMem:
 
 
 CONF = {
-    "pseudofiles": {"/dev/foo": {}, "/dev/net/bar": {}, "/devices": {}, "/proc/baz": {}},
+    "pseudofiles": {"/dev/foo": {}, "/dev/pts/0": {}, "/dev/net/bar": {}, "/devices": {}, "/proc/baz": {}},
     "static_files": {
         "/var/cert.pem": {"type": "inline_file", "contents": ""},
         "/var/gone": {"type": "delete"},
+        "/var/run": {"type": "dir"},
+        "/var/run/nvramd.pid": {"type": "inline_file", "contents": ""},
+        "/tmp/var": {"type": "dir"},
         "/igloo/utils/x": {"type": "inline_file", "contents": ""},
     },
 }
@@ -65,9 +68,9 @@ def _load(tmp_path, **args):
                          doubles={"mem": FakeMem()})
 
 
-def _mount(lp, retval, src="none", tgt="/mnt", fs="tmpfs", flags=0, on_return=True):
+def _mount(lp, retval, src="none", tgt="/mnt", fs="tmpfs", flags=0, on_return=True, data=""):
     sc = SimpleNamespace(retval=retval, skip_syscall=False)
-    lp.dispatch_syscall("mount", None, None, sc, src, tgt, fs, flags, 0,
+    lp.dispatch_syscall("mount", None, None, sc, src, tgt, fs, flags, data,
                         on_return=on_return)
     return sc
 
@@ -88,6 +91,7 @@ def _hidden(tmp_path):
     ({}, -16, 0, "faked"),                          # EBUSY always succeeds
     ({"fake_mounts": ["/mnt"]}, -22, 0, "faked"),
     ({"fake_mounts": ["/other"]}, -22, -22, "real"),
+    ({"fake_mounts": ["//mnt/"]}, -22, 0, "faked"),
     ({"all_succeed": True}, -22, 0, "faked"),
     ({"all_succeed": True}, 0, 0, "real"),
 ])
@@ -128,12 +132,40 @@ def test_skip_mounts(tmp_path):
     assert _hidden(tmp_path) == {}
 
 
+@pytest.mark.parametrize("tgt", ["//dev", "///dev/", "/x/../dev", "/dev/.", "//dev//"])
+def test_target_spellings(tmp_path, tgt):
+    lp = _load(tmp_path, skip_mounts=["/dev"])
+    assert _mount(lp, -38, tgt=tgt, on_return=False).skip_syscall
+    lp = _load(tmp_path)
+    _mount(lp, 0, tgt=tgt)
+    assert list(_hidden(tmp_path)) == ["/dev"]
+
+
+def test_failure_then_success_are_both_logged(tmp_path):
+    lp = _load(tmp_path)
+    for retval in (-2, 0, -2, 0):
+        _mount(lp, retval)
+    assert [r[3:] for r in _rows(tmp_path)] == [["-2", "real"], ["0", "real"]]
+
+
+def test_bind_with_propagation_flag_is_a_new_mount(tmp_path):
+    lp = _load(tmp_path)
+    _mount(lp, 0, src="/other", tgt="/dev", fs="", flags=(1 << 12) | (1 << 18))
+    assert "/dev" in _hidden(tmp_path)
+
+
+def test_overlay_that_leaves_out_the_target(tmp_path):
+    lp = _load(tmp_path)
+    _mount(lp, 0, tgt="/var", fs="overlay", data="lowerdir=/a:/b,upperdir=/c,workdir=/var")
+    assert "/var" in _hidden(tmp_path)
+
+
 def test_mount_over_configured_files_is_reported(tmp_path):
     lp = _load(tmp_path)
     _mount(lp, 0, tgt="/dev/")
     _mount(lp, 0, tgt="/var")
     hidden = _hidden(tmp_path)
-    assert hidden["/dev"]["paths"] == ["/dev/foo", "/dev/net/bar"]  # not /devices
+    assert hidden["/dev"]["paths"] == ["/dev/foo", "/dev/net/bar", "/dev/pts/0"]  # not /devices
     assert hidden["/var"]["paths"] == ["/var/cert.pem"]             # not the delete
 
 
@@ -150,12 +182,26 @@ def test_old_mount_magic_in_flags_is_not_a_remount(tmp_path):
     (0, "/dev", "", 1 << 5),               # remount
     (0, "/dev", "", (1 << 20) | (1 << 14)),  # make it shared
     (0, "/mnt", "tmpfs", 0),               # nothing configured there
+    (0, "/tmp", "tmpfs", 0),               # only a directory
+    (0, "/var/run", "tmpfs", 0),           # only the generated pid file
+    (0, "/dev/pts", "devpts", 0),
     (0, "/", "tmpfs", 0),
     (0, "dev", "tmpfs", 0),                # relative
 ])
 def test_mounts_that_hide_nothing(tmp_path, retval, tgt, fs, flags):
     lp = _load(tmp_path)
     _mount(lp, retval, tgt=tgt, fs=fs, flags=flags)
+    assert _hidden(tmp_path) == {}
+
+
+@pytest.mark.parametrize("src,fs,flags,data", [
+    ("/var/", "", 1 << 12, ""),            # bound to itself
+    ("ovl", "overlay", 0, "ro,lowerdir=/var:/rom/var"),
+    ("ovl", "overlayfs", 0, "lowerdir=/var/,upperdir=/tmp/u,workdir=/tmp/w"),
+])
+def test_mounts_that_keep_the_files_visible(tmp_path, src, fs, flags, data):
+    lp = _load(tmp_path)
+    _mount(lp, 0, src=src, tgt="/var", fs=fs, flags=flags, data=data)
     assert _hidden(tmp_path) == {}
 
 

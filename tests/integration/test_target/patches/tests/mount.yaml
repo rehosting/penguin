@@ -15,6 +15,7 @@ plugins:
         file: mounts.csv
         strings:
           - "a,/mount_test/skip,tmpfs,0,skipped"
+          - "a,//mount_test/skip,tmpfs,0,skipped"
           - "b,/mount_test/fake,nosuchfs,-19,faked"
           - '"c,d",/mount_test/hide,tmpfs,0,real'
       mount+hidden:
@@ -26,9 +27,17 @@ plugins:
         type: file_not_contains
         file: mounts_hidden.yaml
         string: "/mount_test/skip/configured"
+      mount+still_visible_not_hidden:
+        type: file_not_contains
+        file: mounts_hidden.yaml
+        string: "/mount_test/self/configured"
 
 static_files:
   /mount_test/skip/configured:
+    type: inline_file
+    contents: "still here"
+    mode: 0o644
+  /mount_test/self/configured:
     type: inline_file
     contents: "still here"
     mode: 0o644
@@ -48,10 +57,16 @@ static_files:
 
       # Skipped: reported as a success, but nothing is mounted.
       $bb mount -t tmpfs a /mount_test/skip || fail "skipped mount returned an error"
+      $bb mount -t tmpfs a //mount_test/skip || fail "skipped mount returned an error"
       [ -e /mount_test/skip/configured ] || fail "skipped mount happened"
 
       # Faked: tried, failed, reported as a success.
       $bb mount -t nosuchfs b /mount_test/fake || fail "faked mount returned an error"
+
+      # Bound to itself: nothing is hidden, so no warning.
+      $bb mount -o bind /mount_test/self /mount_test/self || fail "bind mount failed"
+      [ -e /mount_test/self/configured ] || fail "file hidden by a bind mount to itself"
+      $bb umount /mount_test/self || fail "umount failed"
 
       # Left alone: it hides the configured file until it is unmounted.
       $bb mount -t tmpfs c,d /mount_test/hide || fail "tmpfs mount failed"
