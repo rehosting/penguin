@@ -41,6 +41,9 @@ class NicPlan:
     external_args: list[str]        # for network.external; goes last
     external_mac: Optional[str]     # as the guest's sysfs prints it
     macs: dict[str, str]            # QEMU netdev id -> MAC, Penguin's NICs only
+    # NICs from core.extra_qemu_args, compose's included: (netdev id, MAC), each
+    # None if not given there. QEMU picks a missing MAC.
+    extra_nics: list[tuple[Optional[str], Optional[str]]]
     warnings: list[str]
     fingerprint: Any                # see boot_fingerprint; None: nothing configured
 
@@ -106,7 +109,7 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
 
     # What core.extra_qemu_args says about NICs.
     qemu_default = True         # would QEMU still add its default NIC?
-    user_nics = []              # MAC of each, or None
+    extra_nics = []             # [(netdev id, MAC)], None if not given
     used_slots = set()
     compose = []                # indexes in extra_args of compose's NICs
     seen = []                   # for the fingerprint: all but the host side
@@ -140,12 +143,12 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
             used_slots.add(MALTA_FREE_SLOTS[0])
             mac = props.get("mac") or props.get("macaddr")
             seen.append([opt, *(f"{k}={props[k]}" for k in ("model", "mac", "macaddr", "addr") if k in props)])
-        user_nics.append(mac)
+        extra_nics.append((props.get("netdev") or props.get("id"), normalize_mac(mac) if mac else None))
 
     # The configured MACs are fixed, so ours have to avoid them.
-    used = [normalize_mac(mac) for mac in user_nics if mac]
+    used = [mac for _, mac in extra_nics if mac]
     next_mac = QEMU_FIRST_MAC
-    for _ in range(user_nics.count(None)):
+    for _ in range(sum(mac is None for _, mac in extra_nics)):
         while _format_mac(next_mac) in used:
             next_mac += 1
         used.append(_format_mac(next_mac))
@@ -195,4 +198,4 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
     fingerprint = None
     if (ours and not default_nic) or seen or not qemu_default:
         fingerprint = {"penguin": ours, "extra": seen, "compose": len(compose)}
-    return NicPlan(args, extra_args, external_args, macs.get("ext"), macs, warnings, fingerprint)
+    return NicPlan(args, extra_args, external_args, macs.get("ext"), macs, extra_nics, warnings, fingerprint)

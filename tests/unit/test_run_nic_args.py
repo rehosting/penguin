@@ -140,6 +140,15 @@ def test_two_configured_nics_with_one_mac_are_reported(ext, clash):
     assert bool(plan_nics(conf, "x86_64", "p").warnings) == clash
 
 
+def test_the_plan_lists_the_nics_from_extra_qemu_args():
+    extra = ("-netdev socket,id=compose.0,mcast=230.0.0.1:4000 "
+             "-device virtio-net-pci,netdev=compose.0,mac=02:AA:00:00:00:01 "
+             "-nic none -nic user -net nic,macaddr=2:0:0:0:0:3 -device virtio-rng-pci")
+    plan = plan_nics({"core": {"extra_qemu_args": extra}}, "mipsel", "p")
+    assert plan.extra_nics == [("compose.0", "02:aa:00:00:00:01"), (None, None), (None, "02:00:00:00:00:03")]
+    assert plan.macs == {}
+
+
 def test_boot_fingerprint_covers_the_nics(tmp_path):
     def fp(arch="armel", network=None, **core):
         return boot_fingerprint(str(tmp_path), {"core": {"arch": arch, "kernel": "/k/zImage", **core}, "network": network})
