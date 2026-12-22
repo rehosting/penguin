@@ -55,8 +55,11 @@ class ClusterCollector(InitPlugin):
         :return: Hex digest string or None on failure.
         """
         try:
+            digest = hashlib.sha256()
             with open(file_path, "rb") as f:
-                return hashlib.file_digest(f, "sha256").hexdigest()
+                while chunk := f.read(1 << 20):
+                    digest.update(chunk)
+            return digest.hexdigest()
         except OSError as e:
             logger.debug(f"Failed to hash file {file_path}: {e}")
             return None
