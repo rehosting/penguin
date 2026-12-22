@@ -135,19 +135,30 @@ class TestPseudofileFinder(unittest.TestCase):
         self.assertIn("/dev/vendor_knob", result["dev"])
 
     def test_drops_per_process_directories(self):
+        """/proc/<pid>, /proc/self and the "PID" of usage text are one rule."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            Path(tmpdir, "script.sh").write_text(
-                "ls /proc/1/ns/net\n"
-                "cat /proc/123/status\n"
-                "ls /proc/1\n"
-                "cat /proc/100base/speed\n"
-                "cat /proc/vendor/1/knob\n"
-            )
+            Path(tmpdir, "script.sh").write_text("".join(
+                f"cat /proc/{d}\ncat /proc/{d}/ns/net\ncat /proc/{d}/vendor_file\n"
+                for d in ("0", "1", "123", "4194304", "self", "PID")
+            ))
 
             result = make_plugin(PseudofileFinder, tmpdir).pseudofiles
 
-        self.assertEqual(
-            result["proc"], ["/proc/100base/speed", "/proc/vendor/1/knob"])
+        self.assertEqual(result["proc"], [])
+
+    def test_keeps_names_that_only_look_like_a_pid(self):
+        """The kernel reads only digits with no leading zero as a pid."""
+        keep = ["/proc/007/x", "/proc/100base/speed", "/proc/1_x", "/proc/3g",
+                "/proc/802_11/x", "/proc/selftest/x", "/proc/vendor/1/knob"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "script.sh").write_text("\n".join(keep))
+            finder = make_plugin(PseudofileFinder, tmpdir)
+            result = finder.pseudofiles
+
+        self.assertEqual(result["proc"], keep)
+        # str.isdigit() is true for these, but they are not pids.
+        self.assertTrue(finder._modelable_proc("\u0661/x"))
+        self.assertTrue(finder._modelable_proc("\u00b2/x"))
 
     def test_drops_binfmt_misc_mount_children(self):
         """penguin#830: a scraped sysctl under the binfmt_misc fs mount crashes
