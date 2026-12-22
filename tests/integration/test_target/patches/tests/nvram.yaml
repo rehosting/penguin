@@ -1,10 +1,22 @@
 plugins:
+  nvram2:
+    logging: true
   verifier:
     conditions:
       nvram_pass:
         type: file_contains
         file: console.log
         string: "/tests/nvram.sh PASS"
+      # lib_inject reports each access to the host. Its syscall numbers come from
+      # the musl headers, so this also fails if those are another arch's.
+      nvram_get_logged:
+        type: file_contains
+        file: nvram.csv
+        string: "test_foo,hit,"
+      nvram_set_logged:
+        type: file_contains
+        file: nvram.csv
+        string: "test_1,set,42"
 nvram:
   test_1: 1
   test_foo: "foo"

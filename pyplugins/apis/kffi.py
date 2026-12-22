@@ -53,7 +53,7 @@ from wrappers.ptregs_wrap import get_pt_regs_wrapper, param_type_is_64bit
 
 from penguin import Plugin, getColoredLogger, plugins
 from penguin import arch_registry
-from penguin.abi_info import arch_abi_info
+from penguin.abi_info import arch_abi_info, headers_digest
 
 
 # A trampoline (what kffi.callback hands out) is a kernel function the host's
@@ -242,8 +242,10 @@ class KFFI(Plugin):
 
         os.makedirs(cache_dir, exist_ok=True)
 
+        headers_dir = f"/igloo_static/musl-headers/{abi_info['musl_arch_name']}/include"
+
         # Hash input for caching
-        hash_input = f"{arch}_{abi}_{source}".encode()
+        hash_input = f"{arch}_{abi}_{headers_digest(headers_dir)}_{source}".encode()
         cache_key = hashlib.sha256(hash_input).hexdigest()
         cache_path = cache_dir / f"kffi_cdef_{arch}_{abi}_{cache_key}.json.xz"
 
@@ -254,7 +256,6 @@ class KFFI(Plugin):
             return
 
         # Build strict cross-compilation flags based on ABI config
-        headers_dir = f"/igloo_static/musl-headers/{abi_info['musl_arch_name']}/include"
         target = abi_info.get("target_triple", None) or arch_info["target_triple"]
 
         compiler_flags = [
