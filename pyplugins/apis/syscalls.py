@@ -1283,7 +1283,10 @@ class Syscalls(Plugin):
         Parameters
         ----------
         name_or_pattern : str, optional
-            Syscall name or pattern.
+            Syscall name, ``on_sys_NAME_enter``/``on_sys_NAME_return``,
+            ``on_all_sys_enter``/``on_all_sys_return``, or ``"all"`` to hook
+            every syscall at the points ``on_enter`` and ``on_return`` select
+            (entry if neither is set).
         on_enter : bool, optional
             Register for entry events.
         on_return : bool, optional
@@ -1334,11 +1337,12 @@ class Syscalls(Plugin):
             # Parse pattern if provided in the hsyscall format
             syscall_name = ""
             on_all = False
-            on_unknown = False
             hook_on_enter = on_enter
             hook_on_return = on_return
 
-            if name_or_pattern and isinstance(name_or_pattern, str):
+            if name_or_pattern == "all":
+                on_all = True
+            elif name_or_pattern and name_or_pattern != "unknown" and isinstance(name_or_pattern, str):
                 # Check if using the hsyscall-style pattern
                 if name_or_pattern.startswith("on_"):
                     parts = name_or_pattern.split('_')
@@ -1354,7 +1358,6 @@ class Syscalls(Plugin):
                             hook_on_enter = parts[3] == "enter"
                             hook_on_return = parts[3] == "return"
                         elif parts[1] == "unknown" and len(parts) >= 4 and parts[2] == "sys":
-                            on_unknown = True
                             syscall_name = ""
                             hook_on_enter = parts[3] == "enter"
                             hook_on_return = parts[3] == "return"
@@ -1381,15 +1384,13 @@ class Syscalls(Plugin):
                 else:
                     # If it doesn't start with on_, treat it as a syscall name
                     syscall_name = name_or_pattern
-            else:
-                # Use the provided values for name, on_enter, on_return
-                syscall_name = name_or_pattern if name_or_pattern else ""
-                if syscall_name == "all":
-                    on_all = True
-                    syscall_name = ""
-                elif syscall_name == "unknown":
-                    on_unknown = True
-                    syscall_name = ""
+
+            if not (on_all or syscall_name):
+                # The driver matches hooks by name or on_all only
+                self.logger.warning(
+                    f"syscall({name_or_pattern!r}) names no syscall, so "
+                    f"{getattr(func, '__qualname__', func)} will never run. "
+                    'Use a syscall name, or "all".')
 
             # Ensure at least one of hook_on_enter or hook_on_return is True
             if not (hook_on_enter or hook_on_return):
@@ -1412,7 +1413,6 @@ class Syscalls(Plugin):
                 "on_enter": hook_on_enter,
                 "on_return": hook_on_return,
                 "on_all": on_all,
-                "on_unknown": on_unknown,
                 "procname": comm_filter,  # Use comm_filter instead of procname
                 "arg_filters": arg_filters,  # Now supports complex filtering
                 "enabled": enabled,

@@ -74,12 +74,13 @@ Specifies which syscalls to hook. Supports multiple formats:
 @syscalls.syscall("on_sys_execve_enter")
 @syscalls.syscall("on_sys_openat_return")
 
-# All syscalls
+# All syscalls (these two are equivalent)
 @syscalls.syscall("on_all_sys_enter")
-
-# Unknown syscalls (those without metadata)
-@syscalls.syscall("on_unknown_sys_enter")
+@syscalls.syscall("all", on_enter=True)
 ```
+
+A hook that names no syscall, such as `on_unknown_sys_enter`, never runs;
+Penguin logs a warning when one is registered.
 
 #### `on_enter` / `on_return` (Optional[bool])
 Control when the hook triggers:
