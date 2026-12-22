@@ -1,0 +1,41 @@
+# core.network: true gives the guest one working NIC (NAT, DHCP), and the other
+# virtio devices keep working. On MIPS the extra NIC used to take the last
+# interrupt line, so the vsock driver failed to probe.
+# Sets core.network for the whole guest, so it is NOT in base_config.yaml. Run
+# it on its own (CI does, on one MIPS cell):
+#   test.py -t core_network.yaml
+core:
+  network: true
+plugins:
+  verifier:
+    conditions:
+      core_network:
+        type: file_contains
+        file: console.log
+        string: "/tests/core_network.sh PASS"
+static_files:
+  /tests/core_network.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      fail=0
+      # Every virtio device has a driver bound (disk, 9p, NIC, vsock).
+      for d in /sys/bus/virtio/devices/*; do
+        drv=$($BB readlink $d/driver)
+        echo "${d##*/} type=$($BB cat $d/device) driver=${drv##*/}"
+        [ -n "$drv" ] || { echo "no driver bound to ${d##*/}"; fail=1; }
+      done
+      set -- /sys/bus/virtio/drivers/vmw_vsock_virtio_transport/virtio*
+      [ -e "$1" ] || { echo "no vsock device"; fail=1; }
+      # Exactly one NIC, and it gets a DHCP lease.
+      nics=0
+      for n in /sys/bus/virtio/drivers/virtio_net/virtio*/net/*; do
+        [ -e $n ] || continue
+        nics=$((nics+1)); n=${n##*/}
+        $BB ip link set $n up
+        $BB udhcpc -i $n -n -q -s /bin/true || { echo "no DHCP lease on $n"; fail=1; }
+      done
+      [ $nics -eq 1 ] || { echo "expected 1 NIC, found $nics"; fail=1; }
+      exit $fail

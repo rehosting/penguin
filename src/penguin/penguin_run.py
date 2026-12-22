@@ -206,6 +206,34 @@ def _write_runtime_metadata(out_dir: str, metadata: dict) -> None:
             yaml.dump(metadata, f, default_flow_style=False)
 
 
+DEFAULT_NIC_MAC = "52:54:00:12:34:56"
+
+
+def core_nic_mac(external_mac: str | None) -> str:
+    """MAC of the ``core.network`` NIC: QEMU's usual one, or the next address if
+    ``network.external`` already uses it (that is also its default)."""
+    if (external_mac or "").lower() == DEFAULT_NIC_MAC:
+        return "52:54:00:12:34:57"
+    return DEFAULT_NIC_MAC
+
+
+def guest_nic_args(qemu_arch: str, netdev_id: str, mac: str, onboard_slot: bool = True) -> list[str]:
+    """QEMU arguments for one NIC on user-mode (NAT) networking.
+
+    On malta (all MIPS guests) QEMU assigns PCI slots from 18 up. The VGA card
+    has 18, and only 19-21 of the rest have an interrupt line. The root disk,
+    the shared directory (9p) and vsock use those three, so one more device
+    leaves the last one (vsock or the NIC) without an interrupt and its driver
+    fails to probe. The board's own Ethernet slot, 11, has one and is free: any
+    ``-netdev`` makes QEMU leave out the on-board NIC. ``onboard_slot`` puts the
+    NIC there; it has no effect on other machines.
+    """
+    device = f"virtio-net-pci,netdev={netdev_id},mac={mac}"
+    if onboard_slot and "mips" in qemu_arch:
+        device += ",addr=0x0b"
+    return ["-netdev", f"user,id={netdev_id}", "-device", device]
+
+
 # In-container path where the run publishes its serial-root-shell telnet port,
 # so the image's `rootshell` helper reaches the actual (dynamically chosen)
 # console port instead of a hardcoded guess.
@@ -1050,13 +1078,10 @@ def run_config(
         # Restore device + RAM state from the named internal snapshot at boot.
         args += ["-loadvm", snapshot_boot_from]
 
+    external_mac = ((conf.get("network") or {}).get("external") or {}).get("mac")
     if conf["core"].get("network", False):
         # Connect guest to network if specified
-        if archend == "armel":
-            logger.warning("UNTESTED network flags for arm")
-        args.extend(
-            ["-netdev", "user,id=user.0", "-device", "virtio-net,netdev=user.0"]
-        )
+        args += guest_nic_args(q_config["arch"], "user.0", core_nic_mac(external_mac))
 
     graphics = conf["core"].get("graphics", False)
     show_output_bool = conf["core"].get("show_output", False)
@@ -1240,7 +1265,13 @@ def run_config(
     if network := conf.get("network", None):
         if "external" in network:
             mac = network["external"]["mac"]
-            arg_str = f"-netdev user,id=ext -device virtio-net-pci,netdev=ext,mac={mac}"
+            # Only one NIC fits in malta's Ethernet slot.
+            has_core_nic = conf["core"].get("network", False)
+            if has_core_nic and "mips" in q_config["arch"]:
+                logger.warning("core.network and network.external are both set; a MIPS guest "
+                               "has no interrupt line for the second NIC, so one may not work")
+            args += guest_nic_args(q_config["arch"], "ext", mac, onboard_slot=not has_core_nic)
+            arg_str = ""
             # Supported in future versions of QEMU
             # if net := network["external"].get("net", None):
             #     arg_str += ",net={net}"
