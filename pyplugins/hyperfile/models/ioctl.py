@@ -1,8 +1,31 @@
 from wrappers.ptregs_wrap import PtRegsWrapper
-from penguin import plugins
+from penguin import plugins, getColoredLogger
 from typing import Union
 from .base import FilePtr, CInt
 import inspect
+
+logger = getColoredLogger("plugins.hyperfile.ioctl")
+
+
+def _struct_bytes(data: Union[bytes, str]) -> bytes:
+    """The bytes an ioctl writes for ``data``, never more than it lists.
+
+    A string is encoded as UTF-8, where each character from U+0080 to U+00FF
+    (``"\\x80"``) takes two bytes. Such a string lists bytes, so the result is
+    cut at one byte per character: writing the rest would overwrite what
+    follows the caller's struct. A string with a character above U+00FF can
+    only be text, and is written whole.
+    """
+    if not isinstance(data, str):
+        return data
+    raw = data.encode("utf-8")
+    if len(raw) == len(data) or max(data) > "\xff":
+        return raw
+    logger.warning(
+        f"ioctl data {data!r} has characters above \\x7f, which take two bytes each in UTF-8: "
+        f"the guest gets the first {len(data)} of {len(raw)} bytes, not the values listed. "
+        "Use a plugin to write such bytes.")
+    return raw[:len(data)]
 
 
 class IoctlReturnMixin:
@@ -43,9 +66,7 @@ class IoctlWriteDataArg:
     '''
 
     def __init__(self, *, ioctl_data: Union[bytes, int, str] = b"", retval: int = 0, **kwargs):
-        if isinstance(ioctl_data, str):
-            ioctl_data = ioctl_data.encode("utf-8")
-        self.ioctl_data = ioctl_data
+        self.ioctl_data = _struct_bytes(ioctl_data)
         self.retval = retval
         super().__init__(**kwargs)
 
@@ -183,9 +204,7 @@ class IoctlWriteData(IoctlHandlerBase):
     """
 
     def __init__(self, data: Union[bytes, str] = b"", val: int = 0, provenance=None):
-        if isinstance(data, str):
-            data = data.encode("utf-8")
-        self.data = data
+        self.data = _struct_bytes(data)
         self.val = val
         self.provenance = provenance
 

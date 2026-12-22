@@ -98,6 +98,10 @@ A bare model (no command map) applies to every command.
     "*":    {model: return_const, val: 0}
 ```
 
+`write_data` never writes more bytes than `data` has characters. Bytes above
+`\x7f` don't work yet: the string is encoded as UTF-8, which turns each into two
+bytes, so the guest gets wrong values (penguin warns). Use `from_plugin` for those.
+
 ## poll models
 
 | `model:` | Behavior | Use when |

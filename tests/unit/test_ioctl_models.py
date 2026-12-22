@@ -61,6 +61,19 @@ def test_write_data_arg_fills_user_pointer(env):
     assert rv == 0 and writes == [(0x3000, b"DATA")]
 
 
+@pytest.mark.parametrize("data, want", [
+    ("\x01\x7f\x00", b"\x01\x7f\x00"),
+    ("\x01\x80\xff\x02", b"\x01\xc2\x80\xc3"),     # four listed: four written
+    ("\u65e5\xe9", "\u65e5\xe9".encode()),          # text, not bytes: whole
+    (b"\x01\x80\xff\x02", b"\x01\x80\xff\x02"),
+    ("", b""),
+])
+def test_write_data_never_writes_more_than_listed(env, data, want):
+    mod, _ = env
+    assert mod.IoctlWriteData(data=data).data == want
+    assert mod.IoctlWriteDataArg(ioctl_data=data).ioctl_data == want
+
+
 def test_write_data_arg_skips_null_pointer(env):
     mod, _ = env
     rv, writes = _ioctl(env, mod.IoctlWriteDataArg(ioctl_data=b"DATA"),
