@@ -1389,10 +1389,11 @@ penguin_run() {
     fi
 
     # Execute Docker command
-    "${docker_cmd[@]}"
     # The container's exit status is the wrapper's: a stopped `penguin run`
     # exits 143 (SIGTERM) or 130 (Ctrl+C), and a script must be able to see it.
-    local run_status=$?
+    # `||`, because set -e would end the wrapper here, before the clean-up.
+    local run_status=0
+    "${docker_cmd[@]}" || run_status=$?
 
     # Clean up tempdir if it was created
     if [ -n "$d" ]; then

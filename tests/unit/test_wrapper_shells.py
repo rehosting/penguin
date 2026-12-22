@@ -558,7 +558,6 @@ def test_a_signal_ends_the_run_and_removes_its_network(host, bash, sig, status):
     assert ["network", "rm", network] in calls
 
 
-@xfail("--dev's temporary directory is only removed after a run that exits 0")
 def test_a_failed_run_leaves_no_network_or_temporary_files(host):
     before = set(host.root.iterdir())
     r = host(*IMAGE, "--dev", "--dev-root", host.repo, "run", "projects/proj", FAKE_ENGINE_RUN="exit 3")
