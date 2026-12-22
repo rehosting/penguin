@@ -398,15 +398,11 @@ def test_arguments_survive_each_bash(host, bash):
 
 
 ODD_DIRS = ["two words", "it's", 'a"b', "$HOME", "a[1]", "a*", "a?", "back\\slash", "R&D", "ünï", "#1", "-dash", "a;b",
-            "a\nb"]
-PATTERN = "the host path is replaced as a glob pattern, and & in the new one means the match in bash 5.2+"
-ODD_DIR_BUGS = {("a[1]", None): PATTERN, ("a*", None): PATTERN, ("back\\slash", None): PATTERN, ("R&D", "bash-5"): PATTERN,
-                ("a\nb", None): "the list of mounts is sorted as lines"}
+            pytest.param("a\nb", marks=xfail("the list of mounts is sorted as lines"))]
 
 
-@pytest.mark.parametrize("name, bash", [
-    pytest.param(name, bash, marks=[xfail(why) for (n, b), why in ODD_DIR_BUGS.items() if n == name and b in (None, bash)])
-    for name in ODD_DIRS for bash in BASHES])
+@pytest.mark.parametrize("bash", BASHES)
+@pytest.mark.parametrize("name", ODD_DIRS)
 def test_project_in_an_odd_directory(host, bash, name):
     """The project is mounted, and named by its path in the container."""
     proj = host.project(host.cwd / name / "proj")

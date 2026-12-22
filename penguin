@@ -416,7 +416,7 @@ penguin_run() {
             local _found=false
             while IFS= read -r _f; do
                 _found=true
-                _raw_mounts+=("$_f:${_f#$_frag/}")
+                _raw_mounts+=("$_f:${_f#"$_frag"/}")
             done < <(find -L "$_frag" -type f 2>/dev/null)
             if ! $_found; then
                 echo "Error: --dev-static fragment '$_frag' contains no files." >&2
@@ -517,7 +517,7 @@ penguin_run() {
                 if [[ $i -gt 1 && "${cmd[$((i-1))]}" =~ ^--(timeout|output|name)$ ]]; then continue; fi
                 if [[ -d "$_arg" && -f "$_arg/config.yaml" ]]; then
                     local _arg_real=$(realpath "$_arg")
-                    cmd[$i]="${_arg_real//$compose_grandparent/$_guest_root}"
+                    cmd[$i]="$_guest_root${_arg_real#"$compose_grandparent"}"
                 fi
             done
         fi
@@ -548,7 +548,7 @@ penguin_run() {
                 local _base=$(dirname "$_compose_parent")
                 local _guest_root="/host_$(basename "$_base")"
                 maps+=("$_base:$_guest_root")
-                cmd[$compose_run_target_index]="${_target_real//$_base/$_guest_root}"
+                cmd[$compose_run_target_index]="$_guest_root${_target_real#"$_base"}"
             fi
         fi
     fi
@@ -647,7 +647,8 @@ penguin_run() {
                 # Check if the real directory path of the argument matches the host path
                 local real_arg_path="$(realpath "$arg" 2>/dev/null)"
                 if [[ "$real_arg_path" == "$host_path"* ]]; then
-                    local rewritten_path="${real_arg_path//$host_path/$guest_path}"
+                    # Quoted, so a directory name is not taken as a glob pattern.
+                    local rewritten_path="$guest_path${real_arg_path#"$host_path"}"
                     new_cmd+=("$rewritten_path")
                     rewritten=true
                     break
@@ -821,7 +822,7 @@ penguin_run() {
                 if [[ -e "${exec_cmd[$i]}" ]]; then
                     local real_arg_path="$(realpath "${exec_cmd[$i]}" 2>/dev/null)"
                     if [[ "$real_arg_path" == "$target_path"* ]]; then
-                        local rel_path="${real_arg_path#$target_path}"
+                        local rel_path="${real_arg_path#"$target_path"}"
                         rel_path="${rel_path#/}"
                         if [ -z "$rel_path" ]; then
                             exec_cmd[$i]="/workspace"
@@ -1101,7 +1102,7 @@ penguin_run() {
             # Convert host path to container path using same logic as mappings
             local host_parent=$(dirname "$host_realpath")
             local container_path="/host_$(basename "$host_parent")"
-            local relative_path="${host_realpath#$host_parent/}"
+            local relative_path="${host_realpath#"$host_parent"/}"
 
             # If the relative path is empty (i.e., we're at the mapped directory), use just the container path
             if [ -z "$relative_path" ] || [ "$relative_path" = "$host_realpath" ]; then
