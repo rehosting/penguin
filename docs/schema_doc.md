@@ -696,6 +696,27 @@ Number of CPUs to emulate in the guest (Warning: This can break things). MIPS gu
 4
 ```
 
+### `core.wifi_radios` Number of simulated Wi-Fi radios
+
+|||
+|-|-|
+|__Type__|integer or null|
+|__Default__|`0`|
+
+Number of simulated Wi-Fi radios (mac80211_hwsim) in the guest, for firmware that needs a real nl80211 device. Each radio is a phy with a wlanN interface, numbered from wlan0, and there is nothing for it to connect to. The radios exist before Penguin creates `netdevs`, so a name in both stays the radio's and Penguin's device is not created. The driver's own hwsim0 interface exists whatever the count. Only the 6.13 kernels have the driver: on 4.10 this does nothing, with a warning. If mac80211_hwsim.radios is set in `env` or `core.kernel_cmdline_append`, that value is used instead.
+
+```yaml
+0
+```
+
+```yaml
+1
+```
+
+```yaml
+2
+```
+
 ### `core.timeout` Run timeout (seconds)
 
 |||
