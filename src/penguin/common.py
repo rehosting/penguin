@@ -209,7 +209,10 @@ def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None
                 return new
 
             result = dict()
-            for base_key in base.model_fields_set:
+            # A pseudofile model's provenance tag says who chose that model. A
+            # layer that names a model itself doesn't inherit it.
+            stale = ({"provenance"} if "model" in new.model_fields_set else set()) - new.model_fields_set
+            for base_key in base.model_fields_set - stale:
                 result[base_key] = getattr(base, base_key)
             if base.model_extra is not None:
                 for base_key, base_value in base.model_extra.items():

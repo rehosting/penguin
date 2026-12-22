@@ -1162,6 +1162,21 @@ def _merge_pseudofiles(base, patch):
     return out.root if hasattr(out, "root") else out
 
 
+def test_patch_that_names_a_model_does_not_inherit_its_provenance():
+    # The tag says Penguin chose the model. Kept across an override with the
+    # same kind of model, it would report the user's answer as Penguin's.
+    stub = {"model": "return_const", "val": 0, "provenance": "expert"}
+    base = {"/dev/gpio": {"ioctl": {"*": stub, 7: stub}, "write": {"model": "discard", "provenance": "expert"}}}
+    out = _merge_pseudofiles(base, {"/dev/gpio": {"ioctl": {"*": {"model": "return_const", "val": 5}}}})
+    node = out["/dev/gpio"].model_dump()
+    assert (node["ioctl"]["*"]["val"], node["ioctl"]["*"]["provenance"]) == (5, None)
+    assert node["ioctl"][7]["provenance"] == node["write"]["provenance"] == "expert"
+
+    # A layer with its own tag sets it.
+    out = _merge_pseudofiles(base, {"/dev/gpio": {"ioctl": {"*": {**stub, "provenance": "default"}}}})
+    assert out["/dev/gpio"].model_dump()["ioctl"]["*"]["provenance"] == "default"
+
+
 def test_patch_can_switch_pseudofile_model():
     # A patch that changes a pseudofile's model must replace the union member,
     # not field-merge into the old one. Field-merging rebuilt the result as the
