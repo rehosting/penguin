@@ -6,13 +6,19 @@ Decides which QEMU NICs a guest gets, and with which MAC and PCI slot. Every
 NIC Penguin adds is a virtio-net-pci device with its own MAC. NICs that a user
 adds through ``core.extra_qemu_args`` are left as they are, but are looked at so
 that Penguin's own NICs don't clash with them.
+
+It also decides which name each interface has when the firmware starts, and
+whether QEMU or Penguin (igloo.ko) provides it: see :func:`plan_interfaces`. The
+guest kernel names QEMU's NICs before igloo.ko loads, so the ``netdevs`` plugin
+renames them (:func:`plan_renames`) and then creates only Penguin's own.
 """
 
 import dataclasses
 import hashlib
 import json
+import re
 import shlex
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 # QEMU gives a NIC without a MAC the first free address from this one up.
 QEMU_FIRST_MAC = 0x525400123456
@@ -31,6 +37,29 @@ DEFAULT_NIC_ARCHES = ("arm", "aarch64", "loongarch64")
 # once there is any ``-netdev``.
 MALTA_FREE_SLOTS = (0x0b, 0x0c)
 
+# compose names its NICs "compose.<n>.<interface>" (compose.py).
+COMPOSE_NIC = re.compile(r"compose\.\d+\.(.+)")
+
+# Interfaces that userspace creates at runtime: bridges, bonds and VLANs
+# (including dotted ones like eth0.100). The firmware builds them itself, so
+# nothing else should take the name unless the config asks for it.
+RUNTIME_CREATED_IFACE = re.compile(r"^(?:br|bridge|bond|vlan)\d|^br-|\.")
+
+
+@dataclasses.dataclass
+class Interface:
+    """One row of the interface table: who provides it, under which name."""
+
+    provider: str                   # "qemu" or "igloo"
+    name: Optional[str]             # None: the name the guest kernel gives it
+    explicit: bool = False          # from `interfaces` or compose, not `netdevs`
+    nic: Optional[str] = None       # QEMU NICs only: where it comes from,
+    mac: Optional[str] = None       # and its MAC
+
+
+class InterfaceConfigError(ValueError):
+    """The config asks for interfaces that contradict each other."""
+
 
 @dataclasses.dataclass
 class NicPlan:
@@ -44,6 +73,7 @@ class NicPlan:
     # NICs from core.extra_qemu_args, compose's included: (netdev id, MAC), each
     # None if not given there. QEMU picks a missing MAC.
     extra_nics: list[tuple[Optional[str], Optional[str]]]
+    interfaces: list[Interface]     # every interface Penguin is responsible for
     warnings: list[str]
     fingerprint: Any                # see boot_fingerprint; None: nothing configured
 
@@ -195,7 +225,121 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
         extra_args[i] += place(_properties(extra_args[i])["netdev"])
     external_args = nic("ext", external.get("mac")) if external is not None else []
 
+    # QEMU's own choice of MAC, for the NICs that have none configured.
+    chosen = iter(used[len([m for _, m in extra_nics if m]):])
+    nics = [("user.0", macs["user.0"])] if "user.0" in macs else []
+    nics += [(nic_id or f"core.extra_qemu_args NIC {i}", mac or next(chosen))
+             for i, (nic_id, mac) in enumerate(extra_nics)]
+    nics += [("ext", macs["ext"])] if "ext" in macs else []
+    interfaces = plan_interfaces(conf, nics)
+
     fingerprint = None
     if (ours and not default_nic) or seen or not qemu_default:
         fingerprint = {"penguin": ours, "extra": seen, "compose": len(compose)}
-    return NicPlan(args, extra_args, external_args, macs.get("ext"), macs, extra_nics, warnings, fingerprint)
+    names = [[i.name, i.provider, i.nic] for i in interfaces if i.explicit]
+    if names:
+        fingerprint = {**(fingerprint or {}), "interfaces": names}
+    return NicPlan(args, extra_args, external_args, macs.get("ext"), macs, extra_nics,
+                   interfaces, warnings, fingerprint)
+
+
+def plan_interfaces(conf: dict, nics: list[tuple[str, str]]) -> list[Interface]:
+    """
+    The interface table for ``conf``, given the QEMU NICs as (id, MAC).
+
+    ``interfaces`` decides first. Its ``provider: qemu`` names go to the QEMU
+    NICs in order: core.network (or the default NIC), core.extra_qemu_args,
+    network.external. compose's NICs have the name from compose.yaml. A QEMU NIC
+    that nobody named keeps the name the guest kernel gives it, even if
+    ``netdevs`` lists that name, so a working network stays where it is.
+    """
+    wanted = {name: entry["provider"] for name, entry in (conf.get("interfaces") or {}).items()}
+    named = {}
+    for nic, _ in nics:
+        match = COMPOSE_NIC.fullmatch(nic)
+        if not match or RUNTIME_CREATED_IFACE.search(match[1]):
+            continue
+        name = match[1]
+        if wanted.get(name) == "igloo":
+            raise InterfaceConfigError(
+                f"interfaces.{name}: provider is 'igloo', but compose connects {name} to a network")
+        if name in named.values():
+            raise InterfaceConfigError(f"compose connects {name} to more than one network")
+        named[nic] = name
+    names = [n for n, provider in wanted.items() if provider == "qemu" and n not in named.values()]
+    free = [nic for nic, _ in nics if nic not in named]
+    if len(names) > len(free):
+        raise InterfaceConfigError(
+            f"interfaces: {', '.join(names)} should be provided by QEMU, but the guest has "
+            f"{len(free) or 'no'} QEMU NIC{'' if len(free) == 1 else 's'} for "
+            f"{'it' if len(names) == 1 else 'them'}. core.network: true and network.external "
+            "add one each")
+    named.update(zip(free, names))
+    macs = [mac for _, mac in nics]
+    for nic, mac in nics:
+        if nic in named and macs.count(mac) > 1:
+            raise InterfaceConfigError(
+                f"interfaces.{named[nic]}: more than one QEMU NIC has its MAC, {mac}")
+
+    table = [Interface("qemu", named.get(nic), nic in named, nic, mac) for nic, mac in nics]
+    table += [Interface("igloo", n, True) for n, provider in wanted.items() if provider == "igloo"]
+    done = {i.name for i in table}
+    table += [Interface("igloo", n) for n in dict.fromkeys(conf.get("netdevs") or []) if n not in done]
+    return table
+
+
+def plan_renames(table: list[Interface], present: Iterable[tuple[str, Optional[str], bool]]) -> dict[str, str]:
+    """
+    Which of the guest's interfaces to rename, as {current name: new name}.
+    ``present`` has (name, MAC, whether it may be renamed) for each of them.
+
+    A NIC gets the name the table gives its MAC. An interface that has a name
+    the table promises to another one moves to a free name. All others stay.
+    """
+    present = list(present)
+    wanted = {i.mac: i.name for i in table if i.provider == "qemu" and i.name}
+    promised = {i.name for i in table if i.explicit}
+    movable = {name: wanted.get(mac) for name, mac, may_rename in present if may_rename}
+    # A name that a device we can't rename already has is not available.
+    fixed = {name for name, _, may_rename in present if not may_rename}
+    renames = {cur: new for cur, new in movable.items() if new and new != cur and new not in fixed}
+    left = [cur for cur in renames if cur not in promised]
+    taken = {name for name, _, _ in present} | promised | {i.name for i in table if i.name}
+    for cur, new in movable.items():
+        if new or cur not in promised:
+            continue
+        # A name another NIC just left is the least surprising one.
+        base = re.sub(r"\d+$", "", cur)[:11]
+        same = [n for n in left if re.sub(r"\d+$", "", n)[:11] == base]
+        if same:
+            left.remove(same[0])
+            renames[cur] = same[0]
+            continue
+        n = 0
+        while f"{base}{n}" in taken:
+            n += 1
+        taken.add(f"{base}{n}")
+        renames[cur] = f"{base}{n}"
+    return renames
+
+
+def rename_steps(renames: dict[str, str], present: Iterable[str]) -> list[tuple[str, str]]:
+    """Order ``renames`` so that every new name is free when its turn comes. A
+    swap needs a temporary name."""
+    todo, names, steps = dict(renames), set(present), []
+    while todo:
+        cur = next((c for c, new in todo.items() if new not in names), None)
+        if cur is None:
+            cur, new = next(iter(todo.items()))
+            n = 0
+            while f"igltmp{n}" in names:
+                n += 1
+            del todo[cur]
+            todo[f"igltmp{n}"] = new
+            step = (cur, f"igltmp{n}")
+        else:
+            step = (cur, todo.pop(cur))
+        steps.append(step)
+        names.discard(step[0])
+        names.add(step[1])
+    return steps

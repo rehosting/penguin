@@ -2674,6 +2674,41 @@ Names for guest network interfaces
 - wlp3s0
 ```
 
+## `interfaces` Network interface providers
+
+|||
+|-|-|
+|__Default__|`null`|
+
+Who provides which guest network interface, for the names where the default is not what you want. By default, QEMU's NICs keep the names the guest kernel gives them (eth0 and up) and Penguin creates the other names in `netdevs`. Names with provider `qemu` go to QEMU's NICs in this order: the `core.network` NIC (or the default one, on machines that have it), those in `core.extra_qemu_args`, the `network.external` NIC. A name with provider `igloo` need not be in `netdevs`; if a QEMU NIC would get that name, the NIC is kept under a free name. The names are in place before the firmware starts.
+
+```yaml
+eth0:
+  provider: igloo
+wan0:
+  provider: qemu
+```
+
+### `interfaces.<string>` Network interface
+
+Who provides one network interface
+
+#### `interfaces.<string>.provider` Interface provider
+
+|||
+|-|-|
+|__Type__|`"qemu"` or `"igloo"`|
+
+`qemu`: a NIC that QEMU emulates, such as the one `core.network` adds. `igloo`: an interface Penguin creates, which exists but is not connected to anything.
+
+```yaml
+qemu
+```
+
+```yaml
+igloo
+```
+
 ## `uboot_env` U-Boot environment
 
 |||

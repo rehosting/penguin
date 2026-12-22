@@ -308,7 +308,10 @@ def _build_compose_patch(
     for idx, att in enumerate(device.networks):
         net = networks[att.network_name]
         mac = att.mac or _generate_mac(compose_path, device.name, att.network_name)
+        # guest_nics.plan_interfaces gives the NIC the name in its id.
         netdev_id = f"compose.{idx}"
+        if re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", att.iface):
+            netdev_id += f".{att.iface}"
         qemu_arg_parts.append(
             f"-netdev socket,id={netdev_id},mcast={MCAST_GROUP}:{net.port}"
             f" -device virtio-net-pci,netdev={netdev_id},mac={mac}"

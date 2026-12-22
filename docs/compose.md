@@ -112,9 +112,11 @@ Field notes:
 - **`project`** — path to a device project directory containing `config.yaml`,
   resolved relative to `compose.yaml`.
 - **`iface`** — the Linux interface name the guest is expected to use for
-  this attachment. The compose-generated NIC's MAC is set so the firmware
-  can pin the interface; verify your firmware actually names it as
-  declared (typically `eth0` for a single attachment).
+  this attachment. Penguin gives the compose-generated NIC this name before
+  the firmware starts. If another QEMU NIC would have the name (for example
+  the `core.network` one), that NIC moves to a free name. Names of interfaces
+  that firmware creates itself (`br0`, `bond0`, `vlan1`, `eth0.100`) are left
+  to the firmware.
 - **`ip`** — if set, compose writes `ip link set <iface> up; ip addr add
   <ip> dev <iface>` into `/igloo/init.d/zz_compose_net` so traffic flows
   at boot.
@@ -226,15 +228,14 @@ device attached to that network gets matching QEMU args injected via
 `core.extra_qemu_args`:
 
 ```
--netdev socket,id=compose.0,mcast=230.0.0.1:<port>
--device virtio-net-pci,netdev=compose.0,mac=<mac>
+-netdev socket,id=compose.0.eth0,mcast=230.0.0.1:<port>
+-device virtio-net-pci,netdev=compose.0.eth0,mac=<mac>
 ```
 
 All QEMU processes that join the same `mcast=<group>:<port>` share one L2
 broadcast domain — ARP, DHCP, and link-local discovery all work because
-QEMU just wraps raw Ethernet frames in UDP. The kernel inside each guest
-enumerates the injected NIC normally (typically as `eth0` for a single
-attachment), and the compose-generated `/igloo/init.d/zz_compose_net`
+QEMU just wraps raw Ethernet frames in UDP. Penguin names the injected NIC
+after `iface`, and the compose-generated `/igloo/init.d/zz_compose_net`
 script brings it up and assigns the static IP. The multicast plumbing is
 internal to the QEMU processes; the host does not need any privileges or
 network configuration.

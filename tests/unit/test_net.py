@@ -257,10 +257,42 @@ class _Guest:
         return None if data is None or addr in self.broken else data.split(b"\0")[0].decode()
 
 
-def _load_guest(isf, guest, conf=None, outdir=None):
+class _Kffi:
+    """plugins.kffi: the ISF, and the three kernel functions a rename uses."""
+
+    def __init__(self, isf, guest):
+        from penguin.testing.harness import RealKffi
+        real = RealKffi([isf])
+        self.ffi, self.get_enum_dict, self.get_type = real.ffi, real.get_enum_dict, real.get_type
+        self.guest, self.locked, self.renames, self.refuse = guest, False, [], False
+
+    def new(self, type_):
+        return None
+
+    def read_type(self, addr, type_):
+        yield from ()
+
+    def call(self, func, *args):
+        yield from ()
+        if func == "dev_change_name":
+            assert self.locked
+            if self.refuse:
+                return -16
+            addr, new = args[0], args[1].rstrip(b"\0").decode()
+            cur = next(n for n, a in self.guest.devs.items() if a == addr)
+            assert new not in self.guest.devs
+            self.guest.devs = {new if n == cur else n: a for n, a in self.guest.devs.items()}
+            self.ffi.from_buffer("net_device", self.guest.mem[addr]).name = new.encode() + bytes(16 - len(new))
+            self.renames.append((cur, new))
+        else:
+            self.locked = {"rtnl_lock": True, "rtnl_unlock": False}[func]
+        return 0
+
+
+def _load_guest(isf, guest, conf=None, outdir=None, table=None):
     from unittest.mock import MagicMock
-    p = load_pyplugin(NET, real_isf=isf, args={"conf": conf or {}}, outdir=outdir,
-                      doubles={"mem": guest}).plugin
+    p = load_pyplugin(NET, real_isf=isf, args={"conf": conf or {}, "interface_table": table},
+                      outdir=outdir, doubles={"mem": guest, "kffi": _Kffi(isf, guest)}).plugin
     p.logger = MagicMock()
     return p
 
@@ -274,7 +306,9 @@ def _drive(p, guest, gen, registered=0):
         while True:
             cmd = gen.send(answer)
             name = cmd.data.rstrip(b"\0").decode()
-            if cmd.op == hop.HYPER_OP_REGISTER_NETDEV:
+            if cmd.op == hop.HYPER_OP_REGISTER_NETDEV and registered == "add":
+                answer = guest.add(name, igloo=True) if name not in guest.devs else 0
+            elif cmd.op == hop.HYPER_OP_REGISTER_NETDEV:
                 answer = registered
             elif cmd.op == hop.HYPER_OP_LOOKUP_NETDEV:
                 answer = guest.devs.get(name, 0)
@@ -300,29 +334,18 @@ def _register(isf, name, conf=None, guest=None, registered=0, exist_ok=False, ba
     return p, [c.args[0] for c in p.logger.warning.call_args_list], touched
 
 
-def test_name_taken_by_default_nic_warns_with_the_fix(igloo_ko_isf):
-    p, warnings, _ = _register(igloo_ko_isf, "eth0")
-    assert len(warnings) == 1
-    assert "'eth0'" in warnings[0] and "-nic none" in warnings[0]
-    assert "eth0" not in p._netdev_structs
+def test_a_qemu_nic_with_a_netdevs_name_is_as_planned(igloo_ko_isf):
+    p, warnings, touched = _register(igloo_ko_isf, "eth0")
+    assert warnings == [] and touched == [] and "eth0" not in p._netdev_structs
 
 
-@pytest.mark.parametrize("conf, culprit", [
-    ({"core": {"network": True}}, "core.network"),
-    ({"network": {"external": {"mac": "52:54:00:12:34:56"}}}, "network.external"),
-    ({"core": {"extra_qemu_args": "-netdev socket,id=a -device virtio-net-pci,netdev=a"}},
-     "core.extra_qemu_args"),
-])
-def test_name_taken_by_a_configured_nic_names_the_option(igloo_ko_isf, conf, culprit):
-    # "-nic none" removes only the default NIC, so it is no help here.
-    _, warnings, _ = _register(igloo_ko_isf, "eth0", conf)
-    assert len(warnings) == 1
-    assert culprit in warnings[0] and "-nic none" not in warnings[0]
-
-
-def test_other_taken_name_does_not_blame_qemu(igloo_ko_isf):
-    _, warnings, _ = _register(igloo_ko_isf, "wlan0")
-    assert len(warnings) == 1 and "QEMU" not in warnings[0]
+def test_a_kernel_device_with_a_netdevs_name_is_reported(igloo_ko_isf):
+    guest = _Guest(igloo_ko_isf)
+    guest.add("lo")
+    guest.add("wlan0", driver="mac80211_hwsim")
+    p, warnings, _ = _register(igloo_ko_isf, "wlan0", guest=guest)
+    assert len(warnings) == 1 and "'wlan0'" in warnings[0] and "mac80211_hwsim" in warnings[0]
+    assert list(p._problems) == ["wlan0"]
 
 
 def test_registration_failure_without_a_name_clash(igloo_ko_isf):
@@ -392,18 +415,18 @@ def test_report_says_who_provides_each_interface(igloo_ko_isf, tmp_path):
     guest.add("eth1", igloo=True, nocarrier=True)
     guest.add("wlan0", driver="mac80211_hwsim")   # a device on no bus
     _, report = _report(igloo_ko_isf, guest, tmp_path, ["eth0", "eth1", "wlan0", "gone0"])
-    assert report["complete"] is True and report["configured_but_absent"] == ["gone0"]
+    assert report["complete"] is True and report["problems"] == []
     rows = {i["name"]: i for i in report["interfaces"]}
     assert rows["eth0"] == {
         "name": "eth0", "provider": "qemu", "ifindex": 3, "mac": "52:54:00:12:34:56",
-        "driver": "virtio_net", "carrier": True, "configured": True, "name_taken": True}
-    got = {n: (r["provider"], r["driver"], r["configured"], r["name_taken"]) for n, r in rows.items()}
+        "driver": "virtio_net", "carrier": True, "configured": True}
+    got = {n: (r["provider"], r["driver"], r["configured"]) for n, r in rows.items()}
     assert got == {
-        "lo": ("kernel", None, False, False),
-        "dummy0": ("kernel", "dummy", False, False),
-        "eth0": ("qemu", "virtio_net", True, True),
-        "eth1": ("igloo", "igloonet", True, False),
-        "wlan0": ("kernel", "mac80211_hwsim", True, True),
+        "lo": ("kernel", None, False),
+        "dummy0": ("kernel", "dummy", False),
+        "eth0": ("qemu", "virtio_net", True),
+        "eth1": ("igloo", "igloonet", True),
+        "wlan0": ("kernel", "mac80211_hwsim", True),
     }
     assert rows["eth1"]["carrier"] is False
 
@@ -417,8 +440,8 @@ def test_report_marks_what_it_could_not_read(igloo_ko_isf, tmp_path):
     guest.broken.add(last)
     _, report = _report(igloo_ko_isf, guest, tmp_path, ["eth0"])
     assert report["complete"] is False
-    assert [(i["name"], i["provider"], i["name_taken"]) for i in report["interfaces"]] == [
-        ("lo", "kernel", False), ("eth0", "unknown", False)]
+    assert [(i["name"], i["provider"]) for i in report["interfaces"]] == [
+        ("lo", "kernel"), ("eth0", "unknown")]
 
 
 def test_report_failure_never_raises_and_warns_once(igloo_ko_isf, tmp_path):
@@ -439,3 +462,87 @@ def test_report_is_scheduled_at_load_and_after_registrations(igloo_ko_isf):
     lp.plugin._register_netdevs = lambda names: iter(())
     list(lp.plugin._netdevs_interrupt_handler())
     assert lp.calls.count(queued) == 2
+
+
+# --- the interface plan ----------------------------------------------------- #
+CORE, EXT = "02:00:00:00:00:aa", "02:00:00:00:00:bb"
+
+
+def _run_plan(isf, tmp_path, conf, nics, kernel=(), refuse=False):
+    """Boot: QEMU's NICs are eth0 and up, ``kernel`` devices exist too, then the
+    first portal window runs. Returns (plugin, {name: provider}, report)."""
+    import yaml
+    from penguin.guest_nics import plan_interfaces
+    guest = _Guest(isf)
+    guest.add("lo", mac="00:00:00:00:00:00")
+    for i, (_, mac) in enumerate(nics):
+        guest.add(f"eth{i}", bus="virtio", driver="virtio_net", mac=mac)
+    for name in kernel:
+        guest.add(name, driver="mac80211_hwsim", mac="02:00:00:00:00:00")
+    p = _load_guest(isf, guest, conf, tmp_path, plan_interfaces(conf, nics))
+    kffi = type(p)._rename.__globals__["plugins"].kffi
+    kffi.refuse = refuse
+    kffi.up = _drive(p, guest, p._netdevs_interrupt_handler(), registered="add")
+    assert not kffi.locked and p._pending_netdevs == []
+    _drive(p, guest, p._interfaces_report_handler())
+    report = yaml.safe_load((tmp_path / "interfaces.yaml").read_text())
+    rows = {r["name"]: (r["provider"], r["mac"]) for r in report["interfaces"] if r["name"] != "lo"}
+    return kffi, rows, report["problems"], [c.args[0] for c in p.logger.warning.call_args_list]
+
+
+def test_plan_default_keeps_the_qemu_nic_without_a_warning(igloo_ko_isf, tmp_path):
+    kffi, rows, problems, warnings = _run_plan(
+        igloo_ko_isf, tmp_path, {"netdevs": ["eth0", "eth1"]}, [("user.0", CORE)])
+    assert rows["eth0"] == ("qemu", CORE) and rows["eth1"][0] == "igloo"
+    assert kffi.renames == [] and problems == [] and warnings == []
+    assert kffi.up == ["eth0", "eth1"]
+
+
+def test_plan_moves_the_nic_when_penguin_should_have_the_name(igloo_ko_isf, tmp_path):
+    kffi, rows, problems, _ = _run_plan(
+        igloo_ko_isf, tmp_path,
+        {"netdevs": ["eth0", "eth1"], "interfaces": {"eth0": {"provider": "igloo"}}}, [("user.0", CORE)])
+    assert rows["eth0"][0] == "igloo" and rows["eth1"][0] == "igloo" and rows["eth2"] == ("qemu", CORE)
+    assert problems == [] and sorted(kffi.up) == ["eth0", "eth1"]
+
+
+def test_plan_swap(igloo_ko_isf, tmp_path):
+    kffi, rows, problems, _ = _run_plan(
+        igloo_ko_isf, tmp_path,
+        {"interfaces": {"eth1": {"provider": "qemu"}, "eth0": {"provider": "qemu"}}},
+        [("user.0", CORE), ("ext", EXT)])
+    assert rows == {"eth0": ("qemu", EXT), "eth1": ("qemu", CORE)} and problems == []
+    assert len(kffi.renames) == 3
+
+
+def test_plan_that_cannot_be_met_is_reported(igloo_ko_isf, tmp_path):
+    # The kernel refuses the rename.
+    conf = {"interfaces": {"eth0": {"provider": "igloo"}, "wan0": {"provider": "qemu"}}}
+    _, rows, problems, warnings = _run_plan(igloo_ko_isf, tmp_path, conf, [("user.0", CORE)], refuse=True)
+    assert rows["eth0"] == ("qemu", CORE)
+    assert "could not rename" in problems[0] and "'wan0'" in problems[-1]
+    assert problems == warnings
+
+
+def test_plan_moves_a_radio_only_for_an_explicit_interface(igloo_ko_isf, tmp_path):
+    kffi, rows, problems, _ = _run_plan(igloo_ko_isf, tmp_path, {"netdevs": ["wlan0"]}, [], ["wlan0", "wlan1"])
+    assert rows["wlan0"][0] == "kernel" and len(problems) == 1 and kffi.up == []
+    _, rows, problems, _ = _run_plan(
+        igloo_ko_isf, tmp_path, {"interfaces": {"wlan0": {"provider": "igloo"}}}, [], ["wlan0", "wlan1"])
+    assert rows["wlan0"][0] == "igloo" and rows["wlan2"][0] == "kernel" and problems == []
+
+
+def test_a_nic_the_config_does_not_name_stays_down(igloo_ko_isf, tmp_path):
+    kffi, *_ = _run_plan(igloo_ko_isf, tmp_path, {"netdevs": ["eth1"]}, [("user.0", CORE)])
+    assert kffi.up == ["eth1"]
+
+
+def test_a_restored_guest_keeps_its_names(igloo_ko_isf):
+    guest = _Guest(igloo_ko_isf)
+    guest.add("lo")
+    guest.add("eth0", bus="virtio", driver="virtio_net")
+    conf = {"netdevs": ["eth0"], "interfaces": {"wan0": {"provider": "qemu"}}}
+    p = _load_guest(igloo_ko_isf, guest, conf, table=None)
+    assert p._pending_netdevs == ["eth0"]
+    assert _drive(p, guest, p._netdevs_interrupt_handler(), registered="add") == []
+    assert set(guest.devs) == {"lo", "eth0"} and p._problems == {}

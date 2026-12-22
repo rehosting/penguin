@@ -1,3 +1,4 @@
+import re
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union, ClassVar
 from pydantic import BaseModel, Field, RootModel, field_validator, model_validator
 from pydantic.config import ConfigDict
@@ -738,6 +739,54 @@ NetDevs = Field(
     title="Network devices",
     description="Names for guest network interfaces",
     examples=[["eth0", "eth1"], ["ens33", "wlp3s0"]],
+)
+
+# Interfaces the guest kernel makes for itself at boot.
+KERNEL_INTERFACES = ("lo", "dummy0", "tunl0", "gre0", "gretap0", "erspan0", "sit0", "ip6tnl0",
+                     "ip6gre0", "ip_vti0", "ip6_vti0")
+
+
+class GuestInterface(PartialModelMixin, BaseModel):
+    """Who provides one network interface"""
+
+    model_config = ConfigDict(title="Network interface", extra="forbid")
+
+    provider: Annotated[
+        Literal["qemu", "igloo"],
+        Field(
+            title="Interface provider",
+            description=(
+                "`qemu`: a NIC that QEMU emulates, such as the one `core.network` adds. "
+                "`igloo`: an interface Penguin creates, which exists but is not connected "
+                "to anything."
+            ),
+            examples=["qemu", "igloo"],
+        ),
+    ]
+
+
+def _check_interface_name(name: str) -> str:
+    if not re.fullmatch(r"(?!\.\.?$)[a-zA-Z0-9_.-]{1,15}", name):
+        raise ValueError(f"'{name}' is not an interface name: use 1 to 15 letters, digits, '_', '.' or '-'")
+    if name in KERNEL_INTERFACES or name in ("all", "default"):
+        raise ValueError(f"'{name}' belongs to the guest kernel, so neither QEMU nor Penguin can provide it")
+    return name
+
+
+GuestInterfaces = _newtype(
+    class_name="GuestInterfaces",
+    type_=dict[Annotated[str, AfterValidator(_check_interface_name)], GuestInterface],
+    title="Network interface providers",
+    description=(
+        "Who provides which guest network interface, for the names where the default is not what "
+        "you want. By default, QEMU's NICs keep the names the guest kernel gives them (eth0 and "
+        "up) and Penguin creates the other names in `netdevs`. Names with provider `qemu` go to "
+        "QEMU's NICs in this order: the `core.network` NIC (or the default one, on machines that "
+        "have it), those in `core.extra_qemu_args`, the `network.external` NIC. A name with "
+        "provider `igloo` need not be in `netdevs`; if a QEMU NIC would get that name, the NIC "
+        "is kept under a free name. The names are in place before the firmware starts."
+    ),
+    examples=[{"eth0": {"provider": "igloo"}, "wan0": {"provider": "qemu"}}],
 )
 
 BlockedSignalsField = Field(
@@ -2036,6 +2085,7 @@ class Main(PartialModelMixin, BaseModel):
     pseudofiles: Pseudofiles
     nvram: NVRAM
     netdevs: List[str] = NetDevs
+    interfaces: Optional[GuestInterfaces] = None
     uboot_env: Optional[UBootEnv] = None
     blocked_signals: List[int] = BlockedSignalsField
     lib_inject: LibInject

@@ -167,7 +167,7 @@ class TestBuildComposePatch(unittest.TestCase):
         device = self._make_device(mac="52:54:00:aa:01:01")
         patch = _build_compose_patch(device, self._make_networks(), "/compose.yaml")
         args = patch["core"]["extra_qemu_args"]
-        self.assertIn("-netdev socket,id=compose.0", args)
+        self.assertIn("-netdev socket,id=compose.0.eth0,", args)
         self.assertIn(f"mcast={MCAST_GROUP}:{MCAST_BASE_PORT}", args)
         self.assertIn("-device virtio-net-pci", args)
         self.assertIn("52:54:00:aa:01:01", args)

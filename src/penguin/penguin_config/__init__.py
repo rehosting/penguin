@@ -37,6 +37,8 @@ from pathlib import Path
 
 from . import versions
 from . import structure
+from .. import arch_registry
+from ..guest_nics import InterfaceConfigError, plan_nics
 from . import provenance as _prov
 
 
@@ -133,6 +135,14 @@ def _validate_config_options(config):
         sys.exit(1)
 
     _validate_config_ptrace(config)
+
+    arch = config["core"].get("arch")
+    if config.get("interfaces") and arch_registry.is_known(arch or ""):
+        try:
+            plan_nics(config, arch_registry.spec(arch).panda_arch, "")
+        except InterfaceConfigError as e:
+            logger.error(str(e))
+            sys.exit(1)
 
 
 def _validate_config_version(config, path):

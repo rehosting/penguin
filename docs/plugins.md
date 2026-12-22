@@ -121,24 +121,36 @@ Track network interfaces referenced in executed commands. Results are
 reported in `iface.log`.
 
 ### Which interfaces the guest has (`interfaces.yaml`)
-Listing a name in `netdevs` does not guarantee that Penguin provides it. QEMU's
-NIC or a kernel driver can take the name before Penguin's module loads.
+Before the firmware starts, Penguin decides the name of each network interface
+and whether QEMU or Penguin provides it. By default QEMU's NICs keep the names
+the guest kernel gives them (`eth0` and up), and Penguin creates the other names
+in `netdevs`. To choose otherwise, use `interfaces` in the config:
+
+```yaml
+interfaces:
+  eth0: {provider: igloo}   # Penguin's; exists, but is not connected
+  wan0: {provider: qemu}    # QEMU's NIC, with NAT and DHCP
+```
+
 `interfaces.yaml` in the results shows what the guest has:
 
 ```yaml
 complete: true
+problems: []
 interfaces:
-- name: eth0
+- name: wan0
   provider: qemu
   ifindex: 3
-  mac: 52:54:00:12:34:56
+  mac: 02:6a:75:81:c7:83
   driver: virtio_net
   carrier: true
   configured: true
-  name_taken: true
-configured_but_absent: []
 ```
 
+- `problems`: what is not as configured, for example a name in `netdevs` that a
+  kernel driver already uses. Each one is also a warning in the log. They are
+  found once, before the firmware starts.
+- `complete`: `false` if Penguin could not read the whole list.
 - `provider`:
   - `qemu`: a NIC that QEMU emulates.
   - `igloo`: a device Penguin created.
@@ -149,18 +161,17 @@ configured_but_absent: []
   if it has neither.
 - `mac`: `null` for devices without an Ethernet address.
 - `carrier`: the kernel's link flag, also for an interface that is down.
-- `configured`: the name is listed in `netdevs`.
-- `name_taken`: the name is listed in `netdevs`, but the device is not
-  Penguin's. Penguin leaves such a device alone: it does not bring it up or run
-  a plugin's `setup()` on it.
-- `configured_but_absent`: names in `netdevs` that no interface has.
-- `complete`: `false` if Penguin could not read the whole list.
+- `configured`: the name is in `netdevs` or `interfaces`.
+
+Penguin brings up the interfaces it creates, and QEMU's NICs whose name is in
+`netdevs` or `interfaces`. It leaves the kernel's own devices as they are.
 
 The file is written before the firmware's init starts, and again when an
 interface is added or renamed. It is not written at shutdown, so a run that
 crashes still has it. A later change to `carrier` or `mac`, or a deleted
 interface, shows up only at the next update. Only the initial network namespace
-is covered.
+is covered. A guest restored from a snapshot keeps the names it was saved with,
+and its run may not have the file.
 
 ## KernelVersion
 Change output of uname syscall.
