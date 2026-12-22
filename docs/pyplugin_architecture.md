@@ -52,8 +52,9 @@ class PluginA(Plugin):
 A plugin can declare the arguments it accepts by nesting an `Args` class that
 inherits from `PluginArgs` (a Pydantic model). This is **optional and fully
 backwards compatible** — plugins without an `Args` class keep working exactly as
-before (any arg accepted, `get_arg` returns `None` when unset). Declaring `Args`
-adds three things:
+before (any arg accepted, `get_arg` returns `None` when unset). For those,
+Penguin logs a warning when the config sets an argument the plugin does not use,
+which usually means a typo; the run continues. Declaring `Args` adds three things:
 
 1. **Validation** — args are checked at config-load time. Unknown keys, wrong
    types, etc. produce a clear, located error before the run starts.
