@@ -49,6 +49,7 @@ def test_native_device_wins_over_a_pseudofile_of_the_same_name(tmp_path, igloo_k
                              {"/dev/mtd0": _const("config", "legacy")}, devices)
     assert _created(plugin) == [(4, "config", b"native")]
     assert "/dev/mtd0" in warnings[0]
+    assert "mtd4 ('config') is mtd0" in warnings[1]
     assert list(devices) == ["config"]      # the user's config isn't edited
 
 
@@ -59,8 +60,17 @@ def test_native_device_wins_over_a_pseudofile_of_the_same_name(tmp_path, igloo_k
     (None, False),
 ])
 def test_unsupported_read_model_is_reported(tmp_path, igloo_ko_isf, details, warns):
-    plugin, warnings = _load(tmp_path, igloo_ko_isf, {"/dev/mtd3": details})
+    plugin, warnings = _load(tmp_path, igloo_ko_isf, {"/dev/mtd0": details})
     assert plugin.internal_devices[0]["model"] == "zeros"
     assert bool(warnings) is warns
     if warns:
-        assert "from_file" in warnings[0] and "/dev/mtd3" in warnings[0]
+        assert "from_file" in warnings[0] and "/dev/mtd0" in warnings[0]
+
+
+def test_a_gap_in_the_numbers_is_reported(tmp_path, igloo_ko_isf):
+    """The kernel gives out MTD numbers in creation order, so /dev/mtd4 with
+    nothing at 1-3 shows up in the guest as mtd1."""
+    entries = {"/dev/mtd4": _const("gap", "x"), "/dev/mtd0": _const("first", "y")}
+    _plugin, warnings = _load(tmp_path, igloo_ko_isf, entries)
+    assert len(warnings) == 1
+    assert "mtd4 ('gap') is mtd1" in warnings[0] and "first" not in warnings[0]

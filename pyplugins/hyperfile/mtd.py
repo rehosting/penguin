@@ -338,7 +338,7 @@ class MTD(Plugin):
             self.logger.error(f"Failed to create MTD device '{dev.NAME}'")
         else:
             self.logger.info(
-                f"Created MTD device '{dev.NAME}' as mtd{result_id}")
+                f"Created MTD device '{dev.NAME}' (portal id {result_id})")
             self._mtd_objects[result_id] = dev
             dev.MTD_ID = result_id
 
@@ -404,7 +404,7 @@ class MTD(Plugin):
                 f_handle.close()
         else:
             self.logger.info(
-                f"Created MTD device '{dev['name']}' as mtd{result_id}")
+                f"Created MTD device '{dev['name']}' (portal id {result_id})")
             # Map the returned ID to the file handle for the callbacks to use
             if f_handle:
                 self._handles[result_id] = f_handle
@@ -542,5 +542,14 @@ class MTD(Plugin):
             })
 
         device_list.sort(key=lambda x: x["id"])
+
+        # The kernel numbers MTD devices itself, from 0 and without gaps, so
+        # an id sets the order but not always the number.
+        moved = [f"mtd{d['id']} ('{d['name']}') is mtd{n}"
+                 for n, d in enumerate(device_list) if d["id"] != n]
+        if moved:
+            self.logger.warning(
+                "The guest kernel numbers MTD devices from 0 without gaps, so in the "
+                f"guest {', '.join(moved)}. Define the missing numbers to avoid this.")
 
         return device_list
