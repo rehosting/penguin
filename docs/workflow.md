@@ -83,7 +83,8 @@ name of the analysis that produced it:
 * `KernelVersionFinder.yaml`: `potential_kernels` are the kernel versions the
   firmware has modules for. `source` says how they were found: `lib/modules`
   (the directory names there), `kernel modules` (the version in the modules
-  themselves, wherever they are) or `none`. `selected_kernel` is the kernel the
+  themselves, wherever they are) or `none`. `firmware_kernel` is the one of
+  them the firmware is taken to use. `selected_kernel` is the kernel the
   guest will run, which is the closest one available, not necessarily the
   firmware's own.
 * `ArchIdReport.yaml`: The evidence behind `ArchId.yaml`: ELF counts per

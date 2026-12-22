@@ -317,7 +317,8 @@ def find_kernel_versions(extract_dir: str, search_modules: bool = True) -> dict[
         version.
     :return: Dict with ``potential_kernels`` (versions found in the
         filesystem), ``source`` (where: ``lib/modules``, ``kernel modules`` or
-        ``none``) and ``selected_kernel`` (the kernel the guest will run).
+        ``none``), ``firmware_kernel`` (the one of them the firmware is taken
+        to use, or None) and ``selected_kernel`` (the kernel the guest will run).
     """
     source = "none"
     potential_kernels = set()
@@ -356,5 +357,6 @@ def find_kernel_versions(extract_dir: str, search_modules: bool = True) -> dict[
     return {
         "potential_kernels": sorted(potential_kernels),
         "source": source,
+        "firmware_kernel": firmware_kernel,
         "selected_kernel": selected_kernel,
     }
