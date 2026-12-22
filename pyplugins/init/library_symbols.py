@@ -211,8 +211,6 @@ class LibrarySymbols(InitPlugin):
         :return: Dict of NVRAM key-value pairs.
         """
         nvram_data = {}
-        is_eb = "eb" in archend
-        is_64 = "64" in archend
         with open(elf_path, "rb") as f:
             try:
                 elffile = ELFFile(f)
@@ -223,6 +221,8 @@ class LibrarySymbols(InitPlugin):
                         f"Failed to parse {elf_path} as an ELF file when analyzing libraries"
                     )
                 return nvram_data
+            is_eb = not elffile.little_endian
+            is_64 = elffile.elfclass == 64
 
             # Check for nvram keys
             for nvram_key in LibrarySymbols.NVRAM_KEYS:

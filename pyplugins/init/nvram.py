@@ -8,6 +8,7 @@ import os
 from penguin import getColoredLogger
 from penguin.config_patchers import NvramHelper
 from penguin.init_plugin import InitContext, InitPlugin
+from penguin.static_analyses import resolve_in_root
 
 logger = getColoredLogger("penguin.init.nvram")
 
@@ -111,17 +112,17 @@ class NvramFirmAEFileSpecific(InitPlugin):
         result = {}
 
         # For each key in static_targets, check if the query is in the file
-        # TODO: Should we be operating on an archive to better handle symlinks?
         for key, queries in self.FIRMAE_TARGETS.items():
-            if not os.path.isfile(os.path.join(self.fs_path, key[1:])):
+            path = resolve_in_root(self.fs_path, key)
+            if path is None or not os.path.isfile(path):
                 continue
 
             try:
-                with open(os.path.join(self.fs_path, key[1:]), "rb") as f:
-                    for query, _ in queries:
-                        # Check if query is in file
-                        if query.encode() in f.read():
-                            result[key] = query
+                with open(path, "rb") as f:
+                    content = f.read()
+                for query, value in queries:
+                    if query.encode() in content:
+                        result[query] = value
             except Exception as e:
                 # Not sure what kind of errors we could encounter here, missing files? perms?
                 logger.error(f"Failed to read {key} for nvram key check: {e}")

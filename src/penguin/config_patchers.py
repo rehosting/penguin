@@ -288,7 +288,9 @@ class NvramHelper:
                         result = NvramHelper.parse_nvram_file(path, f)
                         # result is key -> value. We want to store path as well
                         for k, v in result.items():
-                            path_nvrams[k.decode()] = v.decode()
+                            path_nvrams.setdefault(
+                                k.decode(errors="replace"),
+                                v.decode(errors="replace"))
         else:
             # Check every file to see if it has a matching basename
             for e in (index or FileIndex(fs_path)).entries:
@@ -303,7 +305,9 @@ class NvramHelper:
                     with open(e.real, "rb") as f:
                         result = NvramHelper.parse_nvram_file(rel_path, f)
                         for k, v in result.items():
-                            path_nvrams[k.decode()] = v.decode()
+                            path_nvrams.setdefault(
+                                k.decode(errors="replace"),
+                                v.decode(errors="replace"))
 
         return path_nvrams
 
