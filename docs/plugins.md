@@ -35,11 +35,11 @@ resolved per guest architecture). The number of unique crash records is also
 reported (negated) as the `crashes` score category. When the reporter is off,
 or its file is unusable, that category is left out of the score.
 
-Note that records are signal *deliveries*, not confirmed terminations: the
-driver hook fires when a signal is dequeued for delivery, before the kernel
-applies its disposition, and the event does not indicate whether the process
-has a handler installed. A process that catches a fatal-class signal and
-survives is still recorded. Deliveries that another plugin has already
+A record is a signal *delivery*, not proof that the process died. `outcomes`
+counts what the kernel does with the deliveries: `terminated` (default action),
+`handled` (the process has a handler, so it may survive), `ignored`, or
+`unknown` when that could not be read. `code` holds the first bytes at `pc` in
+hex, or null when they could not be read. Deliveries that another plugin has already
 dropped (`event.drop`, e.g. a SIGILL-bypass consumer) are not recorded.
 
 ## Env

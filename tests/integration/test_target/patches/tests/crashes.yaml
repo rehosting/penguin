@@ -11,6 +11,12 @@ plugins:
         type: file_contains
         file: crashes.yaml
         string: "signame: SIGSEGV"
+      crashes+outcomes:
+        type: file_contains
+        file: crashes.yaml
+        strings:
+          - "terminated: "
+          - "handled: "
 
 static_files:
   /tests/crashes.sh:
@@ -23,5 +29,8 @@ static_files:
       # record the delivery in crashes.yaml.
       /igloo/utils/sh -c '/igloo/utils/busybox kill -SEGV $$'
       echo "Child crashed with SIGSEGV."
+      # A child that catches the signal and survives is recorded as handled.
+      /igloo/utils/sh -c 'trap "echo caught" SEGV; /igloo/utils/busybox kill -SEGV $$; echo survived' \
+        | /igloo/utils/busybox grep -q survived || exit 1
       echo "/tests/crashes.sh PASS"
     mode: 73

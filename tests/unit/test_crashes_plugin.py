@@ -9,7 +9,9 @@ synthetic events and assert on the file. The guest round-trip (kretprobe ->
 hypercall -> SignalMonitor) stays the tests/integration/ fixture (crashes.yaml).
 """
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 import yaml
 
 from penguin.testing import load_pyplugin
@@ -130,3 +132,124 @@ def test_finalize_rewrites_report(tmp_path):
     lp.finalize()  # uninit() rewrites crashes.yaml
     (rec,) = _records(tmp_path)
     assert rec["signame"] == "SIGSEGV"
+
+
+# --- outcome and code bytes, against a small fake kernel layout ------------- #
+
+TASK, SIGHAND, SIGNAL = 0x1000, 0x2000, 0x3000
+PC = 0x4013A8
+SIZEOF_K_SIGACTION = 32
+OFFSETS = {
+    "task_struct": {"sighand": 0x40, "signal": 0x48},
+    "sighand_struct": {"action": 0x10},
+    # A non-zero sa_handler offset, as on MIPS.
+    "k_sigaction": {"sa": 0},
+    "sigaction": {"sa_handler": 8},
+    "signal_struct": {"flags": 0x20},
+}
+
+
+class FakeFFI:
+    def get_type(self, name):
+        return SimpleNamespace(fields={
+            f: SimpleNamespace(offset=o) for f, o in OFFSETS[name].items()})
+
+    def sizeof(self, name):
+        assert name == "k_sigaction"
+        return SIZEOF_K_SIGACTION
+
+
+class FakeMem:
+    def __init__(self, bits, endianness):
+        self.ptr, self.endianness = bits // 8, endianness
+        self.data = {}
+
+    def put(self, addr, value, size):
+        self.data[addr] = value.to_bytes(size, self.endianness)
+
+    def read_bytes_panda(self, cpu, addr, size):
+        if addr not in self.data or len(self.data[addr]) < size:
+            raise ValueError(f"Memory read failed at {addr:x}")
+        return self.data[addr][:size]
+
+
+def _load_with_memory(tmp_path, handlers, unkillable=False, bits=32,
+                      endianness="big", signals=("SIGSEGV", "SIGABRT")):
+    mem = FakeMem(bits, endianness)
+    mem.put(TASK + 0x40, SIGHAND, mem.ptr)
+    mem.put(TASK + 0x48, SIGNAL, mem.ptr)
+    mem.put(SIGNAL + 0x20, 0x40 if unkillable else 0, 4)
+    for sig, handler in handlers.items():
+        mem.put(SIGHAND + 0x10 + (sig - 1) * SIZEOF_K_SIGACTION + 8,
+                handler, mem.ptr)
+    lp = load_pyplugin(
+        str(CRASHES), outdir=str(tmp_path), args={"signals": list(signals)},
+        doubles={"signals": FakeSignals(), "mem": mem,
+                 "kffi": SimpleNamespace(ffi=FakeFFI())})
+    lp.plugin.panda.bits = bits
+    lp.plugin.panda.endianness = endianness
+    return lp, mem
+
+
+def _deliver(lp, sig=11, pc=PC):
+    ev = FakeEvent(sig, "httpd", 412, pc)
+    ev.task = SimpleNamespace(address=TASK)
+    lp.dispatch("signal_deliver", None, ev)
+
+
+@pytest.mark.parametrize("bits,endianness", [(32, "big"), (64, "little")])
+@pytest.mark.parametrize("handler,unkillable,outcome", [
+    (0, False, "terminated"),
+    (0, True, "ignored"),       # init without a handler
+    (1, False, "ignored"),      # SIG_IGN
+    (0x400800, False, "handled"),
+    (0x400800, True, "handled"),
+])
+def test_outcome_follows_disposition(tmp_path, bits, endianness, handler,
+                                     unkillable, outcome):
+    lp, _ = _load_with_memory(tmp_path, {11: handler}, unkillable, bits, endianness)
+    _deliver(lp)
+    (rec,) = _records(tmp_path)
+    assert rec["outcomes"] == {outcome: 1}
+
+
+def test_outcomes_are_counted_within_one_record(tmp_path):
+    # Caught twice, then the handler resets to the default and faults again.
+    lp, mem = _load_with_memory(tmp_path, {11: 0x400800})
+    _deliver(lp)
+    _deliver(lp)
+    mem.put(SIGHAND + 0x10 + 10 * SIZEOF_K_SIGACTION + 8, 0, mem.ptr)
+    _deliver(lp)
+    (rec,) = _records(tmp_path)
+    assert rec["count"] == 3
+    assert rec["outcomes"] == {"handled": 2, "terminated": 1}
+
+
+def test_unreadable_disposition_is_unknown(tmp_path):
+    lp, _ = _load_with_memory(tmp_path, {})
+    _deliver(lp)
+    (rec,) = _records(tmp_path)
+    assert rec["outcomes"] == {"unknown": 1}
+
+
+def test_code_bytes_recorded(tmp_path):
+    lp, mem = _load_with_memory(tmp_path, {11: 0})
+    mem.data[PC] = bytes(range(16))
+    _deliver(lp)
+    (rec,) = _records(tmp_path)
+    assert rec["code"] == bytes(range(16)).hex()
+
+
+def test_code_bytes_stop_at_the_page_end(tmp_path):
+    lp, mem = _load_with_memory(tmp_path, {11: 0})
+    mem.data[0x401FF8] = b"\xaa" * 8
+    _deliver(lp, pc=0x401FF8)
+    (rec,) = _records(tmp_path)
+    assert rec["code"] == "aa" * 8
+
+
+def test_unmapped_pc_has_null_code(tmp_path):
+    lp, _ = _load_with_memory(tmp_path, {11: 0})
+    _deliver(lp, pc=0)
+    (rec,) = _records(tmp_path)
+    assert rec["code"] is None
