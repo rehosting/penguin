@@ -43,6 +43,7 @@ from penguin.utils import get_arch_subdir
 from penguin.boot_env import partition_boot_env, render_env_blob
 import json
 import shutil
+import stat
 import os
 from typing import Iterator, Dict, Tuple, Optional, Callable
 from pathlib import Path
@@ -72,6 +73,9 @@ REPORT_ERROR = 0xfa14487
 # insmod so the knobs land in PID1's env instead of riding the kernel cmdline.
 BOOT_ENV_FILENAME = "igloo_env.sh"
 
+# Staged tools that run a target program in their own environment.
+LAUNCHER_TOOLS = {"gdb", "gdbserver", "ltrace", "strace"}
+
 
 class LiveImage(Plugin):
     """
@@ -87,6 +91,9 @@ class LiveImage(Plugin):
         self.fs_generated = False
         self.patch_queue = []
         self._patch_base_offset = {}
+        self._staged_modes = {}  # staged path -> guest mode, see _make_writable
+        self._staging_entry = None  # static_files entry being staged, for errors
+        self._staging_error = None
         self.config = self.get_arg("conf")
         core_config = self.config.get("core", {})
         self.arch = core_config.get("arch", "x86_64")
@@ -125,6 +132,28 @@ class LiveImage(Plugin):
             reverse_sort = action_type == "delete"
             for path, action in sorted(partitions[action_type], key=lambda item: len(item[0]), reverse=reverse_sort):
                 yield path, action
+
+    def _make_writable(self, staged: Path) -> None:
+        """
+        Give the owner write access to a staged copy and everything under it.
+
+        Copies keep the source's mode, so files from a read-only source (a Nix
+        store path, a read-only checkout) would refuse later entries that write
+        to the same path or directory. The guest still gets the source's mode:
+        it is remembered here and put back in the tarball.
+        """
+        if staged.is_symlink():
+            return
+        is_dir = staged.is_dir()
+        mode = stat.S_IMODE(staged.stat().st_mode)
+        need = 0o700 if is_dir else 0o600
+        if mode & need != need:
+            # Staged files were always made owner-readable in the guest.
+            self._staged_modes[str(staged)] = mode | 0o400
+            staged.chmod(mode | need)
+        if is_dir:
+            for child in staged.iterdir():
+                self._make_writable(child)
 
     def _stage_tool_closure(self, staging_dir: Path) -> None:
         """Stage the per-arch debugging-tool wrappers (python3, strace,
@@ -173,6 +202,11 @@ class LiveImage(Plugin):
             env_prefix = ""
             if tool == "python3":
                 env_prefix = "export PYTHONPATH=/igloo/pylib${PYTHONPATH:+:$PYTHONPATH}\n"
+            # Library variables set for the firmware make the tool load the
+            # firmware's older libraries and fail to start. Tools that launch
+            # another program keep them, since that program may need them.
+            if tool not in LAUNCHER_TOOLS:
+                env_prefix += "unset LD_LIBRARY_PATH LD_PRELOAD\n"
             # busybox unshare -m runs the inner sh in a fresh mount namespace;
             # the bind mount is private to it and torn down on exit. $0 is the
             # in-store exe, "$@" the caller's args.
@@ -223,6 +257,7 @@ class LiveImage(Plugin):
         # --- Phase 1: Plan and Stage for Tarball ---
         for file_path, action in self._plan_actions():
             action_type = action.get("type")
+            self._staging_entry = f"static_files entry {file_path} ({action_type})"
             if file_path.startswith("/dev/") or file_path == "/dev":
                 pass  # These actions are handled post-tar
 
@@ -280,6 +315,7 @@ class LiveImage(Plugin):
                                 shutil.copytree(host_src, staged_file_path, symlinks=True, dirs_exist_ok=True)
                             else:
                                 shutil.copy(host_src, staged_file_path)
+                            self._make_writable(staged_file_path)
                             if 'mode' in action:
                                 record_mode(str(Path(dest_dir) / host_src.name if dest_dir.is_absolute() else (dest_dir / host_src.name)), action['mode'])
                     # Only expand globs in the source, never in the destination
@@ -307,6 +343,7 @@ class LiveImage(Plugin):
                                 shutil.copytree(host_src, staged_file_path, symlinks=True, dirs_exist_ok=True)
                             else:
                                 shutil.copy(host_src, staged_file_path)
+                            self._make_writable(staged_file_path)
                             if 'mode' in action:
                                 record_mode(str(Path(file_path) / host_src.name), action['mode'])
                     else:  # Handle single file
@@ -326,6 +363,7 @@ class LiveImage(Plugin):
                             shutil.copytree(host_src, staged_path, symlinks=True, dirs_exist_ok=True)
                         else:
                             shutil.copy(host_src, staged_path)
+                        self._make_writable(staged_path)
                         if 'mode' in action:
                             record_mode(file_path, action['mode'])
 
@@ -397,6 +435,8 @@ class LiveImage(Plugin):
                 if action.get('mode') is not None:
                     record_mode(file_path, action['mode'])
 
+        self._staging_entry = None
+
         # /igloo/shims is guaranteed to exist in the base image
         igloo_shims = staging_dir / "igloo" / "shims"
         igloo_shims.mkdir(parents=True, exist_ok=True)
@@ -432,7 +472,13 @@ class LiveImage(Plugin):
         self.logger.info(
             f"Creating filesystem tarball at {tarball_host_path}...")
         with tarfile.open(tarball_host_path, "w") as tar:
-            tar.add(staging_dir, arcname='.')
+            def restore_mode(info: tarfile.TarInfo) -> tarfile.TarInfo:
+                mode = self._staged_modes.get(str(staging_dir / info.name))
+                if mode is not None:
+                    info.mode = mode
+                return info
+
+            tar.add(staging_dir, arcname='.', filter=restore_mode)
         self.logger.info(
             f"Filesystem tarball created at {tarball_host_path}")
 
@@ -1026,7 +1072,20 @@ class LiveImage(Plugin):
 
     def _get_gen_live_image_script_bytes(self):
         if not hasattr(self, '_gen_live_image_script_bytes') or self._gen_live_image_script_bytes is None:
-            script_content = self._generate_setup_script()
+            if self._staging_error is not None:
+                raise self._staging_error
+            try:
+                script_content = self._generate_setup_script()
+            except Exception as e:
+                self._staging_error = e
+                # The guest cannot boot without this script. Left to run, it
+                # would panic with "Attempted to kill init!", far from the cause.
+                where = f" at {self._staging_entry}" if self._staging_entry else ""
+                self.logger.error(
+                    f"Could not build the guest filesystem{where}: "
+                    f"{type(e).__name__}: {e}. Halting system.")
+                self.panda.end_analysis()
+                raise
             self._gen_live_image_script_bytes = script_content.encode()
         return self._gen_live_image_script_bytes
 

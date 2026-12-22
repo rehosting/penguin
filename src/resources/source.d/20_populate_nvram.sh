@@ -15,4 +15,6 @@ if ! /igloo/utils/busybox mountpoint -q /dev/pts 2>/dev/null; then
 fi
 
 # Populate tmpfs with hardcoded libnvram values
-/igloo/utils/busybox cp /igloo/libnvram/* /igloo/libnvram_tmpfs/ || true
+if [ -n "$(/igloo/utils/busybox ls -A /igloo/libnvram 2>/dev/null)" ]; then
+  /igloo/utils/busybox cp /igloo/libnvram/* /igloo/libnvram_tmpfs/ || true
+fi
