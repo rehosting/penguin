@@ -2,6 +2,7 @@ from typing import Union
 from penguin import plugins
 from wrappers.ptregs_wrap import PtRegsWrapper
 from .base import FilePtr, CharPtr, LoffTPtr, SizeT
+import errno
 import os
 import inspect
 
@@ -164,9 +165,14 @@ class ReadFromFile:
 
         try:
             with open(self.readfile_path, "rb") as f:
-                f.seek(offset)
-                chunk = f.read(size_val)
-        except OSError as e:
+                try:
+                    f.seek(offset)
+                    chunk = f.read(size_val)
+                except OSError as e:
+                    if e.errno != errno.EINVAL:
+                        raise
+                    chunk = b""     # an offset past what the host allows: EOF
+        except (OSError, ValueError) as e:
             chunk = b""
             logger = getattr(self, "logger", None)
             if logger and not self._read_failed:
