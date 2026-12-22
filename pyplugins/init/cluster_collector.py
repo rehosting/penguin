@@ -2,7 +2,7 @@
 Collect summary statistics for the filesystem to help identify clusters.
 """
 
-from subprocess import check_output, CalledProcessError, STDOUT
+import hashlib
 
 from penguin import getColoredLogger
 from penguin.init_plugin import InitPlugin, cached_analysis
@@ -38,9 +38,9 @@ class ClusterCollector(InitPlugin):
                     executable_hashes.add(hash_value)
 
         return {
-            'files': list(all_files),
-            'executables': list(executables),
-            'executable_hashes': list(executable_hashes)
+            'files': sorted(all_files),
+            'executables': sorted(executables),
+            'executable_hashes': sorted(executable_hashes)
         }
 
     def static_result(self) -> dict[str, list[str]]:
@@ -55,10 +55,8 @@ class ClusterCollector(InitPlugin):
         :return: Hex digest string or None on failure.
         """
         try:
-            # Use the system's sha256sum binary for better performance
-            output = check_output(["sha256sum", file_path], stderr=STDOUT)
-            # sha256sum output format: '<hash>  <file_path>'
-            return output.decode('utf-8').split()[0]
-        except (CalledProcessError, FileNotFoundError, IOError) as e:
+            with open(file_path, "rb") as f:
+                return hashlib.file_digest(f, "sha256").hexdigest()
+        except OSError as e:
             logger.debug(f"Failed to hash file {file_path}: {e}")
             return None
