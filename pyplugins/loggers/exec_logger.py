@@ -63,17 +63,17 @@ class ExecLog(Plugin):
         argc = str(len(data.get("argv", [])))
         argv_str = str(data.get("argv", []))
         envp_str = str(data.get("envp", {}))
-        parent = data.get("parent", None)
-        # Try to get euid/egid, fallback to -1 if not available
-        if parent:
-            euid = parent.euid
-            egid = parent.egid
+        # The process calling exec, before the new program replaces it
+        proc = data.get("proc", None)
+        if proc:
+            pid, euid, egid = int(proc.pid), int(proc.euid), int(proc.egid)
         else:
-            euid = -1
-            egid = -1
+            pid, euid, egid = 0, -1, -1
 
         self.DB.add_event(Exec,
                           {
+                              "procname": data.get("procname") or "[???]",
+                              "proc_id": pid,
                               "calltree": "",
                               "argc": argc,
                               "argv": argv_str,

@@ -20,28 +20,33 @@ class _FakeDB:
         self.events.append((cls, data))
 
 
+class _Proc:
+    def __init__(self, pid, euid, egid):
+        self.pid, self.euid, self.egid = pid, euid, egid
+
+
 def test_exec_logger_records_exec_row(tmp_path):
     db = _FakeDB()
     lp = load_pyplugin(str(EXECLOG), outdir=tmp_path, doubles={"DB": db})
 
-    lp.dispatch("exec_event", {"argv": ["/bin/sh", "-c", "x"], "envp": {"A": "1"},
-                               "parent": None})
+    lp.dispatch("exec_event", {"procname": "/bin/sh", "argv": ["/bin/sh", "-c", "x"],
+                               "envp": {"A": "1"}, "proc": _Proc(42, 1000, 100),
+                               "parent": _Proc(1, 0, 0)})
 
     assert len(db.events) == 1
     cls, data = db.events[0]
     assert cls.__name__ == "Exec"
     assert data["argc"] == "3"
     assert data["argv"] == "['/bin/sh', '-c', 'x']"
-    assert data["euid"] == -1 and data["egid"] == -1  # no parent -> fallback
+    assert data["procname"] == "/bin/sh" and data["proc_id"] == 42
+    # The process's own ids, not its parent's
+    assert data["euid"] == 1000 and data["egid"] == 100
 
 
-def test_exec_logger_uses_parent_credentials(tmp_path):
+def test_exec_logger_without_process_info(tmp_path):
     db = _FakeDB()
     lp = load_pyplugin(str(EXECLOG), outdir=tmp_path, doubles={"DB": db})
-
-    class _Parent:
-        euid, egid = 1000, 1000
-
-    lp.dispatch("exec_event", {"argv": ["id"], "envp": {}, "parent": _Parent()})
+    lp.dispatch("exec_event", {"procname": None, "argv": ["id"], "envp": {}, "proc": None, "parent": None})
     _cls, data = db.events[0]
-    assert data["euid"] == 1000 and data["egid"] == 1000
+    assert data["procname"] == "[???]" and data["proc_id"] == 0
+    assert data["euid"] == -1 and data["egid"] == -1
