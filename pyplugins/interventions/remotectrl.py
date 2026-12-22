@@ -304,15 +304,20 @@ class RemoteCtrl(Plugin):
             proc = cmd.get("process_filter") or cmd.get("proc")
             symbol = cmd.get("symbol")
             ok = snap.request_save(tag, when=when, proc=proc, symbol=symbol)
+            if ok and when == "now":
+                error = snap.wait(timeout=300)
+                if error:
+                    return {"status": "error", "message": f"snapshot was not saved: {error}"}
+                return {"status": "success", "message": "snapshot saved"}
             if ok:
                 return {"status": "success",
-                        "message": f"snapshot save armed (when={when})"}
-            return {"status": "error", "message": "failed to arm snapshot save"}
+                        "message": f"snapshot save armed (when={when}); the log says when it is saved"}
+            return {"status": "error", "message": "failed to arm snapshot save (the log says why)"}
         elif action == "load":
             ok = snap.request_restore(tag)
             if ok:
                 return {"status": "success", "message": "snapshot restore scheduled"}
-            return {"status": "error", "message": "failed to schedule restore"}
+            return {"status": "error", "message": "failed to schedule restore (the log says why)"}
         return {"status": "error", "message": f"unknown snapshot action: {action}"}
 
     def _handle_list(self, cmd):
