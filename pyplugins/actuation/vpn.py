@@ -51,6 +51,7 @@ Penguin plugin system for event-driven networking.
 """
 
 import atexit
+import os
 import re
 import socket
 import subprocess
@@ -184,6 +185,8 @@ class VPN(Plugin):
                 "Unset -> unrouted binds use the default loopback path."
             ),
         )
+
+    event_pipe: Optional[int] = None  # write end of the host VPN's event pipe while it runs
 
     def __init__(self, panda) -> None:
         """
@@ -343,6 +346,41 @@ class VPN(Plugin):
                 raise ValueError(f"Couldn't parse port map: {arg}")
         self.logger.info(f"VPN loaded fixed port assingments: {self.fixed_maps}")
 
+    def _open_event_pipe(self, CID: int) -> str:
+        """
+        Create the named pipe the host VPN reads new bridges from.
+
+        It must not be a regular file: the host VPN reads that again at once
+        when it reaches the end, which kept one host CPU busy for the whole
+        run. We hold the pipe open for reading too, so the host VPN never sees
+        an end of file, and lines sent before it opens the pipe are kept.
+
+        Args:
+            CID (int): Context ID for vsock.
+        Returns:
+            str: Path of the pipe.
+        """
+        self.event_dir = tempfile.TemporaryDirectory(prefix=f"/tmp/vpn_events_{CID}_")
+        path = join(self.event_dir.name, "events")
+        os.mkfifo(path, 0o600)
+        self.event_pipe = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        return path
+
+    def _send_event(self, line: str) -> None:
+        """
+        Tell the host VPN about a bridge. A line is written whole or not at
+        all (it is far below PIPE_BUF); never blocks the run.
+
+        Args:
+            line (str): The CSV line, ending in a newline.
+        """
+        if self.event_pipe is None:
+            return  # the host VPN was already stopped
+        try:
+            os.write(self.event_pipe, line.encode())
+        except BlockingIOError:
+            self.logger.error(f"Host VPN is not reading its events; no bridge for {line.strip()}")
+
     def launch_host_vpn(self, CID: int, socket_path: str, uds_path: str, log: bool = False, pcap: bool = False) -> None:
         '''
         Launch vhost-device-vsock and VPN on host.
@@ -376,12 +414,12 @@ class VPN(Plugin):
         running_vpns.append(self.host_vsock_bridge)
 
         # Launch VPN on host as panda starts. Init in the guest will launch the VPN in the guest
-        self.event_file = tempfile.NamedTemporaryFile(prefix=f"/tmp/vpn_events_{CID}_")
+        event_path = self._open_event_pipe(CID)
         host_vpn_cmd = [
             join(static_dir, "vpn/vpn.x86_64"),
             "host",
             "-e",
-            self.event_file.name,
+            event_path,
             "-c",
             str(CID),
             "-u",
@@ -613,8 +651,7 @@ class VPN(Plugin):
         iface = self.routes.get(guest_addr) or self.default_interface or ""
 
         with self.lock:
-            with open(self.event_file.name, "a") as f:
-                f.write(f"{sock_type},{ip}:{guest_port},0.0.0.0:{host_port},{source_ip}:0,{iface}\n")
+            self._send_event(f"{sock_type},{ip}:{guest_port},0.0.0.0:{host_port},{source_ip}:0,{iface}\n")
 
             with open(join(self.outdir, BRIDGE_FILE), "a") as f:
                 f.write(f"{procname},ipv{ipvn},{sock_type},{ip},{guest_port},{host_port}\n")
@@ -810,6 +847,11 @@ class VPN(Plugin):
                 self.host_vpn.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.logger.warning("Host VPN did not exit after SIGKILL")
+        if self.event_pipe is not None:
+            with self.lock:
+                os.close(self.event_pipe)
+                self.event_pipe = None
+            self.event_dir.cleanup()
         # Drop both from the atexit registry now that they're handled here (both
         # were registered at launch); kill_vpn tolerates already-dead procs.
         handled = {id(getattr(self, "host_vsock_bridge", None)), id(getattr(self, "host_vpn", None))}

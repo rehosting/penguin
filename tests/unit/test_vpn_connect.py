@@ -8,8 +8,14 @@ read. The in-guest path is covered by the tests/integration test_target
 netbinds.yaml verifier conditions.
 """
 import importlib.util
+import logging
+import select
+import signal
 import socket
+import stat
+import subprocess
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -329,3 +335,68 @@ def test_fixed_map_may_reuse_a_port_held_by_the_other_protocol():
     assert vpn.map_bound_socket("udp", "0.0.0.0", 53, "dnsmasq") == port
     with pytest.raises(RuntimeError, match="not free"):
         vpn.map_bound_socket("tcp", "192.168.1.1", 53, "dnsmasq")
+
+
+READER = """
+import sys
+with open(sys.argv[1]) as f:
+    print("open", flush=True)
+    for line in f:
+        print(line, end="", flush=True)
+print("end of file", flush=True)
+"""
+
+
+@pytest.fixture
+def launched_vpn(tmp_path, monkeypatch):
+    """A VPN whose host process is a stand-in that prints the events it reads."""
+    mod = _load_vpn_module("vpn_plugin_event_pipe")
+    popen, started = subprocess.Popen, []
+
+    def fake_popen(cmd, **_):
+        cmd = [str(c) for c in cmd]
+        reader = "-e" in cmd
+        cmd = [sys.executable, "-c", READER, cmd[cmd.index("-e") + 1]] if reader else ["sleep", "60"]
+        started.append(popen(cmd, stdout=subprocess.PIPE, text=True))
+        return started[-1]
+
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(mod, "running_vpns", [])
+    vpn = _vpn(mod, tmp_path, {})
+    vpn.logger = logging.getLogger("test-vpn-events")
+    vpn.lock = threading.Lock()
+    vpn.spoof, vpn.routes, vpn.default_interface = None, {}, None
+    vpn.launch_host_vpn(3, str(tmp_path / "vsock"), str(tmp_path / "uds"))
+    yield vpn
+    for p in started:
+        p.kill()
+        p.wait()
+
+
+def test_host_vpn_gets_every_bridge_and_never_an_end_of_file(launched_vpn):
+    """At the end of a regular file the host VPN reads again in a tight loop,
+    which used one host CPU for as long as the guest ran."""
+    vpn = launched_vpn
+    out = vpn.host_vpn.stdout
+    vpn._do_bridge("tcp", "0.0.0.0", 80, "httpd", 4, 8080)
+    assert out.readline() == "open\n"
+    assert out.readline() == "tcp,0.0.0.0:80,0.0.0.0:8080,0.0.0.0:0,\n"
+    assert select.select([out], [], [], 0.5)[0] == []  # waiting, not at the end
+    vpn._do_bridge("udp", "0.0.0.0", 53, "dnsmasq", 4, 53)
+    assert out.readline() == "udp,0.0.0.0:53,0.0.0.0:53,0.0.0.0:0,\n"
+    assert vpn.host_vpn.poll() is None
+
+
+def test_event_pipe_does_not_block_or_outlive_the_run(launched_vpn, caplog):
+    vpn = launched_vpn
+    path = Path(vpn.event_dir.name)
+    assert stat.S_ISFIFO((path / "events").stat().st_mode)
+    vpn.host_vpn.stdout.readline()
+    vpn.host_vpn.send_signal(signal.SIGSTOP)
+    for _ in range(3000):  # more than a pipe holds
+        vpn._send_event("tcp,0.0.0.0:80,0.0.0.0:8080,0.0.0.0:0,\n")
+    assert "Host VPN is not reading its events" in caplog.text
+    vpn.host_vpn.kill()
+    vpn.uninit()
+    assert not path.exists()
+    vpn._send_event("late bridge thread\n")  # must not raise
