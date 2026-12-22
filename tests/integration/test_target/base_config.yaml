@@ -46,6 +46,7 @@ patches:
   - ./patches/tests/net_missing.yaml
   - ./patches/tests/netbinds.yaml
   - ./patches/tests/netbinds_lifecycle.yaml
+  - ./patches/tests/netbinds_failed.yaml
   - ./patches/tests/owned_iface.yaml
   - ./patches/tests/netdevs.yaml
   - ./patches/tests/netdev_ethernet.yaml

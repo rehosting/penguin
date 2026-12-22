@@ -1,0 +1,107 @@
+# A bind() that fails must not be reported as a service, and a bind from a worker
+# thread must carry the process id as well as the thread id.
+#
+# Every port here is used by one case only, so a row for the refused address or
+# port can only come from the bind that failed.
+plugins:
+  netbinds_tgid_test: {}
+  verifier:
+    conditions:
+      # The guest side ran to the end: each bad bind failed as intended.
+      netbinds_failed+console:
+        type: file_contains
+        file: console.log
+        string: "/tests/netbinds_failed.sh PASS"
+      # The binds that worked are reported...
+      netbinds_failed+good_reported:
+        type: file_contains
+        file: netbind_events.csv
+        strings:
+          - ",4,tcp,0.0.0.0,8411,"
+          - ",4,tcp,0.0.0.0,8413,"
+          - ",4,udp,0.0.0.0,8415,"
+          - ",6,tcp,[::],8416,"
+          - ",4,tcp,0.0.0.0,8418,"
+          - ",4,tcp,127.0.0.11,8419,"
+          - ",4,udp,127.0.0.11,0,"  # the kernel picks the port
+      # ...and the ones that failed are not.
+      netbinds_failed+in_use:  # EADDRINUSE, IPv4 TCP
+        type: file_not_contains
+        file: netbind_events.csv
+        string: ",127.0.0.1,8411,"
+      netbinds_failed+not_local:  # EADDRNOTAVAIL
+        type: file_not_contains
+        file: netbind_events.csv
+        string: ",8412,"
+      netbinds_failed+already_bound:  # EINVAL: the socket is bound to 8413
+        type: file_not_contains
+        file: netbind_events.csv
+        string: ",8414,"
+      netbinds_failed+udp_in_use:
+        type: file_not_contains
+        file: netbind_events.csv
+        string: ",127.0.0.1,8415,"
+      netbinds_failed+dual_stack:  # [::]:8416 already covers IPv4
+        type: file_not_contains
+        file: netbind_events.csv
+        string: ",0.0.0.0,8416,"
+      netbinds_failed+v6_not_local:
+        type: file_not_contains
+        file: netbind_events.csv
+        string: ",8417,"
+      # 8411 is bound by the main thread and 8418 by a second one.
+      netbinds_failed+tgid:
+        type: file_contains
+        file: netbinds_tgid_test.txt
+        string: "tgid ok"
+static_files:
+  /tests/netbinds_failed.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/python3
+      import errno
+      import socket
+      import threading
+
+      T, U = socket.SOCK_STREAM, socket.SOCK_DGRAM
+      V4, V6 = socket.AF_INET, socket.AF_INET6
+      keep = []
+
+      def sock(family, kind):
+          s = socket.socket(family, kind)
+          keep.append(s)
+          return s
+
+      def good(s, addr):
+          s.bind(addr)
+          if s.type == T:
+              s.listen(1)
+          return s
+
+      def bad(s, addr, want):
+          try:
+              s.bind(addr)
+          except OSError as e:
+              assert e.errno == want, (addr, e)
+              return
+          raise AssertionError(f"bind to {addr} worked")
+
+      good(sock(V4, T), ("0.0.0.0", 8411))
+      bad(sock(V4, T), ("127.0.0.1", 8411), errno.EADDRINUSE)
+      bad(sock(V4, T), ("192.0.2.1", 8412), errno.EADDRNOTAVAIL)
+      bad(good(sock(V4, T), ("0.0.0.0", 8413)), ("0.0.0.0", 8414), errno.EINVAL)
+      good(sock(V4, U), ("0.0.0.0", 8415))
+      bad(sock(V4, U), ("127.0.0.1", 8415), errno.EADDRINUSE)
+      good(sock(V4, T), ("127.0.0.11", 8419))
+      good(sock(V4, U), ("127.0.0.11", 0))
+      # The dual-stack case needs the kernel's bindv6only=0 behaviour.
+      v6 = sock(V6, T)
+      v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+      good(v6, ("::", 8416))
+      bad(sock(V4, T), ("0.0.0.0", 8416), errno.EADDRINUSE)
+      bad(sock(V6, T), ("2001:db8::1", 8417), errno.EADDRNOTAVAIL)
+
+      t = threading.Thread(target=good, args=(sock(V4, T), ("0.0.0.0", 8418)))
+      t.start()
+      t.join()
+    mode: 73
