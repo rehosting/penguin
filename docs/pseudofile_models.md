@@ -222,7 +222,7 @@ nodes, and the driver's default `mmap`, are not counted. Projects created before
 the `expert` tag existed need a new `penguin init` for those entries to count.
 
 Leave `provenance` unset on models you author intentionally — only tagged
-defaults self-report.
+defaults self-report. Overriding one of Penguin's models in a patch drops its tag.
 
 ```yaml
 /dev/discovered:
