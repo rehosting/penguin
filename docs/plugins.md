@@ -171,6 +171,28 @@ Track which file systems are mounted (or attempted to be mounted) at which paths
 Results stored in `mounts.csv`. Note this plugin will track some penguin-internal
 initialization logic with mounts in the `/igloo` directory.
 
+The last column of `mounts.csv` says whether the firmware saw the kernel's own
+result (`real`), or was told a mount succeeded when it failed (`faked`) or was
+never attempted (`skipped`). Rows marked `exec` come from a `mount` command line.
+
+If a mount goes wrong, prefer the narrowest option:
+
+```yaml
+plugins:
+  mount:
+    fake_mounts: [/mnt/usb]   # try it, and report success if it fails
+    skip_mounts: [/dev]       # never do it, and report success
+    # all_succeed: true       # also hides failures the firmware must know about
+```
+
+When the firmware mounts something over a directory that holds modeled
+pseudofiles or `static_files` (its own tmpfs on `/dev`, for example), those files
+disappear from its view. The plugin warns and lists them in `mounts_hidden.yaml`;
+`skip_mounts` keeps them visible. Both only apply to the firmware's own mounts as
+long as the `scope` plugin is loaded, as it is in generated configs. Without it,
+or with `core.analysis_scope: none`, they also apply to the mounts Penguin makes
+during boot, so do not skip `/dev`, `/proc` or `/sys` then.
+
 ## NVRAM2
 This plugin tracks accesses to keys and values stored in NVRAM. Results
 are stored in `nvram.csv`

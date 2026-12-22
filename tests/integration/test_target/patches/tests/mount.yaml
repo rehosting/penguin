@@ -1,0 +1,62 @@
+plugins:
+  mount:
+    skip_mounts:
+      - /mount_test/skip
+    fake_mounts:
+      - /mount_test/fake
+  verifier:
+    conditions:
+      mount+console:
+        type: file_contains
+        file: shared/tests/mount.sh/stdout
+        string: "/tests/mount.sh PASS"
+      mount+results:
+        type: file_contains
+        file: mounts.csv
+        strings:
+          - "a,/mount_test/skip,tmpfs,0,skipped"
+          - "b,/mount_test/fake,nosuchfs,-19,faked"
+          - '"c,d",/mount_test/hide,tmpfs,0,real'
+      mount+hidden:
+        type: file_contains
+        file: mounts_hidden.yaml
+        strings:
+          - "/mount_test/hide/configured"
+      mount+skipped_not_hidden:
+        type: file_not_contains
+        file: mounts_hidden.yaml
+        string: "/mount_test/skip/configured"
+
+static_files:
+  /mount_test/skip/configured:
+    type: inline_file
+    contents: "still here"
+    mode: 0o644
+  /mount_test/hide/configured:
+    type: inline_file
+    contents: "hidden"
+    mode: 0o644
+  /mount_test/fake:
+    type: dir
+    mode: 0o755
+  /tests/mount.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      bb=/igloo/utils/busybox
+      fail() { echo "/tests/mount.sh FAIL: $1"; exit 1; }
+
+      # Skipped: reported as a success, but nothing is mounted.
+      $bb mount -t tmpfs a /mount_test/skip || fail "skipped mount returned an error"
+      [ -e /mount_test/skip/configured ] || fail "skipped mount happened"
+
+      # Faked: tried, failed, reported as a success.
+      $bb mount -t nosuchfs b /mount_test/fake || fail "faked mount returned an error"
+
+      # Left alone: it hides the configured file until it is unmounted.
+      $bb mount -t tmpfs c,d /mount_test/hide || fail "tmpfs mount failed"
+      [ -e /mount_test/hide/configured ] && fail "file still visible under the mount"
+      $bb umount /mount_test/hide || fail "umount failed"
+
+      echo "/tests/mount.sh PASS"
+    mode: 73

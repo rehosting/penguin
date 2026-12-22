@@ -12,29 +12,62 @@ Purpose
 - Records unsupported filesystem types (e.g., when mount returns EINVAL) to inform kernel support decisions.
 - Logs attempts to mount missing devices.
 - Can optionally fake mount successes for specific targets or all mounts, aiding in analysis and mitigation.
+- Can optionally skip mounts on specific targets, so they never happen.
+- Warns when the firmware mounts over a directory holding modeled pseudofiles or ``static_files``,
+  which hides them from the firmware.
 
 Usage
 -----
 
 The plugin can be configured with the following arguments:
 - `outdir`: Output directory for logs.
-- `fake_mounts`: List of mount targets to fake as successful.
-- `all_succeed`: If set, all mount attempts are faked as successful.
+- `fake_mounts`: List of mount targets to report as successful when the mount fails.
+- `skip_mounts`: List of mount targets that are never mounted. The firmware is told the mount succeeded.
+- `all_succeed`: If set, all mount attempts are faked as successful. This also hides failures the firmware
+  needs to know about, such as a bind mount it relies on. Prefer `fake_mounts`.
 - `verbose`: Enables debug logging.
 
 Example
 -------
 
-All mount attempts are logged to `mounts.csv` in the specified output directory.
+All mount attempts are logged to `mounts.csv` in the specified output directory. The file has no header.
+The columns are source, target, filesystem type, the kernel's return value, and what the firmware saw:
+
+- ``real``: the kernel's own result.
+- ``faked``: the mount failed, and the firmware was told it succeeded.
+- ``skipped``: the mount was not attempted, and the firmware was told it succeeded.
+- ``exec``: seen on a `/bin/mount` command line, not at the system call. The return value is always -1.
+
+Mounts that hide configured files are listed in `mounts_hidden.yaml`, which is only written if there are any.
+Targets are compared as the firmware wrote them, so relative paths, symlinked paths and mounts made inside a
+chroot are not resolved. Only the `mount` system call is seen, not `fsopen`/`move_mount`.
 
 """
 
-from os.path import join as pjoin
+import csv
+from os.path import join as pjoin, normpath
 from typing import List
+
+import yaml
 from pydantic import Field
 from penguin import plugins, Plugin, PluginArgs
 
 mount_log = "mounts.csv"
+hidden_log = "mounts_hidden.yaml"
+
+# mount(2) flags for calls that change an existing mount instead of adding one:
+# MS_REMOUNT, MS_UNBINDABLE, MS_PRIVATE, MS_SLAVE, MS_SHARED.
+MS_NO_NEW_MOUNT = (1 << 5) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)
+
+# Old mount tools put this in the top half of the flags; the kernel strips it.
+MS_MGC_VAL = 0xC0ED0000
+MS_MGC_MSK = 0xFFFF0000
+
+# Mounting one of these at its usual place shows the same modeled files again.
+SAME_FILES = {("/proc", "proc"), ("/sys", "sysfs"), ("/dev", "devtmpfs")}
+
+# Paths named in one warning; mounts_hidden.yaml has them all.
+MAX_WARN_PATHS = 10
 
 
 class MountTracker(Plugin):
@@ -49,9 +82,11 @@ class MountTracker(Plugin):
     outdir : str
         Output directory for logs.
     mounts : set of tuple
-        Set of (source, target, fs_type) tuples already logged.
+        Set of (source, target, fs_type, result) tuples already logged.
     fake_mounts : list of str
         List of mount targets to fake as successful.
+    skip_mounts : set of str
+        Mount targets that are never mounted.
     all_succeed : bool
         If True, all mount attempts are faked as successful.
 
@@ -59,11 +94,17 @@ class MountTracker(Plugin):
     --------
     - Subscribes to exec events to detect `/bin/mount` invocations.
     - Hooks the mount syscall return to log and optionally fake mount results.
+    - Hooks the mount syscall entry to skip mounts, only if `skip_mounts` is set.
     """
 
     class Args(PluginArgs):
         fake_mounts: List[str] = Field(
             default=[], description="Mount targets to fake as successful."
+        )
+        skip_mounts: List[str] = Field(
+            default=[],
+            description="Mount targets that are never mounted. The firmware "
+            "is told the mount succeeded.",
         )
         all_succeed: bool = Field(
             default=False, description="If true, fake all mount attempts as successful."
@@ -91,7 +132,76 @@ class MountTracker(Plugin):
         if self.get_arg_bool("verbose"):
             self.logger.setLevel("DEBUG")
 
+        self.skip_mounts = {normpath(t) for t in self.get_arg("skip_mounts") or []}
+        self.configured_paths = self._configured_paths()
+        self.hidden = {}
+
+        if self.skip_mounts:
+            plugins.syscalls.syscall("on_sys_mount_enter")(self.pre_mount)
         plugins.syscalls.syscall("on_sys_mount_return")(self.post_mount)
+
+    def _configured_paths(self) -> list:
+        """
+        Paths from the config that a mount over their directory would hide.
+        """
+        conf = self.get_arg("conf") or {}
+        paths = set(conf.get("pseudofiles") or {})
+        for path, action in (conf.get("static_files") or {}).items():
+            if action.get("type") != "delete":
+                paths.add(path)
+        return sorted(p for p in paths if not p.startswith("/igloo/"))
+
+    def pre_mount(self, regs, proto, syscall, source, target, fs_type, flags, data):
+        """
+        Coroutine callback for the mount syscall entry. Skips mounts on the
+        `skip_mounts` targets and reports success to the guest.
+        """
+        target_str = yield from plugins.mem.read_str(target)
+        if not target_str or normpath(target_str) not in self.skip_mounts:
+            return
+        source_str = yield from plugins.mem.read_str(source)
+        fs_type_str = yield from plugins.mem.read_str(fs_type)
+        syscall.skip_syscall = True
+        syscall.retval = 0
+        self.log_mount(0, {
+            "source": source_str,
+            "target": target_str,
+            "fs_type": fs_type_str,
+        }, "skipped")
+
+    def check_hidden(self, results: dict, flags: int) -> None:
+        """
+        Warn, once per target, if a mount that just succeeded hides configured
+        files.
+        """
+        target = results["target"]
+        if flags & MS_MGC_MSK == MS_MGC_VAL:
+            flags &= ~MS_MGC_MSK
+        if flags & MS_NO_NEW_MOUNT or not target.startswith("/"):
+            return
+        target = normpath(target)
+        # A mount on / does not change what already running processes see.
+        if target == "/" or target in self.hidden:
+            return
+        if (target, results["fs_type"]) in SAME_FILES:
+            return
+        paths = [p for p in self.configured_paths if p.startswith(target + "/")]
+        if not paths:
+            return
+        self.hidden[target] = {
+            "source": results["source"],
+            "fs_type": results["fs_type"],
+            "paths": paths,
+        }
+        shown = ", ".join(paths[:MAX_WARN_PATHS])
+        if len(paths) > MAX_WARN_PATHS:
+            shown += f" and {len(paths) - MAX_WARN_PATHS} more"
+        self.logger.warning(
+            f"Firmware mounted {results['fs_type'] or results['source']} over {target}, "
+            f"hiding {len(paths)} configured file(s): {shown}. See {hidden_log}. "
+            "To prevent the mount, add the target to the mount plugin's skip_mounts.")
+        with open(pjoin(self.outdir, hidden_log), "w") as f:
+            yaml.safe_dump(self.hidden, f, sort_keys=False)
 
     def post_mount(self, regs, proto, syscall, source, target, fs_type, flags, data):
         """
@@ -124,6 +234,8 @@ class MountTracker(Plugin):
         """
         source_str = yield from plugins.mem.read_str(source)
         target_str = yield from plugins.mem.read_str(target)
+        if target_str and normpath(target_str) in self.skip_mounts:
+            return  # pre_mount handled it; this hook runs for skipped calls too
         fs_type_str = yield from plugins.mem.read_str(fs_type)
         results = {
             "source": source_str,
@@ -132,20 +244,26 @@ class MountTracker(Plugin):
         }
 
         retval = syscall.retval
-        self.log_mount(retval, results)
+        fake = False
         if retval == -16:  # EBUSY
             # Already mounted - we could perhaps use this info to drop the mount from our init script?
             # Just pretend it was a success
-            syscall.retval = 0
+            fake = True
 
         elif retval < 0:
             if results["target"] in self.fake_mounts:
                 self.logger.debug(f"Fake mount: {results['target']}")
-                syscall.retval = 0
+                fake = True
 
-        if self.all_succeed:
+        if self.all_succeed and retval < 0:
             # Always pretend it was a success?
+            fake = True
+
+        self.log_mount(retval, results, "faked" if fake else "real")
+        if fake:
             syscall.retval = 0
+        elif retval == 0:
+            self.check_hidden(results, flags)
 
     def find_mount(self, event: dict) -> None:
         """
@@ -170,9 +288,9 @@ class MountTracker(Plugin):
                     "target": argv[4],
                     "fs_type": argv[2],
                 }
-                self.log_mount(-1, results)
+                self.log_mount(-1, results, "exec")
 
-    def log_mount(self, retval: int, results: dict) -> None:
+    def log_mount(self, retval: int, results: dict, result: str) -> None:
         """
         Logs a mount attempt to the output CSV file if not already logged.
 
@@ -182,6 +300,8 @@ class MountTracker(Plugin):
             Return value of the mount syscall or -1 for exec events.
         results : dict
             Dictionary with keys 'source', 'target', 'fs_type'.
+        result : str
+            What the firmware saw: 'real', 'faked', 'skipped' or 'exec'.
 
         Returns
         -------
@@ -191,9 +311,9 @@ class MountTracker(Plugin):
         tgt = results["target"]
         fs = results["fs_type"]
 
-        if (src, tgt, fs) not in self.mounts:
-            self.mounts.add((src, tgt, fs))
-            with open(pjoin(self.outdir, mount_log), "a") as f:
-                f.write(f"{src},{tgt},{fs},{retval}\n")
+        if (src, tgt, fs, result) not in self.mounts:
+            self.mounts.add((src, tgt, fs, result))
+            with open(pjoin(self.outdir, mount_log), "a", newline="") as f:
+                csv.writer(f, lineterminator="\n").writerow([src, tgt, fs, retval, result])
             self.logger.debug(
-                f"Mount returns {retval} for: mount -t {fs} {src} {tgt}")
+                f"Mount returns {retval} ({result}) for: mount -t {fs} {src} {tgt}")
