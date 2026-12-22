@@ -1,0 +1,43 @@
+# interfaces.yaml in the results says who provides each guest interface. The
+# test runs early, so it also shows that the report is updated: rptk0 does not
+# exist until the script creates it.
+plugins:
+  verifier:
+    conditions:
+      interfaces_report_guest:
+        type: file_contains
+        file: console.log
+        string: "/tests/interfaces_report.sh PASS"
+      interfaces_report:
+        type: file_contains
+        file: interfaces.yaml
+        strings:
+          - "complete: true"
+          - "- name: lo\n  provider: kernel\n"
+          - "- name: rpt0\n  provider: igloo\n"
+          - "- name: rptk0\n  provider: kernel\n"
+          # dummy0 is listed in netdevs, but the kernel's own device has the name.
+          - "- name: dummy0\n  provider: kernel\n"
+          - "driver: dummy\n  carrier: true\n  configured: true\n  name_taken: true\n"
+
+netdevs:
+  - rpt0
+  - dummy0
+
+static_files:
+  /tests/interfaces_report.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      bb=/igloo/utils/busybox
+      up() { [ $(( $($bb cat /sys/class/net/$1/flags) & 1 )) -eq 1 ]; }
+      up rpt0 || { echo "Penguin did not bring up its own rpt0"; exit 1; }
+      # Not Penguin's device, so Penguin leaves it as the kernel made it.
+      up dummy0 && { echo "Penguin brought up the kernel's dummy0"; exit 1; }
+      $bb ip link add rptk0 type dummy || { echo "cannot create rptk0"; exit 1; }
+      for d in /sys/class/net/*; do
+        drv=$($bb readlink $d/device/driver)
+        echo "RPT ${d##*/} $($bb cat $d/ifindex) $($bb cat $d/address) flags=$($bb cat $d/flags) carrier=$($bb cat $d/carrier 2>/dev/null) driver=${drv##*/}"
+      done
+      exit 0

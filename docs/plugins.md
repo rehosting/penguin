@@ -120,6 +120,48 @@ the igloobase settings op never query the plugin, so it does nothing there.
 Track network interfaces referenced in executed commands. Results are
 reported in `iface.log`.
 
+### Which interfaces the guest has (`interfaces.yaml`)
+Listing a name in `netdevs` does not guarantee that Penguin provides it. QEMU's
+NIC or a kernel driver can take the name before Penguin's module loads.
+`interfaces.yaml` in the results shows what the guest has:
+
+```yaml
+complete: true
+interfaces:
+- name: eth0
+  provider: qemu
+  ifindex: 3
+  mac: 52:54:00:12:34:56
+  driver: virtio_net
+  carrier: true
+  configured: true
+  name_taken: true
+configured_but_absent: []
+```
+
+- `provider`:
+  - `qemu`: a NIC that QEMU emulates.
+  - `igloo`: a device Penguin created.
+  - `kernel`: anything else, such as loopback, tunnels, a simulated Wi-Fi
+    radio, or a bridge the firmware made.
+  - `unknown`: Penguin could not read enough of the guest's memory to tell.
+- `driver`: the driver's name, or the link type for a software device. `null`
+  if it has neither.
+- `mac`: `null` for devices without an Ethernet address.
+- `carrier`: the kernel's link flag, also for an interface that is down.
+- `configured`: the name is listed in `netdevs`.
+- `name_taken`: the name is listed in `netdevs`, but the device is not
+  Penguin's. Penguin leaves such a device alone: it does not bring it up or run
+  a plugin's `setup()` on it.
+- `configured_but_absent`: names in `netdevs` that no interface has.
+- `complete`: `false` if Penguin could not read the whole list.
+
+The file is written before the firmware's init starts, and again when an
+interface is added or renamed. It is not written at shutdown, so a run that
+crashes still has it. A later change to `carrier` or `mac`, or a deleted
+interface, shows up only at the next update. Only the initial network namespace
+is covered.
+
 ## KernelVersion
 Change output of uname syscall.
 Config Options:

@@ -28,8 +28,12 @@ static_files:
 
       $bb ip a
 
+      # On 6.13 the kernel's simulated radio already has the name wlan0, and
+      # Penguin leaves that device as it is. So check only that wlan0 exists.
+      $bb ip link show dev wlan0 || { echo "Expected interface wlan0 not found"; exit 1; }
+
       # 1. Check that all expected interfaces exist and are UP
-      for dev in nd0 nd1 end4 wlan0 sample0 sample1 sample2; do
+      for dev in nd0 nd1 end4 sample0 sample1 sample2; do
         link_info=$($bb ip link show dev $dev)
         if [ -z "$link_info" ]; then
           echo "Expected interface $dev not found"

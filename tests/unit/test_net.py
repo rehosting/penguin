@@ -186,3 +186,256 @@ def test_names_that_look_like_but_are_not_runtime_families(igloo_ko_isf):
     for iface in ("wlan0", "brine0", "bonjour0", "vlanish"):
         assert p._is_runtime_created_iface(iface) is False, iface
         assert _auto_registers(igloo_ko_isf, iface) is True
+
+
+# --- a small guest: net_devices laid out with the driver's real types ------- #
+class _Guest:
+    """Kernel memory holding a net_device list, and the ``plugins.mem`` reads
+    net.py makes of it. ``broken`` addresses fail to read."""
+    INIT_NET = 0xC0800000
+
+    def __init__(self, isf):
+        from dwarffi.dffi import DFFI
+        self.ffi = DFFI([isf])
+        self.mem, self.devs, self.broken = {}, {}, set()
+        self._next = 0xC0001000
+
+    def alloc(self, data):
+        addr, self._next = self._next, self._next + 0x4000
+        self.mem[addr] = data
+        return addr
+
+    def struct(self, type_, **fields):
+        buf = bytearray(self.ffi.sizeof(type_))
+        obj = self.ffi.from_buffer(type_, buf)
+        for k, v in fields.items():
+            setattr(obj, k, v)
+        return self.alloc(buf)
+
+    def string(self, text):
+        return self.alloc(bytearray(text.encode() + b"\0"))
+
+    def add(self, name, kind=None, bus=None, driver=None, igloo=False, mac="52:54:00:12:34:56",
+            nocarrier=False):
+        dev = self.struct("net_device", name=name.encode(), ifindex=len(self.devs) + 1,
+                          addr_len=6, state=0b111 if nocarrier else 0b011,
+                          dev_addr=self.alloc(bytearray.fromhex(mac.replace(":", ""))))
+        obj = self.ffi.from_buffer("net_device", self.mem[dev])
+        # Everyone else's ops are static; igloonet's sit behind the net_device.
+        obj.netdev_ops = dev + len(self.mem[dev]) + 32 if igloo else 0xC0900000
+        obj.nd_net.net = self.INIT_NET
+        if kind:
+            obj.rtnl_link_ops = self.struct("rtnl_link_ops", kind=self.string(kind))
+        if driver:
+            obj.dev.parent = self.struct(
+                "device",
+                driver=self.struct("device_driver", name=self.string(driver)),
+                bus=self.struct("bus_type", name=self.string(bus)) if bus else 0)
+        self.devs[name] = dev
+        self._link()
+        return dev
+
+    def _link(self):
+        link = self.ffi.get_type("net_device").fields["dev_list"].offset
+        head = self.INIT_NET + self.ffi.get_type("net").fields["dev_base_head"].offset
+        nodes = [head] + [d + link for d in self.devs.values()]
+        buf = bytearray(self.ffi.sizeof("list_head"))
+        self.ffi.from_buffer("list_head", buf).next = nodes[1]
+        self.mem[head] = buf
+        for dev, nxt in zip(self.devs.values(), nodes[2:] + [head]):
+            self.ffi.from_buffer("net_device", self.mem[dev]).dev_list.next = nxt
+
+    # plugins.mem
+    def read_bytes(self, addr, size, required=False):
+        yield from ()
+        data = self.mem.get(addr)
+        return None if data is None or addr in self.broken else bytes(data[:size])
+
+    def read_str(self, addr, required=False):
+        yield from ()
+        data = self.mem.get(addr)
+        return None if data is None or addr in self.broken else data.split(b"\0")[0].decode()
+
+
+def _load_guest(isf, guest, conf=None, outdir=None):
+    from unittest.mock import MagicMock
+    p = load_pyplugin(NET, real_isf=isf, args={"conf": conf or {}}, outdir=outdir,
+                      doubles={"mem": guest}).plugin
+    p.logger = MagicMock()
+    return p
+
+
+def _drive(p, guest, gen, registered=0):
+    """Run a handler against ``guest``: REGISTER answers ``registered``, LOOKUP
+    searches the guest. Returns the names it set UP or DOWN."""
+    hop = type(p)._register_netdevs.__globals__["hop"]
+    touched, answer = [], None
+    try:
+        while True:
+            cmd = gen.send(answer)
+            name = cmd.data.rstrip(b"\0").decode()
+            if cmd.op == hop.HYPER_OP_REGISTER_NETDEV:
+                answer = registered
+            elif cmd.op == hop.HYPER_OP_LOOKUP_NETDEV:
+                answer = guest.devs.get(name, 0)
+            else:
+                assert cmd.op == hop.HYPER_OP_SET_NETDEV_STATE
+                touched.append(name)
+                answer = 1
+    except StopIteration:
+        return touched
+
+
+# --- a configured name the guest already uses ------------------------------- #
+def _register(isf, name, conf=None, guest=None, registered=0, exist_ok=False, backing=None):
+    """Drive one registration in a guest where QEMU's NIC (or ``guest``) holds
+    the name. Returns (plugin, warnings, names set UP)."""
+    if guest is None:
+        guest = _Guest(isf)
+        guest.add("lo")
+        guest.add(name, bus="virtio", driver="virtio_net")
+    p = _load_guest(isf, guest, conf)
+    p.register_netdev(name, backing, exist_ok=exist_ok)
+    touched = _drive(p, guest, p._register_netdevs([name]), registered)
+    return p, [c.args[0] for c in p.logger.warning.call_args_list], touched
+
+
+def test_name_taken_by_default_nic_warns_with_the_fix(igloo_ko_isf):
+    p, warnings, _ = _register(igloo_ko_isf, "eth0")
+    assert len(warnings) == 1
+    assert "'eth0'" in warnings[0] and "-nic none" in warnings[0]
+    assert "eth0" not in p._netdev_structs
+
+
+@pytest.mark.parametrize("conf, culprit", [
+    ({"core": {"network": True}}, "core.network"),
+    ({"network": {"external": {"mac": "52:54:00:12:34:56"}}}, "network.external"),
+    ({"core": {"extra_qemu_args": "-netdev socket,id=a -device virtio-net-pci,netdev=a"}},
+     "core.extra_qemu_args"),
+])
+def test_name_taken_by_a_configured_nic_names_the_option(igloo_ko_isf, conf, culprit):
+    # "-nic none" removes only the default NIC, so it is no help here.
+    _, warnings, _ = _register(igloo_ko_isf, "eth0", conf)
+    assert len(warnings) == 1
+    assert culprit in warnings[0] and "-nic none" not in warnings[0]
+
+
+def test_other_taken_name_does_not_blame_qemu(igloo_ko_isf):
+    _, warnings, _ = _register(igloo_ko_isf, "wlan0")
+    assert len(warnings) == 1 and "QEMU" not in warnings[0]
+
+
+def test_registration_failure_without_a_name_clash(igloo_ko_isf):
+    _, warnings, _ = _register(igloo_ko_isf, "eth0", guest=_Guest(igloo_ko_isf))
+    assert warnings == ["Failed to register netdev 'eth0' (kernel returned 0)"]
+
+
+def test_exist_ok_and_success_do_not_warn(igloo_ko_isf):
+    _, warnings, _ = _register(igloo_ko_isf, "eth0", exist_ok=True)
+    assert warnings == []
+    p, warnings, touched = _register(igloo_ko_isf, "eth0", registered=0xc0002000)
+    assert warnings == [] and p._netdev_structs["eth0"] == 0xc0002000
+    assert touched == ["eth0"]
+
+
+def _backing():
+    class Backing:
+        ran = []
+
+        def __init__(self, name):
+            pass
+
+        def setup(self, netdev):
+            self.ran.append(self.name)
+    return Backing
+
+
+@pytest.mark.parametrize("exist_ok", [False, True])
+def test_another_drivers_device_is_left_alone(igloo_ko_isf, exist_ok):
+    backing = _backing()
+    p, warnings, touched = _register(igloo_ko_isf, "eth0", exist_ok=exist_ok, backing=backing)
+    assert touched == [] and backing.ran == [] and len(warnings) == 1
+    assert "eth0" not in p._netdev_structs
+
+
+@pytest.mark.parametrize("marks", [{"igloo": True}, {"kind": "igloonet"}])
+def test_exist_ok_still_sets_up_an_igloonet_device(igloo_ko_isf, marks):
+    guest = _Guest(igloo_ko_isf)
+    guest.add("lo")
+    dev = guest.add("ra0", **marks)
+    p, warnings, touched = _register(igloo_ko_isf, "ra0", guest=guest, exist_ok=True)
+    assert p._netdev_structs["ra0"] == dev and warnings == [] and touched == []
+
+
+def test_registering_our_own_device_twice_is_not_a_taken_name(igloo_ko_isf):
+    guest = _Guest(igloo_ko_isf)
+    guest.add("lo")
+    guest.add("eth0", igloo=True)
+    _, warnings, touched = _register(igloo_ko_isf, "eth0", guest=guest)
+    assert warnings == [] and touched == []
+
+
+# --- interfaces.yaml -------------------------------------------------------- #
+def _report(isf, guest, tmp_path, netdevs=()):
+    import yaml
+    p = _load_guest(isf, guest, {"netdevs": list(netdevs)}, tmp_path)
+    assert _drive(p, guest, p._interfaces_report_handler()) == []
+    path = tmp_path / "interfaces.yaml"
+    return p, yaml.safe_load(path.read_text()) if path.exists() else None
+
+
+def test_report_says_who_provides_each_interface(igloo_ko_isf, tmp_path):
+    guest = _Guest(igloo_ko_isf)
+    guest.add("lo", mac="00:00:00:00:00:00")
+    guest.add("dummy0", kind="dummy")
+    guest.add("eth0", bus="virtio", driver="virtio_net")
+    guest.add("eth1", igloo=True, nocarrier=True)
+    guest.add("wlan0", driver="mac80211_hwsim")   # a device on no bus
+    _, report = _report(igloo_ko_isf, guest, tmp_path, ["eth0", "eth1", "wlan0", "gone0"])
+    assert report["complete"] is True and report["configured_but_absent"] == ["gone0"]
+    rows = {i["name"]: i for i in report["interfaces"]}
+    assert rows["eth0"] == {
+        "name": "eth0", "provider": "qemu", "ifindex": 3, "mac": "52:54:00:12:34:56",
+        "driver": "virtio_net", "carrier": True, "configured": True, "name_taken": True}
+    got = {n: (r["provider"], r["driver"], r["configured"], r["name_taken"]) for n, r in rows.items()}
+    assert got == {
+        "lo": ("kernel", None, False, False),
+        "dummy0": ("kernel", "dummy", False, False),
+        "eth0": ("qemu", "virtio_net", True, True),
+        "eth1": ("igloo", "igloonet", True, False),
+        "wlan0": ("kernel", "mac80211_hwsim", True, True),
+    }
+    assert rows["eth1"]["carrier"] is False
+
+
+def test_report_marks_what_it_could_not_read(igloo_ko_isf, tmp_path):
+    guest = _Guest(igloo_ko_isf)
+    guest.add("lo")
+    dev = guest.add("eth0", bus="virtio", driver="virtio_net")
+    guest.broken.add(guest.ffi.from_buffer("net_device", guest.mem[dev]).dev.parent.address)
+    last = guest.add("eth1")
+    guest.broken.add(last)
+    _, report = _report(igloo_ko_isf, guest, tmp_path, ["eth0"])
+    assert report["complete"] is False
+    assert [(i["name"], i["provider"], i["name_taken"]) for i in report["interfaces"]] == [
+        ("lo", "kernel", False), ("eth0", "unknown", False)]
+
+
+def test_report_failure_never_raises_and_warns_once(igloo_ko_isf, tmp_path):
+    guest = _Guest(igloo_ko_isf)          # not even lo
+    p, report = _report(igloo_ko_isf, guest, tmp_path)
+    _drive(p, guest, p._interfaces_report_handler())
+    assert report is None and p.logger.warning.call_count == 1
+    guest.add("lo")
+    p, report = _report(igloo_ko_isf, guest, tmp_path / "missing_dir")
+    assert report is None and p.logger.warning.call_count == 1
+
+
+def test_report_is_scheduled_at_load_and_after_registrations(igloo_ko_isf):
+    lp = _load(igloo_ko_isf, netdevs=["eth0"])
+    queued = ("plugins.portal.queue_interrupt", ("interfaces_report",), {})
+    assert lp.calls.count(queued) == 1
+    assert ("plugins.portal.subscribe_netdev_events", ("interfaces_report",), {}) in lp.calls
+    lp.plugin._register_netdevs = lambda names: iter(())
+    list(lp.plugin._netdevs_interrupt_handler())
+    assert lp.calls.count(queued) == 2
