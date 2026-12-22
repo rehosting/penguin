@@ -1056,7 +1056,8 @@ def run_config(
         args += ["-loadvm", snapshot_boot_from]
 
     nics = plan_nics(conf, q_config["arch"], _project_name(proj_dir))
-    for netdev_id, mac in nics.macs.items():
+    # A restored guest keeps the MACs it was saved with.
+    for netdev_id, mac in nics.macs.items() if not snapshot_boot_from else ():
         logger.info("Guest NIC '%s' has MAC %s", netdev_id, mac)
     for warning in nics.warnings:
         logger.warning(warning)
