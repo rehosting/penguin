@@ -228,8 +228,8 @@ device attached to that network gets matching QEMU args injected via
 `core.extra_qemu_args`:
 
 ```
--netdev socket,id=compose.0.eth0,mcast=230.0.0.1:<port>
--device virtio-net-pci,netdev=compose.0.eth0,mac=<mac>
+-netdev socket,id=compose.0,mcast=230.0.0.1:<port>
+-device virtio-net-pci,netdev=compose.0,id=compose.0.eth0,mac=<mac>
 ```
 
 All QEMU processes that join the same `mcast=<group>:<port>` share one L2

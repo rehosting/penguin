@@ -167,10 +167,26 @@ class TestBuildComposePatch(unittest.TestCase):
         device = self._make_device(mac="52:54:00:aa:01:01")
         patch = _build_compose_patch(device, self._make_networks(), "/compose.yaml")
         args = patch["core"]["extra_qemu_args"]
-        self.assertIn("-netdev socket,id=compose.0.eth0,", args)
+        self.assertIn("-netdev socket,id=compose.0,", args)
+        self.assertIn(" -device virtio-net-pci,netdev=compose.0,id=compose.0.eth0,mac=", args)
         self.assertIn(f"mcast={MCAST_GROUP}:{MCAST_BASE_PORT}", args)
         self.assertIn("-device virtio-net-pci", args)
         self.assertIn("52:54:00:aa:01:01", args)
+
+    def test_a_capture_option_names_an_existing_netdev(self):
+        # A project's own core.extra_qemu_args can refer to compose's netdevs.
+        import re
+        import shlex
+        from penguin.guest_nics import plan_nics
+        capture = "-object filter-dump,id=x,netdev=compose.0,file=/tmp/x.pcap"
+        patch = _build_compose_patch(self._make_device(), self._make_networks(), "/compose.yaml")
+        args = f"{capture} {patch['core']['extra_qemu_args']}"
+        plan = plan_nics({"core": {"extra_qemu_args": args}}, "mips", "p")
+        self.assertEqual(plan.extra_args[:2], shlex.split(capture))
+        netdevs = re.findall(r"-netdev socket,id=([^,]+)", " ".join(plan.extra_args))
+        self.assertEqual(netdevs, ["compose.0"])
+        # The NIC still gets its name.
+        self.assertEqual([(i.name, i.nic) for i in plan.interfaces], [("eth0", "compose.0.eth0")])
 
     def test_auto_mac_when_none(self):
         device = self._make_device()

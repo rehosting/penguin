@@ -68,7 +68,7 @@ def test_compose_names_its_nics():
     # compose's NIC is second, after core.network's.
     assert final_names([CORE, lan], netdevs=["eth0", "eth1"]) == {"eth0": M[2], "eth1": M[0]}
     assert final_names([CORE, lan], {"wan0": QEMU, "eth0": QEMU}) == {"wan0": M[0], "eth0": M[2]}
-    # The firmware creates br0 itself; older ids have no name.
+    # The firmware creates br0 itself; a NIC without a device id has no name.
     for nic in ("compose.0.br0", "compose.0.eth0.5", "compose.0"):
         assert final_names([(nic, M[2])]) == {"eth0": M[2]}
 
@@ -87,8 +87,8 @@ def test_contradictions_are_errors(nics, interfaces, message):
 
 def test_every_source_is_in_the_table():
     extra = ("-netdev user,id=a -device virtio-net-pci,netdev=a,mac=02:00:00:00:00:0A -nic user "
-             "-netdev socket,id=compose.0.lan0,mcast=230.0.0.1:4000 "
-             "-device virtio-net-pci,netdev=compose.0.lan0,mac=02:00:00:00:00:0b")
+             "-netdev socket,id=compose.0,mcast=230.0.0.1:4000 "
+             "-device virtio-net-pci,netdev=compose.0,id=compose.0.lan0,mac=02:00:00:00:00:0b")
     conf = {"core": {"network": True, "extra_qemu_args": extra}, "network": {"external": {}},
             "netdevs": ["wlan0"], "interfaces": {"wan0": QEMU, "eth5": IGLOO}}
     plan = plan_nics(conf, "x86_64", "p")
@@ -101,6 +101,14 @@ def test_every_source_is_in_the_table():
         ("igloo", "eth5", None, None), ("igloo", "wlan0", None, None)]
     default = plan_nics({"core": {}}, "aarch64", "p").interfaces
     assert [(i.provider, i.name, i.nic) for i in default] == [("qemu", None, "user.0")]
+
+
+def test_composes_interface_names_are_in_the_fingerprint():
+    def fingerprint(name, port=4000):
+        extra = (f"-netdev socket,id=compose.0,mcast=230.0.0.1:{port} "
+                 f"-device virtio-net-pci,netdev=compose.0,id=compose.0.{name},mac={M[0]}")
+        return plan_nics({"core": {"extra_qemu_args": extra}}, "mips", "p").fingerprint
+    assert fingerprint("eth0") == fingerprint("eth0", 4001) != fingerprint("lan0")
 
 
 def test_only_configured_names_change_the_fingerprint():

@@ -37,7 +37,8 @@ DEFAULT_NIC_ARCHES = ("arm", "aarch64", "loongarch64")
 # once there is any ``-netdev``.
 MALTA_FREE_SLOTS = (0x0b, 0x0c)
 
-# compose names its NICs "compose.<n>.<interface>" (compose.py).
+# compose gives its NICs the device id "compose.<n>.<interface>" (compose.py).
+# Their netdev is "compose.<n>", which options such as filter-dump refer to.
 COMPOSE_NIC = re.compile(r"compose\.\d+\.(.+)")
 
 # Interfaces that userspace creates at runtime: bridges, bonds and VLANs
@@ -140,6 +141,7 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
     # What core.extra_qemu_args says about NICs.
     qemu_default = True         # would QEMU still add its default NIC?
     extra_nics = []             # [(netdev id, MAC)], None if not given
+    labels = []                 # what the interface table calls each of them
     used_slots = set()
     compose = []                # indexes in extra_args of compose's NICs
     seen = []                   # for the fingerprint: all but the host side
@@ -173,7 +175,10 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
             used_slots.add(MALTA_FREE_SLOTS[0])
             mac = props.get("mac") or props.get("macaddr")
             seen.append([opt, *(f"{k}={props[k]}" for k in ("model", "mac", "macaddr", "addr") if k in props)])
-        extra_nics.append((props.get("netdev") or props.get("id"), normalize_mac(mac) if mac else None))
+        nic_id = props.get("netdev") or props.get("id")
+        labels.append(props["id"] if COMPOSE_NIC.fullmatch(props.get("id", ""))
+                      else nic_id or f"core.extra_qemu_args NIC {len(extra_nics)}")
+        extra_nics.append((nic_id, normalize_mac(mac) if mac else None))
 
     # The configured MACs are fixed, so ours have to avoid them.
     used = [mac for _, mac in extra_nics if mac]
@@ -228,8 +233,7 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
     # QEMU's own choice of MAC, for the NICs that have none configured.
     chosen = iter(used[len([m for _, m in extra_nics if m]):])
     nics = [("user.0", macs["user.0"])] if "user.0" in macs else []
-    nics += [(nic_id or f"core.extra_qemu_args NIC {i}", mac or next(chosen))
-             for i, (nic_id, mac) in enumerate(extra_nics)]
+    nics += [(label, mac or next(chosen)) for label, (_, mac) in zip(labels, extra_nics)]
     nics += [("ext", macs["ext"])] if "ext" in macs else []
     interfaces = plan_interfaces(conf, nics)
 
