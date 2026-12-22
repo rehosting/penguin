@@ -145,6 +145,7 @@ def test_first_save_under_another_tag_keeps_the_configured_one(qcows):
     assert snapshots.snapshot_files(str(qcows)) == {"warm": ["warm"], "early": ["early"]}
     _save(disk, "warm")
     assert snapshots.snapshot_files(str(qcows)) == {"early": ["early", "warm"]}
+    assert snapshots.find(str(qcows), "warm") == "early"
 
 
 def test_failed_resave_in_a_saved_file_keeps_the_old_snapshot(qcows):
@@ -196,6 +197,18 @@ def test_files_of_killed_runs_are_removed_and_live_ones_kept(qcows):
     third = _new(qcows)
     assert not os.path.exists(dead.path)
     assert os.path.exists(live.path) and os.path.exists(third.path)
+
+
+def test_find_names_the_tags_there_are(qcows):
+    with pytest.raises(SnapshotError, match="no snapshots at all"):
+        snapshots.find(str(qcows), "boot")
+    disk = _new(qcows)
+    _save(disk, "early")
+    _save(disk, "late")
+    (qcows / "snapshot_broken.qcow2").write_text("not an image")
+    assert snapshots.find(str(qcows), "late") == "early"
+    with pytest.raises(SnapshotError, match="Available: early, late"):
+        snapshots.find(str(qcows), "boot")
 
 
 @pytest.mark.parametrize("tag", ["", "../x", "a/b", "-S", ".x", "a\nb", "x" * 201])
@@ -261,7 +274,7 @@ def test_plugin_reports_a_save_only_once_it_is_done(qcows, tmp_path):
     assert not lp.plugin.request_save("other", when="now")   # one at a time
     lp.plugin.panda.pump()
     assert (out / "snapshot.yaml").exists() and "on_snapshot" in _events(lp)
-    assert snapshots.snapshot_files(str(qcows)) == {"warm": ["warm"]}
+    assert snapshots.find(str(qcows), "warm") == "warm"
     assert lp.plugin.wait(0) is None and lp.plugin.panda.ended
     lp.plugin.uninit()
     assert not (out / snapshots.FAILED_FILE).exists()

@@ -744,23 +744,27 @@ def run_config(
     snap_cfg = conf["core"].get("snapshot") or {}
     boot_from = snap_cfg.get("boot_from")
     ignore_saved = bool(os.environ.get("PENGUIN_SNAPSHOT_IGNORE_SAVED_CONFIG"))
+    snap_file = None
+    if boot_from:
+        # The file that holds the tag. Usually named after it, but further tags
+        # saved in one run share the first one's file. Raises if there is none.
+        snap_file = snapshots.find(qcow_dir, boot_from)
+        snap_cfg["tag"] = snap_file
     if boot_from and not ignore_saved:
-        snap_tag = snap_cfg.get("tag", "boot")
-        saved_cfg_path = os.path.join(proj_dir, "qcows",
-                                      f"snapshot_{snap_tag}.config.yaml")
+        saved_cfg_path = snapshots.snapshot_path(qcow_dir, snap_file, ".config.yaml")
         if os.path.isfile(saved_cfg_path):
             with open(saved_cfg_path) as f:
                 saved_conf = yaml.load(f, Loader=CoreLoader)
             # Carry the restore intent onto the saved config.
             saved_conf.setdefault("core", {}).setdefault("snapshot", {})
             saved_conf["core"]["snapshot"]["boot_from"] = boot_from
-            saved_conf["core"]["snapshot"]["tag"] = snap_tag
+            saved_conf["core"]["snapshot"]["tag"] = snap_file
             conf = saved_conf
             logger.info("Loaded the config this snapshot was saved with (%s); "
                         "pass --ignore-saved-config to override", saved_cfg_path)
         else:
             logger.warning("Snapshot '%s' has no saved config (%s); restoring "
-                           "with the provided config", snap_tag, saved_cfg_path)
+                           "with the provided config", boot_from, saved_cfg_path)
     elif boot_from and ignore_saved:
         logger.info("--ignore-saved-config: restoring with the provided config "
                     "rather than the snapshot's saved config")
@@ -943,15 +947,9 @@ def run_config(
         # A snapshot freezes guest state produced by the boot-frozen inputs; a
         # restore is only coherent if those inputs still match.
         fingerprint = boot_fingerprint(proj_dir, conf)
-        snap_tag = snap_cfg.get("tag", "boot")
         if snapshot_boot_from:
-            snapshot_disk = snapshots.SnapshotDisk.open(qcow_dir, snap_tag)
-            if not os.path.isfile(snapshot_disk.path):
-                raise ValueError(
-                    f"snapshot.boot_from='{snapshot_boot_from}' requested but "
-                    f"overlay {snapshot_disk.path} does not exist; run with "
-                    f"snapshot.save_at set first to create it")
-            meta_path = snapshots.snapshot_path(qcow_dir, snap_tag, ".meta.json")
+            snapshot_disk = snapshots.SnapshotDisk.open(qcow_dir, snap_file)
+            meta_path = snapshots.snapshot_path(qcow_dir, snap_file, ".meta.json")
             saved_fp = None
             if os.path.isfile(meta_path):
                 with open(meta_path) as f:
@@ -980,6 +978,7 @@ def run_config(
             # it (see the boot_from handling above). Rendered like dump_config
             # (octal modes, hex addresses), read back with CoreLoader; already
             # validated, so we don't re-validate here.
+            snap_tag = snap_cfg.get("tag", "boot")
             snapshots.check_tag(snap_tag)
             snapshot_disk = snapshots.SnapshotDisk.create(
                 qcow_dir, config_image, {"tag": snap_tag, "fingerprint": fingerprint},
