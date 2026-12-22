@@ -1,8 +1,7 @@
 """Regression coverage for the dual-ABI lib_inject preload wiring.
 
-Both writers of ``/etc/ld.so.preload`` (``penguin.penguin_prep`` and the
-``interventions.nvram2`` intervention) must write the **bare soname**
-``lib_inject.so`` rather than the absolute ``/igloo/dylibs/lib_inject.so``
+``penguin.penguin_prep`` must write the **bare soname** ``lib_inject.so`` to
+``/etc/ld.so.preload`` rather than the absolute ``/igloo/dylibs/lib_inject.so``
 path.  The absolute path is symlinked to the *default* ABI, so on a mixed
 32/64-bit target (e.g. an aarch64 platform that also runs 32-bit ARM daemons)
 it pins the 64-bit class -- 32-bit processes then hit ``wrong ELF class
@@ -15,11 +14,9 @@ symlinks placed next to each ``libc.so``, matching the env
 per ABI (impossible host-side without the toolchain image), so we stub the
 per-ABI builder and exercise only the static-file wiring.
 """
-import importlib
 from pathlib import Path
 
-import pytest
-
+from penguin import penguin_prep
 from penguin.testing import load_module
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -34,31 +31,17 @@ def _base_conf():
     return {"core": {"arch": MULTI_ABI_ARCH}, "static_files": {}}
 
 
-def _penguin_prep(monkeypatch):
-    mod = importlib.import_module("penguin.penguin_prep")
-    # Skip the clang build; we only care about the static-file wiring.
-    monkeypatch.setattr(mod, "add_lib_inject_for_abi", lambda *a, **k: None)
-    return mod, lambda conf: mod.add_lib_inject_all_abis(conf)
-
-
-def _nvram2(monkeypatch):
-    # nvram2's Plugin class body resolves `plugins.<name>` at import, so it
-    # can't be plain-imported; load it through the pyplugin harness (null
-    # plugins bound) and stub the per-ABI clang build.
+def test_nvram2_uses_penguin_prep():
+    """The plugin must not grow its own copy of the lib_inject setup again."""
     mod, _mgr = load_module(str(NVRAM2))
-    monkeypatch.setattr(mod, "add_lib_inject_for_abi", lambda *a, **k: None)
-    return mod, lambda conf: mod.add_lib_inject_all_abis(conf, cache_dir=None)
+    assert mod.prep_config is penguin_prep.prep_config
 
 
-WRITERS = {"penguin_prep": _penguin_prep, "nvram2": _nvram2}
-
-
-@pytest.mark.parametrize("writer", WRITERS.values(), ids=WRITERS.keys())
-def test_ld_so_preload_is_bare_soname(monkeypatch, writer):
-    _mod, call = writer(monkeypatch)
-
+def test_ld_so_preload_is_bare_soname(monkeypatch):
+    # Skip the clang build; we only care about the static-file wiring.
+    monkeypatch.setattr(penguin_prep, "add_lib_inject_for_abi", lambda *a, **k: None)
     conf = _base_conf()
-    call(conf)
+    penguin_prep.add_lib_inject_all_abis(conf, cache_dir=None)
 
     preload = conf["static_files"]["/etc/ld.so.preload"]
     assert preload["contents"] == "lib_inject.so\n", (

@@ -49,13 +49,9 @@ FAKE_SO = b"\x7fELF fake shared object"
 
 @pytest.fixture
 def nvram2(tmp_path):
-    """nvram2's module namespace, via the pyplugin harness.
-
-    The harness execs plugin modules under a synthetic name and does not put
-    them in sys.modules, so reach the module globals through the class.
-    """
+    """The namespace of the lib_inject build the nvram2 plugin calls."""
     lp = load_pyplugin(str(NVRAM2), outdir=tmp_path, call_init=False)
-    return type(lp.plugin).__init__.__globals__
+    return type(lp.plugin).__init__.__globals__["prep_config"].__globals__
 
 
 def _project(tmp_path, dropin_source=None):
@@ -92,7 +88,7 @@ def _build(nvram2, proj, tmp_path, trace=b"", trace_stream="stdout", stubs=None)
 
     log = tmp_path / "lib_inject_build.log"
     abi = list(arch_abi_info(ARCH)["abis"])[0]
-    # nvram2 holds the shared subprocess module, so patching it there is enough.
+    # The build uses the shared subprocess module, so patching it there is enough.
     with patch("subprocess.run", fake_run):
         nvram2["add_lib_inject_for_abi"](
             config, abi, str(tmp_path / "cache"),

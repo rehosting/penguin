@@ -105,8 +105,8 @@ let
   # Slim runtime toolchain. Referencing clang-unwrapped/lld directly drags
   # ~1.7 GiB into the image closure (clang-lib + llvm-lib are mostly static
   # .a archives; the wrapped clang additionally pulls the full host gcc), but
-  # the four clang-20 call sites (dropin_compile.py, penguin_prep.py,
-  # nvram2.py, kffi.py) only need the driver, ld.lld, the two shared libs
+  # the three clang-20 call sites (dropin_compile.py, penguin_prep.py,
+  # kffi.py) only need the driver, ld.lld, the two shared libs
   # they link, and the builtin-header resource dir (~300 MiB). Copy exactly
   # those and patchelf the RUNPATHs -- a copy alone is not enough, since the
   # embedded RUNPATH strings would still be scanned as closure references to
