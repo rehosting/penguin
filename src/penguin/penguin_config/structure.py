@@ -832,7 +832,7 @@ Read = _union(
             title="Read from a host file",
             description=(
                 "'filename' is relative to the project directory unless it is absolute."
-                " A file that can't be read looks empty to the guest."
+                " A file that can't be read looks empty to the guest. A /sys node serves at most 4095 bytes."
             ),
             fields=(("filename", str, Field(title="Path to host file")),),
         ),
@@ -894,6 +894,7 @@ Write = _union(
             description=(
                 "'filename' is relative to the project directory unless it is absolute."
                 " Writes land at the guest's file position, or at the end if it opened the node with O_APPEND."
+                " Every write to a /sys node is appended. The host file is never truncated."
             ),
             fields=(("filename", str, Field(title="Path to host file")),),
         ),
