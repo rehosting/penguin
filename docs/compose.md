@@ -116,12 +116,17 @@ Field notes:
   the firmware starts. If another QEMU NIC would have the name (for example
   the `core.network` one), that NIC moves to a free name. Names of interfaces
   that firmware creates itself (`br0`, `bond0`, `vlan1`, `eth0.100`) are left
-  to the firmware.
-- **`ip`** — if set, compose writes `ip link set <iface> up; ip addr add
-  <ip> dev <iface>` into `/igloo/init.d/zz_compose_net` so traffic flows
-  at boot.
+  to the firmware. The order in which a device lists its networks does not
+  matter, and the firmware may rename the interface later.
+- **`ip`** — if set, `/igloo/init.d/zz_compose_net` brings the interface up
+  and adds this address before the firmware starts. The script finds the
+  interface by its MAC, so the address never goes to one that is not on this
+  network. If no interface has the MAC (the guest kernel has no driver for the
+  NIC, for example), it prints `[IGLOO COMPOSE] ERROR` on the console, and
+  `interfaces.yaml` in the device's results lists the problem.
 - **`mac`** — if omitted, a stable locally-administered MAC is derived
-  from `(compose path, device name, network name)`.
+  from `(compose path, device name, network name)`. `instance.yaml` in the
+  results records the MAC each NIC has.
 - **`config_overrides`** — merged as the final patch layer on top of the
   device project's own `config.yaml` and any `patch_*.yaml` files.
 - **`output.base_dir`** — base directory for numbered runs, resolved
@@ -236,7 +241,7 @@ All QEMU processes that join the same `mcast=<group>:<port>` share one L2
 broadcast domain — ARP, DHCP, and link-local discovery all work because
 QEMU just wraps raw Ethernet frames in UDP. Penguin names the injected NIC
 after `iface`, and the compose-generated `/igloo/init.d/zz_compose_net`
-script brings it up and assigns the static IP. The multicast plumbing is
+script finds it by its MAC, brings it up and assigns the static IP. The multicast plumbing is
 internal to the QEMU processes; the host does not need any privileges or
 network configuration.
 

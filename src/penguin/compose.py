@@ -10,12 +10,15 @@ import hashlib
 import logging
 import os
 import re
+import shlex
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
 import yaml
+
+from .guest_nics import normalize_mac
 
 logger = logging.getLogger("penguin.compose")
 
@@ -38,8 +41,8 @@ class NetworkSpec:
 class DeviceNetAttachment:
     network_name: str
     iface: str
+    mac: str
     ip: str | None = None
-    mac: str | None = None  # None → auto-generated
 
 
 @dataclass
@@ -132,8 +135,9 @@ def load_compose(compose_path: str) -> ComposeConfig:
             net_attachments.append(DeviceNetAttachment(
                 network_name=net_name,
                 iface=iface,
+                mac=(normalize_mac(att_data["mac"]) if att_data.get("mac")
+                     else _generate_mac(compose_path, dev_name, net_name)),
                 ip=att_data.get("ip"),
-                mac=att_data.get("mac"),
             ))
 
         devices[dev_name] = DeviceConfig(
@@ -291,10 +295,42 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return base
 
 
+# Runs in the guest before the firmware. Penguin has given each NIC its name by
+# now (guest_nics.plan_renames), but only the MAC says for certain which network
+# an interface is on: Penguin also creates interfaces that are connected to
+# nothing, and one of them can have the name if the NIC did not come up.
+GUEST_SCRIPT = r"""#!/igloo/utils/sh
+bb=/igloo/utils/busybox
+
+has_mac() {
+  [ "$($bb cat "/sys/class/net/$1/address" 2>/dev/null)" = "$2" ]
+}
+
+# connect NETWORK INTERFACE MAC [ADDRESS]
+connect() {
+  dev=
+  for d in "$2" $($bb ls /sys/class/net); do
+    if has_mac "$d" "$3"; then dev=$d; break; fi
+  done
+  if [ -z "$dev" ]; then
+    echo "[IGLOO COMPOSE] ERROR: this device is not connected to network '$1': no interface has the MAC $3. '$2' was not set up"
+    return
+  fi
+  if [ "$dev" != "$2" ]; then
+    echo "[IGLOO COMPOSE] WARNING: the interface on network '$1' is '$dev', not '$2'"
+  fi
+  if [ -n "$4" ]; then
+    $bb ip link set "$dev" up && $bb ip addr add "$4" dev "$dev" ||
+      echo "[IGLOO COMPOSE] ERROR: could not give '$dev' the address $4"
+  fi
+}
+
+"""
+
+
 def _build_compose_patch(
     device: DeviceConfig,
     networks: dict[str, NetworkSpec],
-    compose_path: str,
 ) -> dict:
     """
     Build the patch dict that injects compose networking into a device's config.
@@ -303,11 +339,10 @@ def _build_compose_patch(
     existing value the project config already has.
     """
     qemu_arg_parts: list[str] = []
-    ip_lines: list[str] = []
+    connect_lines: list[str] = []
 
     for idx, att in enumerate(device.networks):
         net = networks[att.network_name]
-        mac = att.mac or _generate_mac(compose_path, device.name, att.network_name)
         netdev_id = f"compose.{idx}"
         # guest_nics.plan_interfaces gives the NIC the name in its device id.
         device_id = ""
@@ -315,20 +350,19 @@ def _build_compose_patch(
             device_id = f",id={netdev_id}.{att.iface}"
         qemu_arg_parts.append(
             f"-netdev socket,id={netdev_id},mcast={MCAST_GROUP}:{net.port}"
-            f" -device virtio-net-pci,netdev={netdev_id}{device_id},mac={mac}"
+            f" -device virtio-net-pci,netdev={netdev_id}{device_id},mac={att.mac}"
         )
-        if att.ip:
-            ip_lines.append(f"ip link set {att.iface} up")
-            ip_lines.append(f"ip addr add {att.ip} dev {att.iface}")
+        connect_lines.append(shlex.join(
+            ["connect", att.network_name, att.iface, att.mac, *([att.ip] if att.ip else [])]))
 
     patch: dict = {}
 
     if qemu_arg_parts:
         patch.setdefault("core", {})["extra_qemu_args"] = " ".join(qemu_arg_parts)
 
-    if ip_lines:
+    if connect_lines:
         # Use static_files so we don't clobber any startup_script the user set
-        script = "#!/igloo/utils/sh\n" + "\n".join(ip_lines) + "\n"
+        script = GUEST_SCRIPT + "\n".join(connect_lines) + "\n"
         patch["static_files"] = {
             "/igloo/init.d/zz_compose_net": {
                 "type": "inline_file",
@@ -351,7 +385,6 @@ def _build_compose_patch(
 def _prepare_device_run(
     device: DeviceConfig,
     networks: dict[str, NetworkSpec],
-    compose_path: str,
     device_meta_dir: str,
 ) -> str:
     """
@@ -367,7 +400,7 @@ def _prepare_device_run(
     os.makedirs(device_meta_dir, exist_ok=True)
 
     # Write the compose networking patch
-    patch = _build_compose_patch(device, networks, compose_path)
+    patch = _build_compose_patch(device, networks)
     patch_path = os.path.join(device_meta_dir, "patch_compose_net.yaml")
     with open(patch_path, "w") as f:
         yaml.dump(patch, f, default_flow_style=False)
@@ -519,7 +552,6 @@ def _run_device(
     idx: int,
     device: DeviceConfig,
     networks: dict[str, NetworkSpec],
-    compose_path: str,
     device_out_dir: str,
     device_meta_dir: str,
     timeout: int | None,
@@ -543,7 +575,7 @@ def _run_device(
     os.makedirs(device_out_dir, exist_ok=True)
 
     derived_config_path = _prepare_device_run(
-        device, networks, compose_path, device_meta_dir
+        device, networks, device_meta_dir
     )
 
     config = load_config(device.proj_dir, derived_config_path, verbose=verbose)
@@ -684,7 +716,6 @@ def run_compose(
                 idx,
                 device,
                 cfg.networks,
-                compose_path,
                 os.path.join(output_dir, name),
                 os.path.join(meta_base_dir, name),
                 timeout,

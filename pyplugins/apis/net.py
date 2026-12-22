@@ -7,7 +7,7 @@ import re
 
 import yaml
 
-from penguin.guest_nics import RUNTIME_CREATED_IFACE, plan_renames, rename_steps
+from penguin.guest_nics import COMPOSE_NIC, RUNTIME_CREATED_IFACE, plan_renames, rename_steps
 
 INTERFACES_YAML = "interfaces.yaml"
 # Buses that only carry devices QEMU emulates.
@@ -359,6 +359,12 @@ class Netdevs(Plugin):
         providers = {row["name"]: row["provider"] for row in rows}
         by_mac = {row["mac"]: row["name"] for row in rows if row["provider"] == "qemu"}
         for want in self._table:
+            if want.nic and COMPOSE_NIC.fullmatch(want.nic) and want.mac not in by_mac:
+                # Also if the name was left to the firmware (br0).
+                self._problem(want.nic, f"compose network NIC '{want.nic}' (MAC {want.mac}) has no "
+                                        "interface in the guest, so the device is not connected to that "
+                                        "network. Its kernel may have no driver for that NIC model")
+                continue
             if not want.explicit or want.name in self._problems:
                 continue
             if want.provider == "igloo":

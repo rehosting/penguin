@@ -468,14 +468,15 @@ def test_report_is_scheduled_at_load_and_after_registrations(igloo_ko_isf):
 CORE, EXT = "02:00:00:00:00:aa", "02:00:00:00:00:bb"
 
 
-def _run_plan(isf, tmp_path, conf, nics, kernel=(), refuse=False):
+def _run_plan(isf, tmp_path, conf, nics, kernel=(), refuse=False, lost=False):
     """Boot: QEMU's NICs are eth0 and up, ``kernel`` devices exist too, then the
-    first portal window runs. Returns (plugin, {name: provider}, report)."""
+    first portal window runs. ``lost``: the guest has no driver for QEMU's NICs.
+    Returns (plugin, {name: provider}, report)."""
     import yaml
     from penguin.guest_nics import plan_interfaces
     guest = _Guest(isf)
     guest.add("lo", mac="00:00:00:00:00:00")
-    for i, (_, mac) in enumerate(nics):
+    for i, (_, mac) in enumerate([] if lost else nics):
         guest.add(f"eth{i}", bus="virtio", driver="virtio_net", mac=mac)
     for name in kernel:
         guest.add(name, driver="mac80211_hwsim", mac="02:00:00:00:00:00")
@@ -522,6 +523,22 @@ def test_plan_that_cannot_be_met_is_reported(igloo_ko_isf, tmp_path):
     assert rows["eth0"] == ("qemu", CORE)
     assert "could not rename" in problems[0] and "'wan0'" in problems[-1]
     assert problems == warnings
+
+
+def test_plan_compose_nics_get_their_names_in_any_order(igloo_ko_isf, tmp_path):
+    # compose.yaml lists eth1 first, and netdevs has placeholders for both.
+    _, rows, problems, _ = _run_plan(igloo_ko_isf, tmp_path, {"netdevs": ["eth0", "eth1", "eth2"]},
+                                     [("compose.0.eth1", CORE), ("compose.1.eth0", EXT)])
+    assert rows["eth0"] == ("qemu", EXT) and rows["eth1"] == ("qemu", CORE)
+    assert rows["eth2"][0] == "igloo" and problems == []
+
+
+@pytest.mark.parametrize("nic", ["compose.0.eth0", "compose.0.br0"])
+def test_plan_reports_a_compose_nic_the_guest_does_not_have(igloo_ko_isf, tmp_path, nic):
+    _, rows, problems, _ = _run_plan(igloo_ko_isf, tmp_path, {"netdevs": ["eth0"]}, [(nic, CORE)], lost=True)
+    assert "qemu" not in [provider for provider, _ in rows.values()]
+    problem, = problems
+    assert nic in problem and CORE in problem and "not connected" in problem
 
 
 def test_plan_moves_a_radio_only_for_an_explicit_interface(igloo_ko_isf, tmp_path):
