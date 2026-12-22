@@ -226,7 +226,8 @@ class ProcessSubscriber(Plugin):
 To end the run, call `self.plugins.request_shutdown(self, reason)` instead of `self.panda.end_analysis()`,
 which stops the emulator at once and cuts off other plugins' work. The request waits, up to 120s, until no
 work registered with `self.plugins.begin_work(description)` is left. Call `done()` on the returned handle
-when that work ends. `fetch_web` registers each bind until its fetch completes.
+when that work ends. If the work can take longer than 120s, say so with `begin_work(description, expected_s=...)`
+and the request waits that long. `fetch_web` registers each bind until its fetch completes.
 
 ## Init plugins
 

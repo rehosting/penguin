@@ -58,7 +58,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 T = TypeVar('T', bound='Plugin')
 PluginManagerType = TypeVar('PluginManagerType', bound='IGLOOPluginManager')
 
-# Longest a shutdown request waits for pending work.
+# Longest a shutdown request waits for pending work that gave no expected duration.
 SHUTDOWN_WAIT = 120.0
 
 # Longest unload() waits for another thread to finish a plugin's uninit().
@@ -74,9 +74,12 @@ PLUGIN_CONFIG_KEYS = frozenset({"enabled", "depends_on", "description", "version
 class PendingWork:
     """Work registered with ``begin_work``. ``done()`` releases it and is idempotent."""
 
-    def __init__(self, release: Callable[['PendingWork'], None], description: str) -> None:
+    def __init__(self, release: Callable[['PendingWork'], None], description: str,
+                 expected_s: Optional[float] = None) -> None:
         self.done = lambda: release(self)
         self.description = description
+        #: When the work should be done (``time.monotonic()``), if it said how long it takes.
+        self.due = None if expected_s is None else time.monotonic() + expected_s
 
 
 def resolve_bound_method_from_class(f: Callable, manager: Any = None) -> Callable:
@@ -1091,6 +1094,8 @@ class IGLOOPluginManager:
         self._shutdown_thread: Optional[threading.Thread] = None
         #: Name of the plugin whose :meth:`request_shutdown` ends the run, if any.
         self.shutdown_requested_by: Optional[str] = None
+        #: Why it asked.
+        self.shutdown_reason: Optional[str] = None
 
     def load(self, pluginclasses: Union[Type[T], List[Type[T]], Tuple[str, List[str]]],
              args: Dict[str, Any] = None) -> None:
@@ -1488,9 +1493,13 @@ class IGLOOPluginManager:
                 self.logger.exception(
                     f"{type(plugin).__name__}.uninit() failed, unloading the other plugins: {e!r}")
 
-    def begin_work(self, description: str) -> PendingWork:
-        """Register work a shutdown request waits for. Call ``done()`` on the handle when it ends."""
-        work = PendingWork(self._release_work, description)
+    def begin_work(self, description: str, expected_s: Optional[float] = None) -> PendingWork:
+        """Register work a shutdown request waits for. Call ``done()`` on the handle when it ends.
+
+        :param expected_s: How long the work may take from now, in seconds. Pass it when
+            that can exceed :data:`SHUTDOWN_WAIT`, so a shutdown request waits long enough.
+        """
+        work = PendingWork(self._release_work, description, expected_s)
         with self._work_lock:
             self._pending_work.append(work)
         return work
@@ -1501,7 +1510,8 @@ class IGLOOPluginManager:
                 self._pending_work.remove(work)
 
     def request_shutdown(self, requester: Any, reason: str) -> None:
-        """End the run once no pending work is left, waiting at most :data:`SHUTDOWN_WAIT`.
+        """End the run once no pending work is left, waiting at most :data:`SHUTDOWN_WAIT`,
+        or longer if work pending now said (``expected_s``) that it takes longer.
 
         Use instead of ``panda.end_analysis()``. Returns immediately; the first request wins.
         """
@@ -1510,14 +1520,18 @@ class IGLOOPluginManager:
                 return
             self._shutdown_thread = threading.Thread(target=self._run_shutdown, daemon=True)
             self.shutdown_requested_by = str(getattr(requester, 'name', requester))
+            self.shutdown_reason = reason
         self.logger.info(f"{getattr(requester, 'name', requester)} requested shutdown: {reason}")
         self._shutdown_thread.start()
 
     def _run_shutdown(self) -> None:
         """Wait for pending work, then end the run."""
-        deadline = time.monotonic() + SHUTDOWN_WAIT
-        if self._pending_work:
-            self.logger.info(f"Shutdown is waiting for: {[w.description for w in self._pending_work]}")
+        # Computed once: work that starts later must not keep putting off the end.
+        with self._work_lock:
+            pending = list(self._pending_work)
+        deadline = max([time.monotonic() + SHUTDOWN_WAIT] + [w.due for w in pending if w.due is not None])
+        if pending:
+            self.logger.info(f"Shutdown is waiting for: {[w.description for w in pending]}")
         while self._pending_work and time.monotonic() < deadline:
             time.sleep(0.25)
         if self._pending_work:

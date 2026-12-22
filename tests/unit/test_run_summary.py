@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from penguin.run_summary import (
+    MAX_SUGGESTIONS,
     SUMMARY_SCHEMA_VERSION,
     build_run_summary,
     write_run_summary,
@@ -169,14 +170,14 @@ def test_summary_aggregates_real_netbinds_output(tmp_path):
     assert summary["panic"] is None
     assert summary["wallclock_s"] == 41.234
     assert summary["end_reason"] is None   # the caller did not say
-    assert summary["suggest"] == []
+    assert summary["suggest"] is None
 
 
 def test_summary_records_how_the_run_ended(tmp_path):
     path = write_run_summary(str(tmp_path), SCORES, end_reason="sigterm")
     with open(path) as f:
         summary = json.load(f)
-    assert SUMMARY_SCHEMA_VERSION == 3
+    assert SUMMARY_SCHEMA_VERSION == 4
     assert summary["end_reason"] == "sigterm"
 
 
@@ -251,7 +252,7 @@ def test_optional_artifacts_aggregated(tmp_path):
 def test_missing_optional_artifacts(tmp_path):
     summary = build_run_summary(str(tmp_path), SCORES)
 
-    assert summary["binds"] == []
+    assert summary["binds"] is None
     # Absent producer -> null, distinguishable from "ran and found nothing".
     assert summary["crashes"] is None
     assert summary["unmodeled_pseudofiles"] is None
@@ -316,7 +317,7 @@ def test_panic_null_when_no_console_log(tmp_path):
 
 
 def test_panic_null_when_scored_without_console(tmp_path):
-    # core.show_output: true. A stale console.log must not make this look like a
+    # core.graphics: true. A stale console.log must not make this look like a
     # check that ran -- the caller says it did not.
     (tmp_path / "console.log").write_text("Kernel panic - not syncing: stale\n")
     summary = build_run_summary(str(tmp_path), SCORES, have_console=False)
@@ -422,3 +423,83 @@ def test_devfs_failures_absent_empty_and_counted(tmp_path):
     (tmp_path / "devfs_failures.yaml").write_text(
         "/dev/a/b:\n  reason: conflict\n/dev/c:\n  reason: refused\n")
     assert build_run_summary(str(tmp_path), SCORES)["devfs_failures"] == 2
+
+
+def test_binds_empty_only_when_netbinds_ran(tmp_path):
+    (tmp_path / "netbinds.csv").write_text(NETBINDS_CSV.splitlines()[0] + "\n")
+    assert build_run_summary(str(tmp_path), SCORES)["binds"] == []
+
+
+# A run killed while a plugin rewrote its file leaves it empty or cut short:
+# that is "unknown", not "no failures".
+@pytest.mark.parametrize("text", ["", "/dev/a: {impact: [", "- a list\n"],
+                         ids=["empty", "truncated", "wrong-shape"])
+@pytest.mark.parametrize("name, keys", [
+    ("pseudofiles_failures.yaml", ["unmodeled_pseudofiles", "suggest"]),
+    ("devfs_failures.yaml", ["devfs_failures"]),
+])
+def test_unusable_failure_files_are_unknown(tmp_path, name, keys, text):
+    (tmp_path / name).write_text(text)
+    summary = build_run_summary(str(tmp_path), SCORES)
+    assert {k: summary[k] for k in keys} == {k: None for k in keys}
+
+
+def test_suggest_copies_the_trackers_models(tmp_path):
+    (tmp_path / "pseudofiles_failures.yaml").write_text(PSEUDOFILES_FAILURES_RANKED_YAML)
+    suggest = build_run_summary(str(tmp_path), SCORES)["suggest"]
+    assert len(suggest) == 2
+    assert suggest[1] == {
+        "path": "/proc/simple_config/lan_ip",
+        "impact": {"hits": 3, "distinct_callers": 1, "crashing_callers": 0},
+        "suggest": {"read": {"model": "zero"}},
+    }
+
+
+def test_suggest_from_the_real_tracker_is_ranked_and_capped(tmp_path, igloo_ko_isf):
+    # Producer contract: the tracker ranks by impact, the summary keeps its
+    # order, skips paths without a suggestion, and stops at MAX_SUGGESTIONS.
+    tracker = REPO_ROOT / "pyplugins" / "hyperfile" / "pseudofile_tracker.py"
+    p = load_pyplugin(str(tracker), outdir=tmp_path, real_isf=igloo_ko_isf).plugin
+    p.centralized_log("/dev/served", "default_read", caller=("httpd", 1))
+    for i in range(MAX_SUGGESTIONS + 3):
+        for _ in range(i + 1):
+            p.centralized_log(f"/proc/x{i}", "open", intents={"read"})
+    p.dump_results()
+
+    summary = build_run_summary(str(tmp_path), SCORES)
+    assert summary["unmodeled_pseudofiles"] == MAX_SUGGESTIONS + 4
+    top = MAX_SUGGESTIONS + 2
+    assert [s["path"] for s in summary["suggest"]] == [
+        f"/proc/x{i}" for i in range(top, top - MAX_SUGGESTIONS, -1)]
+    json.dumps(summary)
+
+
+def test_suggest_empty_when_the_tracker_found_nothing(tmp_path):
+    (tmp_path / "pseudofiles_failures.yaml").write_text("# header\n{}\n")
+    summary = build_run_summary(str(tmp_path), SCORES)
+    assert summary["unmodeled_pseudofiles"] == 0
+    assert summary["suggest"] == []
+
+
+@pytest.mark.parametrize("core, panic", [
+    ({"show_output": True}, True),     # prints the console and still logs it
+    ({"show_output": False}, True),
+    ({"graphics": True}, None),        # no serial console: nothing to read
+])
+def test_run_checks_for_a_panic_whenever_there_is_a_console_log(tmp_path, monkeypatch, core, panic):
+    import penguin.__main__ as penguin_main
+
+    config = {"core": {"kernel": "k", **core}, "env": {"igloo_init": "/init"}}
+    monkeypatch.setattr(penguin_main, "_validate_project", lambda *a: config)
+
+    class Runner:
+        def run(self, *a, **kw):
+            (tmp_path / ".ran").touch()
+            (tmp_path / "console.log").write_text("Kernel panic - not syncing: VFS\n")
+            return "guest_exit"
+
+    monkeypatch.setattr(penguin_main, "PandaRunner", Runner)
+    penguin_main.run_from_config("proj", "config.yaml", str(tmp_path), timeout=1)
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    assert summary["panic"] is panic
+    assert summary["scores"]["nopanic"] == (0 if panic else 1)

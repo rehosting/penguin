@@ -166,8 +166,10 @@ def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=Fal
 
     # But do calculate and report scores. Unlike multi-run mode, we'll write scores right into output dir instead of in parent
     # One value, used twice: the scorer decides whether to look for a panic, and
-    # the summary needs to know whether that check actually happened.
-    have_console = not config["core"].get("show_output", False)
+    # the summary needs to know whether that check actually happened. Only
+    # core.graphics runs without a serial console.log; core.show_output prints
+    # the console and still writes the log.
+    have_console = not config["core"].get("graphics", False)
     try:
         best_scores = calculate_score(output_dir, have_console=have_console)
     except RuntimeError as e:

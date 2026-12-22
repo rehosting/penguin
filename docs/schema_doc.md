@@ -358,7 +358,7 @@ Specify non-default QEMU CPU model
 |__Type__|boolean|
 |__Default__|`false`|
 
-Whether to print QEMU serial output to stdout instead of writing to a log file
+Whether to also print QEMU serial output to stdout. The results directory gets a console.log either way.
 
 ```yaml
 false

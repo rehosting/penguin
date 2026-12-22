@@ -523,6 +523,27 @@ def test_core_records_a_plugin_request(initialised_core, tmp_path, monkeypatch):
     assert (tmp_path / ".end_reason").read_text() == "plugin_request\n"
 
 
+@pytest.mark.parametrize("requester, says", [
+    ("verifier", "requested by verifier (all tests passed)"),
+    (None, "the guest shut down, or penguin run stopped it"),
+])
+def test_core_says_why_the_run_ended_before_its_timeout(initialised_core, monkeypatch, requester, says):
+    # It used to warn "Guest shutdown detected" when a plugin ended the run.
+    import threading
+    t = initialised_core
+    g = type(t.core).graceful_shutdown.__globals__
+    monkeypatch.setattr(g["plugins"], "shutdown_requested_by", requester, raising=False)
+    monkeypatch.setattr(g["plugins"], "shutdown_reason", "all tests passed", raising=False)
+    infos, warnings = [], []
+    monkeypatch.setattr(t.core.logger, "info", infos.append)
+    monkeypatch.setattr(t.core.logger, "warning", warnings.append)
+    ended = threading.Event()
+    ended.set()
+    t.core.shutdown_after_timeout(300, ended)
+    assert infos == [f"Run ended before its 300s timeout: {says}"]
+    assert warnings == []
+
+
 def test_core_records_a_plugin_error(initialised_core, tmp_path):
     t = initialised_core
     t.core.panda._pending_exception = AssertionError("callback raised")

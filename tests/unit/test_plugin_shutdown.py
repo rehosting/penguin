@@ -65,6 +65,39 @@ def test_stuck_work_is_given_up_on(manager, monkeypatch):
     assert ended_after(manager, 5) == 1
 
 
+def test_work_that_says_it_takes_longer_is_waited_for(manager, monkeypatch):
+    monkeypatch.setattr(plugin_manager, "SHUTDOWN_WAIT", 0.3)
+    manager.begin_work("slow fetch", expected_s=1.5)
+    manager.request_shutdown("test", "done")
+    assert ended_after(manager, 1.0) == 0, "cut off before its expected end"
+    assert ended_after(manager, 5) == 1, "stuck work must still be given up on"
+
+
+def test_work_started_after_the_request_does_not_extend_the_wait(manager, monkeypatch):
+    monkeypatch.setattr(plugin_manager, "SHUTDOWN_WAIT", 0.5)
+    manager.begin_work("stuck")
+    manager.request_shutdown("test", "done")
+    time.sleep(0.1)
+    manager.begin_work("late", expected_s=60)
+    assert ended_after(manager, 5) == 1
+
+
+def test_fetch_web_says_how_long_its_queue_takes(tmp_path, manager):
+    # A fetch_delay over SHUTDOWN_WAIT used to be cut off mid-delay, and binds
+    # are fetched one at a time.
+    release = threading.Event()
+    lp = load_fetch_web(tmp_path, manager, lambda *a: release.wait(5), fetch_delay=300)
+    try:
+        now = time.monotonic()
+        lp.dispatch("on_bind", *BIND)
+        lp.dispatch("on_bind", "tcp", "192.168.0.2", 443, 8443, "127.0.0.1", "httpd")
+        first, second = [w.due - now for w in manager._pending_work]
+        assert first >= 330
+        assert second >= 660
+    finally:
+        release.set()
+
+
 def test_the_first_request_wins(manager):
     manager.request_shutdown("test", "first")
     manager.request_shutdown("test", "second")
@@ -77,6 +110,7 @@ def test_the_requester_is_recorded(manager):
     manager.request_shutdown(SimpleNamespace(name="verifier"), "all tests passed")
     manager.request_shutdown("other", "later")
     assert manager.shutdown_requested_by == "verifier"
+    assert manager.shutdown_reason == "all tests passed"
     ended_after(manager, 5)
 
 
