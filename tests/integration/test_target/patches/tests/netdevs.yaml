@@ -44,6 +44,20 @@ static_files:
         esac
       done
 
+      # wlan0 is Penguin's device, not a simulated Wi-Fi radio (mac80211_hwsim,
+      # built into the 6.13 kernels), and there are no radios unless
+      # core.wifi_radios asks for them.
+      if [ -e /sys/class/net/wlan0/phy80211 ]; then
+        echo "wlan0 is a simulated Wi-Fi radio"
+        exit 1
+      fi
+      for phy in /sys/class/ieee80211/*; do
+        if [ -e "$phy" ]; then
+          echo "Unexpected Wi-Fi radio $phy"
+          exit 1
+        fi
+      done
+
       # 2. Helper function to check interface stats via sysfs 
       # This completely bypasses the ifconfig/grep pipelines 
       check_stats() {
