@@ -138,6 +138,49 @@ class FileSystemHelper:
         return results
 
 
+def resolve_in_root(fsroot: str, rel: str) -> str | None:
+    """
+    Resolve ``rel`` (a path inside the extracted filesystem) to a host path the
+    way the guest kernel would, with ``fsroot`` as "/". Every component is
+    resolved here, so a symlink anywhere on the path (a directory link such as
+    ``bin -> /usr/bin`` included) is followed inside ``fsroot``, never on the
+    host: an absolute target starts again at ``fsroot``, and ".." stops at
+    ``fsroot`` as it stops at "/" in the guest. The returned path contains no
+    symlinks. Returns None for a missing path or a symlink loop.
+    """
+    resolved: list[str] = []
+    todo = [c for c in rel.split("/") if c]
+    links = 0
+    while todo:
+        comp = todo.pop(0)
+        if comp == ".":
+            continue
+        if comp == "..":
+            if resolved:
+                resolved.pop()
+            continue
+        full = os.path.join(fsroot, *resolved, comp)
+        if os.path.islink(full):
+            links += 1
+            if links > 40:          # the kernel's limit (ELOOP)
+                return None
+            target = os.readlink(full)
+            if target.startswith("/"):
+                resolved = []
+            todo = [c for c in target.split("/") if c] + todo
+            continue
+        if not os.path.lexists(full):
+            return None
+        resolved.append(comp)
+    return os.path.join(fsroot, *resolved)
+
+
+def isfile_in_root(fsroot: str, rel: str) -> bool:
+    """os.path.isfile() for a path inside the extracted filesystem."""
+    full = resolve_in_root(fsroot, rel)
+    return full is not None and os.path.isfile(full)
+
+
 def is_kernel_version(name: str) -> bool:
     """
     Check if a string matches a kernel version pattern.

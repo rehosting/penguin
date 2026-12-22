@@ -2,9 +2,8 @@
 FirmAE-style webserver detection and forced startup.
 """
 
-import os
-
 from penguin.init_plugin import InitContext, InitPlugin
+from penguin.static_analyses import isfile_in_root
 
 
 class ForceWWW(InitPlugin):
@@ -35,10 +34,10 @@ class ForceWWW(InitPlugin):
         www_paths = []
 
         # Do we have lighttpd.conf?
-        have_lighttpd_conf = os.path.isfile(os.path.join(self.fs_path, "./etc/lighttpd/lighttpd.conf"))
+        have_lighttpd_conf = isfile_in_root(self.fs_path, "./etc/lighttpd/lighttpd.conf")
 
         for file, cmd in file2cmd.items():
-            if os.path.isfile(os.path.join(self.fs_path, file)):
+            if isfile_in_root(self.fs_path, file):
                 if file == "./usr/sbin/lighttpd" and not have_lighttpd_conf:
                     # Lighttpd only valid if there's a config file
                     continue
