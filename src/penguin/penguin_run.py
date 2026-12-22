@@ -18,6 +18,7 @@ from .common import (yaml, style_config_for_dump, get_inits_from_proj, ignoring_
                      EMULATION_STOP)
 from yamlcore import CoreDumper, CoreLoader
 from .defaults import default_plugin_path, vnc_password
+from . import snapshots
 from penguin.penguin_config import _vpn_enabled, load_config
 from .guest_nics import plan_nics
 from .plugin_manager import ArgsBox
@@ -919,6 +920,7 @@ def run_config(
     snapshot_boot_from = snap_cfg.get("boot_from")
     snapshot_enabled = (snapshot_save_at is not None) or (snapshot_boot_from is not None)
     drive_image = config_image
+    snapshot_disk = None
 
     if snapshot_enabled and snap_cfg.get("backend", "internal") == "file":
         # The standalone migration-file backend (migrate file:/-incoming with
@@ -929,19 +931,18 @@ def run_config(
             "core.snapshot.backend='file' is not implemented yet; use 'internal'")
 
     if snapshot_enabled:
-        snap_tag = snap_cfg.get("tag", "boot")
-        overlay_path = os.path.join(qcow_dir, f"snapshot_{snap_tag}.qcow2")
-        meta_path = os.path.join(qcow_dir, f"snapshot_{snap_tag}.meta.json")
         # A snapshot freezes guest state produced by the boot-frozen inputs; a
         # restore is only coherent if those inputs still match.
         fingerprint = boot_fingerprint(proj_dir, conf)
+        snap_tag = snap_cfg.get("tag", "boot")
         if snapshot_boot_from:
-            # Restore mode: the overlay must already hold the named snapshot.
-            if not os.path.isfile(overlay_path):
+            snapshot_disk = snapshots.SnapshotDisk.open(qcow_dir, snap_tag)
+            if not os.path.isfile(snapshot_disk.path):
                 raise ValueError(
                     f"snapshot.boot_from='{snapshot_boot_from}' requested but "
-                    f"overlay {overlay_path} does not exist; run with "
+                    f"overlay {snapshot_disk.path} does not exist; run with "
                     f"snapshot.save_at set first to create it")
+            meta_path = snapshots.snapshot_path(qcow_dir, snap_tag, ".meta.json")
             saved_fp = None
             if os.path.isfile(meta_path):
                 with open(meta_path) as f:
@@ -949,7 +950,7 @@ def run_config(
             if saved_fp is None:
                 logger.warning(
                     "Snapshot '%s' has no fingerprint metadata; cannot verify "
-                    "it matches the current config — restoring anyway", snap_tag)
+                    "it matches the current config — restoring anyway", snapshot_boot_from)
             elif saved_fp != fingerprint:
                 raise ValueError(
                     f"snapshot.boot_from='{snapshot_boot_from}': the boot-frozen "
@@ -959,33 +960,26 @@ def run_config(
                     f"snapshot (snapshot.save_at) or revert the config. "
                     f"(saved {saved_fp[:12]} != current {fingerprint[:12]})")
             logger.info("Booting from snapshot '%s' in %s",
-                        snapshot_boot_from, overlay_path)
+                        snapshot_boot_from, snapshot_disk.path)
         else:
             # Save mode: start from a fresh overlay over the cached base so
-            # the saved snapshot reflects a clean boot, and record the
-            # boot-fingerprint so a later restore can verify it.
-            if os.path.isfile(overlay_path):
-                os.remove(overlay_path)
-            subprocess.check_output([
-                "qemu-img", "create", "-f", "qcow2",
-                "-b", config_image, "-F", "qcow2", overlay_path,
-            ])
-            with open(meta_path, "w") as f:
-                json.dump({"tag": snap_tag, "fingerprint": fingerprint}, f)
-            # Persist the exact resolved config this snapshot is being saved
-            # with, so a restore can default to it (see the boot_from handling
-            # above). Travels with the overlay in qcows/ and is bundled by
-            # `pack --with-snapshot`.
-            saved_cfg_path = os.path.join(qcow_dir, f"snapshot_{snap_tag}.config.yaml")
-            with open(saved_cfg_path, "w") as f:
-                # Same rendering as dump_config (octal modes, hex addresses);
-                # read back with CoreLoader on restore. The resolved conf is
-                # already validated, so we don't re-validate here.
-                yaml.dump(style_config_for_dump(conf), f, sort_keys=False,
-                          default_flow_style=False, width=None, Dumper=CoreDumper)
-            logger.info("Created snapshot overlay %s over %s (fingerprint %s)",
-                        overlay_path, config_image, fingerprint[:12])
-        drive_image = overlay_path
+            # the saved snapshot reflects a clean boot. It only takes the place
+            # of an existing snapshot once a save has succeeded.
+            #
+            # The fingerprint lets a later restore verify that it matches. The
+            # exact resolved config goes along too, so a restore can default to
+            # it (see the boot_from handling above). Rendered like dump_config
+            # (octal modes, hex addresses), read back with CoreLoader; already
+            # validated, so we don't re-validate here.
+            snapshots.check_tag(snap_tag)
+            snapshot_disk = snapshots.SnapshotDisk.create(
+                qcow_dir, config_image, {"tag": snap_tag, "fingerprint": fingerprint},
+                yaml.dump(style_config_for_dump(conf), sort_keys=False,
+                          default_flow_style=False, width=None, Dumper=CoreDumper))
+            logger.info("This run can save snapshots; its disk is %s over %s (fingerprint %s)",
+                        snapshot_disk.path, config_image, fingerprint[:12])
+        atexit.register(snapshot_disk.close)
+        drive_image = snapshot_disk.path
 
     # If core config specifes immutable: False we'll run without snapshot.
     # Snapshotting forces a persistent (non-throwaway) overlay regardless.
@@ -1319,6 +1313,7 @@ def run_config(
         "ssh_port": ssh_port,
         "root_shell_enabled": root_shell_enabled,
         "root_shell_backend": root_shell_backend,
+        "snapshot_disk": snapshot_disk,
     }
     args.update(vpn_args)
 

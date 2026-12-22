@@ -1,5 +1,15 @@
-"""VM snapshots, host side: how a save is run and how a failed one ends the run."""
+"""VM snapshots, host side: the files in qcows/ (penguin.snapshots), the core
+snapshot plugin's save and restore handling, and QemuCompat.schedule_stopped. The guest side is
+tests/integration/basic_target/snapshot_safety_test.py.
+"""
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import cffi
@@ -7,8 +17,185 @@ import pytest
 
 from penguin import __main__ as penguin_main
 from penguin import snapshots
-from penguin.snapshots import SnapshotError
+from penguin.snapshots import SnapshotDisk, SnapshotError
+from penguin.testing import load_pyplugin
 from pyplugins.compat import qemu_compat
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SNAPSHOT = REPO_ROOT / "pyplugins" / "core" / "snapshot.py"
+
+# Enough of qemu-img for machines without it: the image is a JSON file.
+FAKE_QEMU_IMG = """#!%s
+import json, sys
+cmd, *a = sys.argv[1:]
+path = a[-1]
+def load():
+    try:
+        return json.load(open(path))
+    except ValueError:
+        sys.exit("not an image")
+if cmd == "create":
+    d = {"backing-filename": a[a.index("-b") + 1], "snapshots": []} if "-b" in a else {}
+elif cmd == "info":
+    print(json.dumps(load())); sys.exit()
+elif cmd == "rebase":
+    d = load(); d["backing-filename"] = a[a.index("-b") + 1]
+elif a[0] == "-c":
+    d = load(); d["snapshots"].append({"name": a[1]})
+elif a[0] == "-d":
+    d = load(); d["snapshots"] = [s for s in d["snapshots"] if s["name"] != a[1]]
+json.dump(d, open(path, "w"))
+""" % sys.executable
+
+
+@pytest.fixture(params=["fake", "real"])
+def qcows(request, tmp_path, monkeypatch):
+    """A project's qcows/ with a base image, using a fake or the real qemu-img."""
+    if request.param == "real":
+        if not shutil.which("qemu-img"):
+            pytest.skip("no qemu-img")
+    else:
+        tool = tmp_path / "bin" / "qemu-img"
+        tool.parent.mkdir()
+        tool.write_text(FAKE_QEMU_IMG)
+        tool.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+    qcows = tmp_path / "proj" / "qcows"
+    qcows.mkdir(parents=True)
+    base = qcows / "image_abc.qcow2"
+    if request.param == "real":
+        subprocess.check_output(["qemu-img", "create", "-f", "qcow2", base, "1M"])
+    else:
+        subprocess.check_output(["qemu-img", "create", base])
+    monkeypatch.setattr(snapshots, "RESERVE", 4096)
+    return qcows
+
+
+def _new(qcows, version="v1"):
+    return SnapshotDisk.create(str(qcows), str(qcows / "image_abc.qcow2"),
+                               {"fingerprint": version}, f"config: {version}\n")
+
+
+def _savevm(disk, tag):
+    if tag in disk.tags():
+        subprocess.check_output(["qemu-img", "snapshot", "-d", tag, disk.path])
+    subprocess.check_output(["qemu-img", "snapshot", "-c", tag, disk.path])
+
+
+def _save(disk, tag, state="{}"):
+    disk.prepare(tag)
+    _savevm(disk, tag)
+    disk.release()
+    disk.commit(tag, state)
+
+
+def _names(qcows):
+    return sorted(p.name for p in qcows.iterdir() if not p.name.startswith("image_"))
+
+
+def _bundle(*names):
+    return sorted(f"snapshot_{n}{s}" for n in names for s in (".qcow2", ".meta.json", ".config.yaml"))
+
+
+# --- files ------------------------------------------------------------------
+
+def test_a_run_that_saves_nothing_leaves_the_old_snapshot(qcows):
+    _save(_new(qcows), "warm")
+    before = {p.name: p.read_bytes() for p in qcows.iterdir()}
+    disk = _new(qcows, "v2")
+    assert os.path.exists(disk.path)
+    assert {p.name: p.read_bytes() for p in qcows.iterdir() if p.name in before} == before
+    disk.close()
+    assert {p.name: p.read_bytes() for p in qcows.iterdir()} == before
+
+
+def test_a_saved_snapshot_replaces_the_old_one_with_its_sidecars(qcows):
+    _save(_new(qcows), "warm", '{"old": 1}')
+    disk = _new(qcows, "v2")
+    _save(disk, "warm", None)
+    disk.close()
+    # No host state this time: the old one must not be paired with the new VM.
+    assert _names(qcows) == _bundle("warm")
+    assert json.loads((qcows / "snapshot_warm.meta.json").read_text())["fingerprint"] == "v2"
+    assert (qcows / "snapshot_warm.config.yaml").read_text() == "config: v2\n"
+    assert stat.S_IMODE((qcows / "snapshot_warm.meta.json").stat().st_mode) == 0o644
+
+
+def test_other_tags_in_a_replaced_file_are_kept(qcows):
+    disk = _new(qcows)
+    _save(disk, "warm")
+    _save(disk, "warm2", '{"p": 2}')
+    disk.close()
+    assert snapshots.snapshot_files(str(qcows)) == {"warm": ["warm", "warm2"]}
+    disk = _new(qcows, "v2")
+    _save(disk, "warm")
+    assert snapshots.snapshot_files(str(qcows)) == {"warm": ["warm"], "warm2": ["warm2"]}
+    # warm2 goes with what it was made from.
+    assert json.loads((qcows / "snapshot_warm2.meta.json").read_text())["fingerprint"] == "v1"
+    assert (qcows / "snapshot_warm2.host.json").read_text() == '{"p": 2}'
+    # And once this run saves a warm2 as well, there is one of each again.
+    _save(disk, "warm2")
+    assert snapshots.snapshot_files(str(qcows)) == {"warm": ["warm", "warm2"]}
+
+
+def test_first_save_under_another_tag_keeps_the_configured_one(qcows):
+    _save(_new(qcows), "warm")
+    disk = _new(qcows)
+    _save(disk, "early")
+    assert snapshots.snapshot_files(str(qcows)) == {"warm": ["warm"], "early": ["early"]}
+    _save(disk, "warm")
+    assert snapshots.snapshot_files(str(qcows)) == {"early": ["early", "warm"]}
+
+
+def test_failed_resave_in_a_saved_file_keeps_the_old_snapshot(qcows):
+    _save(_new(qcows), "warm")
+    disk = SnapshotDisk.open(str(qcows), "warm")   # a restored run
+    inode = os.stat(disk.path).st_ino
+    disk.prepare("warm")
+    assert os.stat(disk.path).st_ino == inode      # still the file QEMU has open
+    subprocess.check_output(["qemu-img", "snapshot", "-d", "warm", disk.path])  # save failed here
+    disk.release()
+    assert snapshots.snapshot_files(str(qcows)) == {"warm": ["warm"]}
+    # The next save in this run works, and lands in the right place.
+    _save(disk, "warm")
+    assert snapshots.snapshot_files(str(qcows)) == {"warm": ["warm"]}
+    assert os.stat(qcows / "snapshot_warm.qcow2").st_ino == inode
+    disk.close()
+    assert _names(qcows) == sorted([*_bundle("warm"), "snapshot_warm.host.json"])
+
+
+def test_no_space_for_the_copy_or_the_reserve(qcows, monkeypatch):
+    _save(_new(qcows), "warm")
+    before = _names(qcows)
+    disk = SnapshotDisk.open(str(qcows), "warm")
+
+    def full(*a):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(snapshots.shutil, "copyfile", full)
+    with pytest.raises(SnapshotError, match="No space left"):
+        disk.prepare("warm")
+    assert disk.saved and _names(qcows) == before
+    monkeypatch.setattr(snapshots.os, "posix_fallocate", full)
+    with pytest.raises(SnapshotError, match="No space left"):
+        disk.prepare("other")
+    assert _names(qcows) == before
+
+
+def test_commit_checks_that_the_tag_is_there(qcows):
+    _save(_new(qcows), "warm")
+    disk = _new(qcows)
+    with pytest.raises(SnapshotError, match="not in"):
+        disk.commit("warm", "{}")
+    disk.close()
+    assert _names(qcows) == sorted([*_bundle("warm"), "snapshot_warm.host.json"])
+
+
+def test_files_of_killed_runs_are_removed_and_live_ones_kept(qcows):
+    dead, live = _new(qcows), _new(qcows)
+    dead._lock.close()   # what the kernel does when a process dies
+    third = _new(qcows)
+    assert not os.path.exists(dead.path)
+    assert os.path.exists(live.path) and os.path.exists(third.path)
 
 
 @pytest.mark.parametrize("tag", ["", "../x", "a/b", "-S", ".x", "a\nb", "x" * 201])
@@ -20,6 +207,107 @@ def test_bad_tags_are_refused(tag):
 def test_usual_tags_are_accepted():
     for tag in ("boot", "after login", "v1.2-rc_3"):
         snapshots.check_tag(tag)
+
+
+# --- the plugin -------------------------------------------------------------
+
+class Panda:
+    """Runs scheduled work when told to, like QEMU's main loop."""
+
+    def __init__(self, disk, save_ok=True):
+        self.disk, self.save_ok, self.work, self.ended = disk, save_ok, None, False
+
+    def schedule_stopped(self, work, done):
+        self.work = work, done
+
+    def pump(self):
+        (work, done), self.work = self.work, None
+        error = None
+        try:
+            work()
+        except Exception as e:
+            error = e
+        done(error)
+
+    def save_snapshot(self, tag):
+        if self.save_ok:
+            _savevm(self.disk, tag)
+        return self.save_ok
+
+    def end_analysis(self):
+        self.ended = True
+
+
+def _plugin(qcows, tmp_path, save_ok=True, disk=None, core={}, **snapshot):
+    snapshot = {"tag": "warm", "save_at": "manual", **snapshot}
+    disk = disk or _new(qcows)
+    out = tmp_path / "out"
+    lp = load_pyplugin(str(SNAPSHOT), outdir=out, args={
+        "conf": {"core": {"snapshot": snapshot, **core}}, "proj_dir": str(qcows.parent),
+        "snapshot_disk": disk})
+    lp.plugin.panda = Panda(disk, save_ok)
+    return lp, out
+
+
+def _events(lp):
+    return [event for _, event, _, _ in lp.published]
+
+
+def test_plugin_reports_a_save_only_once_it_is_done(qcows, tmp_path):
+    lp, out = _plugin(qcows, tmp_path, stop_after_save=True)
+    assert lp.plugin.request_save(when="now")
+    assert not (out / "snapshot.yaml").exists() and "on_snapshot" not in _events(lp)
+    assert not list(qcows.glob("snapshot_*"))
+    assert not lp.plugin.request_save("other", when="now")   # one at a time
+    lp.plugin.panda.pump()
+    assert (out / "snapshot.yaml").exists() and "on_snapshot" in _events(lp)
+    assert snapshots.snapshot_files(str(qcows)) == {"warm": ["warm"]}
+    assert lp.plugin.wait(0) is None and lp.plugin.panda.ended
+    lp.plugin.uninit()
+    assert not (out / snapshots.FAILED_FILE).exists()
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_plugin_reports_a_failed_save(qcows, tmp_path, stop):
+    lp, out = _plugin(qcows, tmp_path, save_ok=False, stop_after_save=stop)
+    lp.plugin.request_save(when="now")
+    lp.plugin.panda.pump()
+    lp.plugin.uninit()
+    assert not (out / "snapshot.yaml").exists() and "on_snapshot" not in _events(lp)
+    assert not list(qcows.glob("snapshot_*"))
+    assert "QEMU could not write it" in lp.plugin.wait(0)
+    assert lp.plugin.panda.ended == stop
+    assert (out / snapshots.FAILED_FILE).exists() == stop
+    if stop:
+        assert "'warm' was not saved: QEMU" in (out / snapshots.FAILED_FILE).read_text()
+
+
+def test_run_that_ends_before_its_save_has_failed(qcows, tmp_path):
+    lp, out = _plugin(qcows, tmp_path, stop_after_save=True)
+    lp.plugin.uninit()
+    assert "ended before" in (out / snapshots.FAILED_FILE).read_text()
+    # Scheduled, but the main loop ended first: nothing may be saved after that.
+    lp, out = _plugin(qcows, tmp_path / "2", stop_after_save=True)
+    lp.plugin.request_save(when="now")
+    lp.plugin.uninit()
+    assert (out / snapshots.FAILED_FILE).exists()
+    lp.plugin.panda.pump()
+    assert not list(qcows.glob("snapshot_*")) and "on_snapshot" not in _events(lp)
+
+
+def test_restored_run_with_stop_after_save_in_its_config_is_fine(qcows, tmp_path):
+    _save(_new(qcows), "warm")
+    lp, out = _plugin(qcows, tmp_path, disk=SnapshotDisk.open(str(qcows), "warm"),
+                      stop_after_save=True, boot_from="warm")
+    lp.plugin.uninit()
+    assert not (out / snapshots.FAILED_FILE).exists()
+
+
+def test_bad_tag_and_missing_tag_requests(qcows, tmp_path):
+    lp, _ = _plugin(qcows, tmp_path)
+    assert not lp.plugin.request_save("../../x", when="now")
+    assert not lp.plugin.request_restore("nope")
+    assert lp.plugin.panda.work is None
 
 
 # --- QEMU main loop ---------------------------------------------------------
