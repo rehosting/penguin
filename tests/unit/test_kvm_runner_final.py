@@ -65,7 +65,7 @@ class TestKVMRunnerSelection(unittest.TestCase):
         start("penguin.penguin_run.redirect_stdout_stderr")
         start("penguin.penguin_run.find_free_port").return_value = 4321
         start("penguin.penguin_run.os.open")
-        start("penguin.penguin_run._write_runtime_metadata")
+        self.mock_metadata = start("penguin.penguin_run._write_runtime_metadata")
         start("penguin.penguin_run._write_connect_script")
         start("penguin.penguin_run._write_root_shell_port")
         # Replace the plugin-manager singleton; initialize() is the first thing
@@ -123,6 +123,15 @@ class TestKVMRunnerSelection(unittest.TestCase):
 
         self.assertEqual(self.mock_kvmqemu.from_installation.call_args.args[0], "system")
         self.assertNotIn("-accel", qemu.panda_args)
+
+    def test_runtime_metadata_names_the_image(self):
+        self._configure(None)
+        with patch.dict("os.environ", CONTAINER_IMAGE="rehosting/penguin:v1", CONTAINER_IMAGE_ID="sha256:abc"):
+            self._run()
+        metadata = self.mock_metadata.call_args.args[1]
+        self.assertEqual(metadata["image"], "rehosting/penguin:v1")
+        self.assertEqual(metadata["image_id"], "sha256:abc")
+        self.assertTrue(metadata["penguin_version"])
 
     def test_rejects_panda_mode(self):
         self._configure("panda")

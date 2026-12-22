@@ -12,7 +12,7 @@ import atexit
 from contextlib import contextmanager, closing
 from pathlib import Path
 from time import sleep
-from penguin import getColoredLogger, plugins
+from penguin import VERSION, getColoredLogger, plugins
 
 from .common import (yaml, style_config_for_dump, get_inits_from_proj, ignoring_graceful_stop,
                      EMULATION_STOP)
@@ -1071,6 +1071,11 @@ def run_config(
         "output": out_dir,
         "container_ip": os.environ.get("CONTAINER_IP"),
         "container_name": os.environ.get("CONTAINER_NAME"),
+        # From the host wrapper: the image as it was named, and its ID if the
+        # image was already on the host when the run started.
+        "image": os.environ.get("CONTAINER_IMAGE"),
+        "image_id": os.environ.get("CONTAINER_IMAGE_ID"),
+        "penguin_version": VERSION,
         "root_shell": root_shell_enabled,
         "guest_cmd": conf["core"].get("guest_cmd", False),
         "telnet_port": telnet_port,

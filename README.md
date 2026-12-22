@@ -108,6 +108,13 @@ docker run rehosting/penguin penguin_install | sudo sh
 docker run rehosting/penguin penguin_install.local | sh
 ```
 
+### Pinning a version
+`penguin` runs `rehosting/penguin:latest` unless told otherwise. To pin a project to
+a release, put the image name in a `.penguin-image` file in the project or any directory
+above it (for example `rehosting/penguin:v3.1.0`). The project is searched first, then
+the current directory. `--image` and `PENGUIN_IMAGE` override the file. Each run
+records the image and Penguin version it used in `results/<n>/runtime.yaml`.
+
 
 ## Local development from source
 
