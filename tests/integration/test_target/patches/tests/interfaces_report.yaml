@@ -13,12 +13,13 @@ plugins:
         file: interfaces.yaml
         strings:
           - "complete: true"
+          - "already has an interface with that name (driver: dummy)"
           - "- name: lo\n  provider: kernel\n"
           - "- name: rpt0\n  provider: igloo\n"
           - "- name: rptk0\n  provider: kernel\n"
           # dummy0 is listed in netdevs, but the kernel's own device has the name.
           - "- name: dummy0\n  provider: kernel\n"
-          - "driver: dummy\n  carrier: true\n  configured: true\n  name_taken: true\n"
+          - "driver: dummy\n  carrier: true\n  configured: true\n"
 
 netdevs:
   - rpt0

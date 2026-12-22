@@ -469,6 +469,16 @@ jobs:
         if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'mipsel' && matrix.kernel == '4.10' && !matrix.fixture }}
         run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} --warn-report-only -t external_network.yaml
 
+      # Interface names chosen in the config: QEMU's NICs renamed before the
+      # firmware starts.
+      - name: Isolated fixture -- interfaces_swap (mipsel/4.10 only)
+        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'mipsel' && matrix.kernel == '4.10' && !matrix.fixture }}
+        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} --warn-report-only -t interfaces_swap.yaml
+
+      - name: Isolated fixture -- interfaces_igloo (x86_64/6.13 only)
+        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'x86_64' && matrix.kernel == '6.13' && !matrix.fixture }}
+        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t interfaces_igloo.yaml
+
       # Guest-built syscall log rows (syscalls_logger guest_rows, on by
       # default) against the host's own rendering of the same events: the
       # fixture sets verify_guest_rows (see syscalls_logger._verify_row). The
