@@ -1,0 +1,52 @@
+# core.network and network.external together: two working NICs with different
+# MACs, neither of them QEMU's shared default one. 85_external_net.sh finds the
+# network.external NIC and sets it up, and the other virtio devices keep
+# working. On MIPS both NICs need a PCI slot that has an interrupt line.
+# Sets the network for the whole guest, so it is NOT in base_config.yaml. Run
+# it on its own (CI does, on one MIPS cell):
+#   test.py -t external_network.yaml
+core:
+  network: true
+network:
+  external: {}
+plugins:
+  verifier:
+    conditions:
+      external_network:
+        type: file_contains
+        file: console.log
+        string: "/tests/external_network.sh PASS"
+static_files:
+  /tests/external_network.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      fail=0
+      for d in /sys/bus/virtio/devices/*; do
+        drv=$($BB readlink $d/driver)
+        echo "${d##*/} type=$($BB cat $d/device) driver=${drv##*/}"
+        [ -n "$drv" ] || { echo "no driver bound to ${d##*/}"; fail=1; }
+      done
+      # The script ran before any test, so check what it left behind first.
+      $BB ip addr; $BB ip route
+      ext=""; macs=""; nics=0
+      for n in /sys/bus/virtio/drivers/virtio_net/virtio*/net/*; do
+        [ -e $n ] || continue
+        nics=$((nics+1)); mac=$($BB cat $n/address); n=${n##*/}
+        case "$macs" in *$mac*) echo "$n: MAC $mac is used twice"; fail=1;; esac
+        [ "$mac" != 52:54:00:12:34:56 ] || { echo "$n has QEMU's default MAC"; fail=1; }
+        macs="$macs $mac"
+        [ "$mac" != "$IGLOO_EXT_MAC" ] || ext=$n
+      done
+      [ $nics -eq 2 ] || { echo "expected 2 NICs, found $nics"; fail=1; }
+      [ -n "$ext" ] || { echo "no NIC has MAC '$IGLOO_EXT_MAC'"; fail=1; }
+      $BB ip addr show dev "$ext" | $BB grep -q "inet 10.0.2.15/24" || { echo "$ext has no address"; fail=1; }
+      $BB ip route | $BB grep -q "^default via 10.0.2.2 dev $ext" || { echo "no default route on $ext"; fail=1; }
+      for n in /sys/bus/virtio/drivers/virtio_net/virtio*/net/*; do
+        n=${n##*/}
+        $BB ip link set $n up
+        $BB udhcpc -i $n -n -q -s /bin/true || { echo "no DHCP lease on $n"; fail=1; }
+      done
+      exit $fail

@@ -50,6 +50,7 @@ patches:
   - ./patches/tests/owned_iface.yaml
   - ./patches/tests/netdevs.yaml
   - ./patches/tests/netdev_ethernet.yaml
+  - ./patches/tests/default_nic.yaml
   - ./patches/tests/netdev_auto_register.yaml
   - ./patches/tests/netdev_names.yaml
   - ./patches/tests/proc_mtd_dynamic.yaml

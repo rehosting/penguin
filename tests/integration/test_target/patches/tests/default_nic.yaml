@@ -1,0 +1,34 @@
+# The QEMU NIC of a guest whose config says nothing about networking. armel,
+# aarch64 and loongarch64 have one, eth0, with NAT and DHCP; no other arch has
+# one that the guest kernel drives.
+plugins:
+  verifier:
+    conditions:
+      default_nic:
+        type: file_contains
+        file: console.log
+        string: "/tests/default_nic.sh PASS"
+static_files:
+  /tests/default_nic.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      nics=""
+      for n in /sys/bus/virtio/drivers/virtio_net/virtio*/net/*; do
+        [ -e $n ] && nics="$nics ${n##*/}"
+      done
+      echo "$($BB uname -m): QEMU NICs:$nics"
+      case "$($BB uname -m)" in
+        arm*|aarch64|loongarch64) ;;
+        *) [ -z "$nics" ]; exit;;
+      esac
+      [ "$nics" = " eth0" ] || exit 1
+      pci=$($BB readlink -f /sys/class/net/eth0/device)
+      mac=$($BB cat /sys/class/net/eth0/address)
+      echo "eth0: $mac $pci"
+      case "$pci" in */0000:00:01.0/*) ;; *) echo "eth0 is not in slot 1"; exit 1;; esac
+      [ "$mac" != 52:54:00:12:34:56 ] || { echo "eth0 has QEMU's shared MAC"; exit 1; }
+      $BB ip link set eth0 up
+      $BB udhcpc -i eth0 -n -q -s /bin/true

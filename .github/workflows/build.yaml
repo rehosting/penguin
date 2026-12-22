@@ -463,6 +463,12 @@ jobs:
         if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'mipsel' && matrix.kernel == '4.10' && !matrix.fixture }}
         run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} --warn-report-only -t core_network.yaml
 
+      # The same with network.external on top: a second NIC, which needs the
+      # other free MIPS slot.
+      - name: Isolated fixture -- external_network (mipsel/4.10 only)
+        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'mipsel' && matrix.kernel == '4.10' && !matrix.fixture }}
+        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} --warn-report-only -t external_network.yaml
+
       # Guest-built syscall log rows (syscalls_logger guest_rows, on by
       # default) against the host's own rendering of the same events: the
       # fixture sets verify_guest_rows (see syscalls_logger._verify_row). The
