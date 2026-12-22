@@ -4,33 +4,50 @@
 # This script is run as ./penguin_install.local | sh
 
 echo "#!/bin/bash"
-echo "mkdir -p \$HOME/.local/bin"
+echo 'mkdir -p "$HOME/.local/bin"'
 
 echo "cat << 'EOF' > ~/.local/bin/penguin"
 printf "%s" "$(cat /usr/local/src/penguin_wrapper)"
 echo
 echo "EOF"
 
-# Make the script executable and add its directory to PATH, once. The grep also
-# matches the line earlier versions of this installer appended.
+# Make the script executable and add its directory to PATH, once. Any line that
+# already does so counts, such as the one earlier versions of this installer
+# appended.
 cat << 'SCRIPT'
 chmod +x "$HOME/.local/bin/penguin"
 echo "Penguin installed to ~/.local/bin/penguin"
 
+line='export PATH="$HOME/.local/bin:$PATH"'
 case "${SHELL##*/}" in
-    bash) rc="$HOME/.bashrc" ;;
+    bash)
+        rc="$HOME/.bashrc"
+        if [ "$(uname)" = Darwin ]; then
+            # Terminal opens login shells there: they read the first of these
+            # that exists, and not .bashrc.
+            rc="$HOME/.bash_profile"
+            for f in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+                if [ -f "$f" ]; then rc="$f"; break; fi
+            done
+        fi
+        ;;
     zsh) rc="${ZDOTDIR:-$HOME}/.zshrc" ;;
+    fish)
+        rc="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+        line='set -gx PATH "$HOME/.local/bin" $PATH'
+        ;;
     *) rc="$HOME/.profile" ;;
 esac
 case ":$PATH:" in
     *":$HOME/.local/bin:"*) ;;
     *)
-        if ! grep -qsF '$HOME/.local/bin:$PATH' "$rc"; then
-            echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$rc"
+        if ! grep -v '^[[:space:]]*#' "$rc" 2>/dev/null | grep -i path | grep -qF '.local/bin'; then
+            mkdir -p "$(dirname "$rc")"
+            echo "$line" >> "$rc"
             echo "Added ~/.local/bin to your PATH in $rc"
         fi
         echo "To use it in this shell, run:"
-        echo "  . $rc"
+        echo "  . \"$rc\""
         ;;
 esac
 echo
@@ -51,8 +68,10 @@ if docker image inspect rehosting/fw2tar >/dev/null 2>&1 \
     && ! docker image inspect rehosting/fw2tar | grep -qi penguin; then
     echo "Keeping your existing rehosting/fw2tar image. To use Penguin's copy of fw2tar instead, run:"
     echo "  docker image tag rehosting/penguin rehosting/fw2tar"
-else
-    docker image tag rehosting/penguin rehosting/fw2tar
+elif docker image tag rehosting/penguin rehosting/fw2tar; then
     echo "Tagged rehosting/penguin as rehosting/fw2tar, the image fw2tar runs"
+else
+    echo "Could not tag rehosting/penguin as rehosting/fw2tar, the image fw2tar runs. With podman, run:"
+    echo "  podman image tag rehosting/penguin rehosting/fw2tar"
 fi
 SCRIPT

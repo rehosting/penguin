@@ -25,8 +25,10 @@ if docker image inspect rehosting/fw2tar >/dev/null 2>&1 \
     && ! docker image inspect rehosting/fw2tar | grep -qi penguin; then
     echo "Keeping your existing rehosting/fw2tar image. To use Penguin's copy of fw2tar instead, run:"
     echo "  docker image tag rehosting/penguin rehosting/fw2tar"
-else
-    docker image tag rehosting/penguin rehosting/fw2tar
+elif docker image tag rehosting/penguin rehosting/fw2tar; then
     echo "Tagged rehosting/penguin as rehosting/fw2tar, the image fw2tar runs"
+else
+    echo "Could not tag rehosting/penguin as rehosting/fw2tar, the image fw2tar runs. With podman, run:"
+    echo "  podman image tag rehosting/penguin rehosting/fw2tar"
 fi
 SCRIPT

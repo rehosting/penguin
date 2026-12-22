@@ -179,7 +179,7 @@ def install(tmp_path):
     (tmp_path / "wrapper").write_text("#!/bin/bash\necho wrapper\n")
     bindir = tmp_path / "bin"
     for name in ("fw2tar_install", "fw2tar_install.local"):
-        _executable(bindir / name, "#!/bin/bash\n" + FW2TAR)
+        _executable(bindir / name, "#!/bin/sh\n" + FW2TAR)
     # `docker image inspect` prints $FW2TAR_IMAGE, or fails if it is empty.
     _executable(bindir / "docker", f"""#!/bin/sh
 [ "$2" = inspect ] || {{ echo "$*" >> "{log}"; exit 0; }}
@@ -187,7 +187,7 @@ def install(tmp_path):
 echo "$FW2TAR_IMAGE"
 """)
 
-    def run(script="penguin_install.local", fw2tar_image="", path="", shell="/bin/bash"):
+    def run(script="penguin_install.local", fw2tar_image="", path="", shell="/bin/bash", system="Linux", docker=True):
         text = (RESOURCES / script).read_text()
         text = text.replace("/usr/local/src/penguin_wrapper", str(tmp_path / "wrapper"))
         text = text.replace("/usr/local/bin/fw2tar_install", str(bindir / "fw2tar_install"))
@@ -197,9 +197,12 @@ echo "$FW2TAR_IMAGE"
             generated = generated[generated.index("\nEOF\n") + 5:]
             _executable(bindir / "sudo", "#!/bin/sh\n")
         log.unlink(missing_ok=True)
+        _executable(bindir / "uname", f"#!/bin/sh\necho {system}\n")
+        if not docker:
+            _executable(bindir / "docker", "#!/bin/sh\nexit 1\n")
         proc = subprocess.run(
             ["sh"], input=generated, capture_output=True, text=True, check=True, timeout=60,
-            env={"HOME": str(home), "SHELL": shell, "FW2TAR_IMAGE": fw2tar_image,
+            env={"HOME": str(run.home), "SHELL": shell, "FW2TAR_IMAGE": fw2tar_image,
                  "PATH": f"{bindir}:{os.environ['PATH']}:{path}"})
         return proc.stdout, log.read_text().splitlines() if log.exists() else []
     run.home = home
@@ -230,10 +233,42 @@ def test_nothing_is_added_when_already_on_path(install):
     assert not (install.home / ".bashrc").exists()
 
 
-@pytest.mark.parametrize("shell, rc", [("/bin/zsh", ".zshrc"), ("/bin/dash", ".profile")])
+@pytest.mark.parametrize("shell, rc", [
+    ("/bin/zsh", ".zshrc"), ("/bin/dash", ".profile"), ("/usr/bin/fish", ".config/fish/config.fish")])
 def test_other_shells_use_their_own_file(install, shell, rc):
     install(shell=shell)
-    assert _path_lines(install.home / rc) and not (install.home / ".bashrc").exists()
+    assert len(_path_lines(install.home / rc)) == 1 and not (install.home / ".bashrc").exists()
+    install(shell=shell)
+    assert len(_path_lines(install.home / rc)) == 1
+
+
+@pytest.mark.parametrize("existing, rc", [
+    ([], ".bash_profile"), ([".profile"], ".profile"), ([".profile", ".bash_profile"], ".bash_profile")])
+def test_bash_on_macos_uses_the_login_file(install, existing, rc):
+    # Its Terminal opens login shells, which do not read .bashrc. They read
+    # the first of these files only, so a new one must not hide an old one.
+    for f in existing:
+        (install.home / f).write_text("# mine\n")
+    install(system="Darwin")
+    assert [f.name for f in install.home.iterdir() if f.is_file() and _path_lines(f)] == [rc]
+
+
+def test_a_commented_line_does_not_count(install):
+    (install.home / ".bashrc").write_text('# export PATH="$HOME/.local/bin:$PATH"\n')
+    install()
+    assert len(_path_lines(install.home / ".bashrc")) == 2
+
+
+def test_a_home_with_a_space(install, tmp_path):
+    install.home = tmp_path / "my home"
+    install.home.mkdir()
+    install()
+    assert os.access(install.home / ".local/bin/penguin", os.X_OK)
+
+
+def test_no_success_message_when_the_tag_fails(install):
+    # e.g. only podman is installed
+    assert "Tagged" not in install(docker=False)[0]
 
 
 TAG = "image tag rehosting/penguin rehosting/fw2tar"
