@@ -124,7 +124,7 @@ def test_unwinder_names_functions_by_file_offset(tmp_path, monkeypatch, path, ba
 
     def name(ip):
         regs = types.SimpleNamespace(get_pc=lambda: ip, get_sp=lambda: 0x1000, REG_NAMES=(),
-                                     get_register=lambda r: None)
+                                     get_register=lambda r: None, get_retaddr_portal=lambda: iter(()))
         return drive(lp.plugin.unwind(regs))[0]["repr"]
 
     assert name(base + 0x2010) == f"{path}!work+0x0"

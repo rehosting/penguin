@@ -139,6 +139,7 @@ class StackUnwinder(Plugin):
         sorted_syms = self._reverse_sym_cache.get(path, [])
         if not sorted_syms:
             return "unknown", 0
+        # (offset + 1, "") sorts after every symbol that starts at offset
         idx = bisect.bisect_left(sorted_syms, (offset + 1, ""))
         if idx == 0:
             return "unknown", 0
@@ -216,8 +217,13 @@ class StackUnwinder(Plugin):
                 map_offset = current_ip - mapping.base
                 # Without an inode it is anonymous memory next to the file's.
                 if mapping.inode and module_name and not module_name.startswith("["):
+                    # A caller's ip is the return address. Look up the call
+                    # before it: a call that ends its function returns to the
+                    # start of the next one.
+                    back = 1 if depth else 0
                     sym_name, sym_diff = self._resolve_symbol(
-                        module_name, map_offset + mapping.offset)
+                        module_name, map_offset + mapping.offset - back)
+                    sym_diff += back
 
             repr_str = f"{current_ip:#x}"
             if sym_name != "unknown":
@@ -234,8 +240,21 @@ class StackUnwinder(Plugin):
             next_state = None
             method = "failed"
 
+            # 0. At the first instruction of a function nothing is saved yet:
+            # the caller is in the return address register (on the stack on
+            # x86), and the frame pointer is still the caller's.
+            if depth == 0 and sym_name != "unknown" and sym_diff == 0:
+                ret = yield from regs.get_retaddr_portal()
+                if ret and arch.name == "arm":
+                    ret &= ~1  # Thumb caller
+                if ret and any(m.exec and m.base <= ret < m.base + m.size for m in sorted_maps):
+                    e_sp = current_sp + (arch.ptr_size if "x86" in arch.name else 0)
+                    e_regs = {**current_dwarf_regs, dwarf_map["sp_reg"]: e_sp}
+                    next_state = (ret, e_sp, current_fp, e_regs)
+                    method = "return_address"
+
             # 1. DWARF CFI
-            if dwarf_map:
+            if not next_state and dwarf_map:
                 try:
                     # Pass the dict, get back (ret_addr, new_reg_dict)
                     dwarf_res = yield from self._unwind_frame_dwarf(current_ip, current_dwarf_regs, mapping, arch)
@@ -275,7 +294,7 @@ class StackUnwinder(Plugin):
             current_ip, current_sp, current_fp, current_dwarf_regs = next_state
             frames[-1]["method"] = method
 
-            if current_sp in visited_sps:
+            if current_sp in visited_sps and method != "return_address":
                 self.logger.warning(f"  Loop detected at SP {current_sp:#x}")
                 break
             visited_sps.add(current_sp)
