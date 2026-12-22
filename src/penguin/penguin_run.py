@@ -19,6 +19,7 @@ from .common import (yaml, style_config_for_dump, get_inits_from_proj, ignoring_
 from yamlcore import CoreDumper, CoreLoader
 from .defaults import default_plugin_path, vnc_password
 from penguin.penguin_config import _vpn_enabled, load_config
+from .guest_nics import plan_nics
 from .plugin_manager import ArgsBox
 from .utils import hash_image_inputs, get_penguin_kernel_version, boot_fingerprint
 from .q_config import load_q_config, ROOTFS
@@ -204,34 +205,6 @@ def _write_runtime_metadata(out_dir: str, metadata: dict) -> None:
             os.makedirs(parent, exist_ok=True)
         with open(path, "w") as f:
             yaml.dump(metadata, f, default_flow_style=False)
-
-
-DEFAULT_NIC_MAC = "52:54:00:12:34:56"
-
-
-def core_nic_mac(external_mac: str | None) -> str:
-    """MAC of the ``core.network`` NIC: QEMU's usual one, or the next address if
-    ``network.external`` already uses it (that is also its default)."""
-    if (external_mac or "").lower() == DEFAULT_NIC_MAC:
-        return "52:54:00:12:34:57"
-    return DEFAULT_NIC_MAC
-
-
-def guest_nic_args(qemu_arch: str, netdev_id: str, mac: str, onboard_slot: bool = True) -> list[str]:
-    """QEMU arguments for one NIC on user-mode (NAT) networking.
-
-    On malta (all MIPS guests) QEMU assigns PCI slots from 18 up. The VGA card
-    has 18, and only 19-21 of the rest have an interrupt line. The root disk,
-    the shared directory (9p) and vsock use those three, so one more device
-    leaves the last one (vsock or the NIC) without an interrupt and its driver
-    fails to probe. The board's own Ethernet slot, 11, has one and is free: any
-    ``-netdev`` makes QEMU leave out the on-board NIC. ``onboard_slot`` puts the
-    NIC there; it has no effect on other machines.
-    """
-    device = f"virtio-net-pci,netdev={netdev_id},mac={mac}"
-    if onboard_slot and "mips" in qemu_arch:
-        device += ",addr=0x0b"
-    return ["-netdev", f"user,id={netdev_id}", "-device", device]
 
 
 # In-container path where the run publishes its serial-root-shell telnet port,
@@ -682,6 +655,10 @@ def redirect_stdout_stderr(stdout_path, stderr_path):
             print("stdout or stderr is None - cannot restore")
 
 
+def _project_name(proj_dir: str) -> str:
+    return os.path.basename(proj_dir).replace("host_", "")
+
+
 def run_config(
     proj_dir,
     conf_yaml,
@@ -976,7 +953,7 @@ def run_config(
             elif saved_fp != fingerprint:
                 raise ValueError(
                     f"snapshot.boot_from='{snapshot_boot_from}': the boot-frozen "
-                    f"config (kernel, env/append, arch, machine, nvram, netdevs, "
+                    f"config (kernel, env/append, arch, machine, nvram, netdevs, NICs, "
                     f"pseudofile set) changed since this snapshot was saved, so "
                     f"the restored guest state would be incoherent. Re-create the "
                     f"snapshot (snapshot.save_at) or revert the config. "
@@ -1078,10 +1055,13 @@ def run_config(
         # Restore device + RAM state from the named internal snapshot at boot.
         args += ["-loadvm", snapshot_boot_from]
 
-    external_mac = ((conf.get("network") or {}).get("external") or {}).get("mac")
-    if conf["core"].get("network", False):
-        # Connect guest to network if specified
-        args += guest_nic_args(q_config["arch"], "user.0", core_nic_mac(external_mac))
+    nics = plan_nics(conf, q_config["arch"], _project_name(proj_dir))
+    for netdev_id, mac in nics.macs.items():
+        logger.info("Guest NIC '%s' has MAC %s", netdev_id, mac)
+    for warning in nics.warnings:
+        logger.warning(warning)
+    # First of the PCI devices, so that it is the guest's first NIC.
+    args += nics.args
 
     graphics = conf["core"].get("graphics", False)
     show_output_bool = conf["core"].get("show_output", False)
@@ -1259,18 +1239,13 @@ def run_config(
         args += ["-accel", "kvm"]
 
     # Add args from config
-    args += shlex.split(conf["core"].get("extra_qemu_args", ""))
+    args += nics.extra_args
 
     # If we have network args
     if network := conf.get("network", None):
         if "external" in network:
-            mac = network["external"]["mac"]
-            # Only one NIC fits in malta's Ethernet slot.
-            has_core_nic = conf["core"].get("network", False)
-            if has_core_nic and "mips" in q_config["arch"]:
-                logger.warning("core.network and network.external are both set; a MIPS guest "
-                               "has no interrupt line for the second NIC, so one may not work")
-            args += guest_nic_args(q_config["arch"], "ext", mac, onboard_slot=not has_core_nic)
+            mac = nics.external_mac
+            args += nics.external_args
             arg_str = ""
             # Supported in future versions of QEMU
             # if net := network["external"].get("net", None):
@@ -1329,7 +1304,7 @@ def run_config(
     args = {
         "plugins": conf_plugins,
         "conf": ArgsBox(conf),
-        "proj_name": os.path.basename(proj_dir).replace("host_", ""),
+        "proj_name": _project_name(proj_dir),
         "proj_dir": proj_dir,
         "plugin_path": plugin_path,
         "fs": config_fs,

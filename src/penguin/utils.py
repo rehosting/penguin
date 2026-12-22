@@ -20,6 +20,7 @@ from threading import Lock
 from typing import List, Tuple, Any, Optional, Dict
 
 from .defaults import static_dir as STATIC_DIR
+from .guest_nics import plan_nics
 
 logger = penguin.getColoredLogger("utils.get_kernel")
 
@@ -388,6 +389,13 @@ def boot_fingerprint(proj_dir: str, conf: Dict[str, Any]) -> str:
         # logic is mutable and excluded by hashing only the keys.
         "pseudofile_nodes": sorted((conf.get("pseudofiles") or {}).keys()),
     }
+    # The QEMU NICs, if the config says anything about them. A snapshot can only
+    # be loaded into the same set of devices.
+    arch = core.get("arch") or ""
+    qemu_arch = arch_registry.spec(arch).panda_arch if arch_registry.is_known(arch) else arch
+    nics = plan_nics(conf, qemu_arch, "").fingerprint
+    if nics:
+        frozen["nics"] = nics
     blob = json.dumps(frozen, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()
 
