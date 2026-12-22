@@ -254,7 +254,8 @@ penguin_run() {
                 echo "             Useful in iterative loops where an unclean exit leaves the prior container running."
                 echo "  --image: Which image to run. Default: rehosting/penguin:latest"
                 echo "           May also be set via PENGUIN_IMAGE or a .penguin-image file, searched for upwards from the"
-                echo "           project given on the command line, then upwards from the cwd."
+                echo "           project given on the command line, then upwards from the cwd. Its first line is the image name."
+                echo "           (--build ignores the file: a local build must not take a release's name.)"
                 echo "           Precedence: --image > PENGUIN_IMAGE > .penguin-image > rehosting/penguin (built-in default)."
                 echo "  --extra_docker_args: Extra arguments to pass to the container engine. For example --extra_docker_args \"-p 8000:80\" to expose container port 80 on host port 8000."
                 echo "  --docker: Force use of the docker engine."
@@ -1041,7 +1042,16 @@ penguin_run() {
     if ! $build && ! $reproduce && $image_is_default; then
         echo "${BOLD}WARNING:${RESET} using moving image '${image}' (resolves to :latest). Pin a release via --image, PENGUIN_IMAGE, or a .penguin-image file for reproducible runs." >&2
     fi
-    if ! $reproduce && [ -n "$image_file" ]; then
+    if ! $build && ! $reproduce && [ -n "$image_file" ]; then
+        # The file's format is fixed: released wrappers read the first line of
+        # it, less all white space. So an empty first line, a comment or a note
+        # after the name is an error, rather than something only new wrappers
+        # understand.
+        case "$image" in
+            "" | [!A-Za-z0-9[]* | *[!][A-Za-z0-9._:/@-]*)
+                echo "${RED}ERROR:${RESET} the first line of ${image_file} must be an image name and nothing else, such as rehosting/penguin:v3.1.0 (it is '$(head -n1 "$image_file")')." >&2
+                exit 1 ;;
+        esac
         echo "Using image ${image} from ${image_file}" >&2
     fi
 
@@ -1228,12 +1238,12 @@ penguin_run() {
         # (and the resolved image is just the built-in default), build to a
         # local :dev tag instead of clobbering :latest. The same invocation then
         # runs that :dev image. (--build-singularity sets build=true above, so
-        # this covers it too.) Override any time with --image / PENGUIN_IMAGE /
-        # .penguin-image.
-        if ! $image_explicit && [ "$image" = "rehosting/penguin:latest" ]; then
+        # this covers it too.) Override any time with --image / PENGUIN_IMAGE.
+        # A .penguin-image pin names a release, and the build is not that.
+        if ! $image_explicit && { [ "$image" = "rehosting/penguin:latest" ] || [ -n "$image_file" ]; }; then
             image="localhost/penguin:dev"
             echo "No --image given for --build; building and running ${BOLD}$image${RESET} so the local"
-            echo "build doesn't shadow rehosting/penguin:latest. Pass --image to choose another tag."
+            echo "build doesn't shadow a released image. Pass --image to choose another tag."
         fi
         echo "Running with container rebuild (--build) via Nix. Entire image will be rebuilt."
         cd "$(dirname "$(realpath "$0")")"
@@ -1390,7 +1400,8 @@ penguin_run() {
     local image_id
     image_id="$("$ENGINE" image inspect --format '{{.Id}}' "$image" 2>/dev/null)" || image_id=""
     if [ -n "$image_id" ]; then
-        docker_cmd+=("-e" "CONTAINER_IMAGE_ID=$image_id")
+        # podman leaves out docker's "sha256:"
+        docker_cmd+=("-e" "CONTAINER_IMAGE_ID=sha256:${image_id#sha256:}")
     fi
 
     docker_cmd+=("$image")

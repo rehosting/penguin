@@ -35,11 +35,11 @@ esac
 exit 0
 """)
 
-    def run(cwd, *args, **env):
+    def run(cwd, *args, wrapper=WRAPPER, **env):
         log.unlink(missing_ok=True)
         base = {k: v for k, v in os.environ.items() if k != "PENGUIN_IMAGE"}
         proc = subprocess.run(
-            ["bash", str(WRAPPER), "--subnet", "none", *map(str, args)], cwd=cwd,
+            ["bash", str(wrapper), "--subnet", "none", *map(str, args)], cwd=cwd,
             env=dict(base, PENGUIN_CONTAINER_ENGINE=str(engine),
                      PATH=f"{engine.parent}:{os.environ['PATH']}", **env),
             capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
@@ -90,6 +90,67 @@ def test_flag_and_environment_override_the_pin(penguin, tree):
     proj, cwd = tree
     assert _image(penguin(cwd, "run", proj, PENGUIN_IMAGE="env:1")[0]) == "env:1"
     assert _image(penguin(cwd, "--image", "flag:1", "run", proj)[0]) == "flag:1"
+
+
+def _refused(penguin, cwd, *args):
+    with pytest.raises(AssertionError) as e:
+        penguin(cwd, *args)
+    return str(e.value)
+
+
+@pytest.mark.parametrize("pin, image", [
+    ("a/b:v1\r\n", "a/b:v1"),
+    ("  a/b:v1  \nsecond line", "a/b:v1"),
+    ("a/b@sha256:0123abcd", "a/b@sha256:0123abcd"),
+    ("a/b:v1@sha256:0123abcd\n", "a/b:v1@sha256:0123abcd"),
+    ("host.example:5000/a/b_c:v1", "host.example:5000/a/b_c:v1"),
+    ("[::1]:5000/a", "[::1]:5000/a"),
+])
+def test_what_a_pin_may_hold(penguin, tree, pin, image):
+    proj, cwd = tree
+    (proj / ".penguin-image").write_text(pin)
+    assert _image(penguin(cwd, "run", proj)[0]) == image
+
+
+@pytest.mark.parametrize("pin", ["", "\na/b:v1\n", "# our image\na/b:v1\n", "a/b:v1 # why\n", "--privileged\n", "$(id)\n"])
+def test_a_pin_that_is_not_an_image_is_an_error(penguin, tree, pin):
+    # Review: an empty one ran `docker run "" penguin`, and one starting with
+    # a dash was an option of `docker run`.
+    proj, cwd = tree
+    (proj / ".penguin-image").write_text(pin)
+    err = _refused(penguin, cwd, "run", proj)
+    assert f"{proj}/.penguin-image" in err and "first line" in err
+    penguin(cwd, "--image", "flag:1", "run", proj)
+
+
+def test_a_bad_pin_does_not_matter_to_down(penguin, tree):
+    proj, cwd = tree
+    (proj / ".penguin-image").write_text("")
+    with pytest.raises(FileNotFoundError):   # it ran, and started nothing
+        penguin(cwd, "down", proj)
+
+
+@pytest.mark.parametrize("args, built", [
+    ((), "localhost/penguin:dev"),
+    (("--image", "my:tag"), "my:tag"),
+])
+def test_a_local_build_does_not_take_the_pinned_name(penguin, tree, tmp_path, args, built):
+    # Review: `--build` in a project pinned to a release tagged the local
+    # build as that release, so later runs of the pin silently used it.
+    proj, cwd = tree
+    checkout = tmp_path / "checkout"
+    _executable(checkout / "penguin", WRAPPER.read_text())
+    (checkout / "flake.nix").write_text("")
+    _executable(tmp_path / "bin" / "nix", "#!/bin/sh\necho image > result\n")
+    run_args, stderr = penguin(cwd, *args, "--build", "run", proj, wrapper=checkout / "penguin")
+    assert _image(run_args) == built and f"CONTAINER_IMAGE={built}" in run_args
+    assert "pin:project" not in stderr
+
+
+def test_the_image_id_is_the_same_on_podman(penguin, tree):
+    # podman prints the ID without docker's "sha256:".
+    args, _ = penguin(tree[1], "run", tree[0], FAKE_ID="0123abcd")
+    assert "CONTAINER_IMAGE_ID=sha256:0123abcd" in args
 
 
 def test_the_run_is_told_its_image(penguin, tree):
