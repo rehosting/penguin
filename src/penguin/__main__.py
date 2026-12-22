@@ -778,7 +778,7 @@ def refresh(ctx, project_dir, only, jobs, init_plugin_path, enable, disable, upd
 @click.argument("project_dir", type=str)
 @click.option("--config", type=str, help="Path to a config file. Defaults to <project_dir>/config.yaml.")
 @click.option("--output", type=str, default=None, help="The output directory path. Defaults to results/X in project directory where X auto-increments.")
-@click.option("--force", is_flag=True, default=False, help="Forcefully delete output directory if it exists.")
+@click.option("--force", is_flag=True, default=False, help="Delete the output directory first if it exists. Without this, one that is not empty is refused.")
 @click.option("--timeout", type=int, default=None, help="Number of seconds that run/iteration should last. Default is None (must manually kill)")
 @click.option("-a", "--auto", is_flag=True, help="Run in auto mode (don't start telnet shell).")
 @click.option("--from-snapshot", "from_snapshot", type=str, default=None,
@@ -805,13 +805,18 @@ def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
 
     project_dir, config = _resolve_project_and_config(project_dir, config)
 
-    if force and output and os.path.isdir(output):
-        shutil.rmtree(output, ignore_errors=True)
-
     if not os.path.isdir(os.path.join(project_dir, "base")):
         raise ValueError(
             f"Project directory does not contain a 'base' directory: {project_dir}."
         )
+
+    # Empty is fine: the host wrapper creates the directory to map it.
+    if output and os.path.isdir(output) and os.listdir(output):
+        if not force:
+            raise click.ClickException(
+                f"Output directory is not empty: {output}. Use --force to delete what is in it."
+            )
+        shutil.rmtree(output, ignore_errors=True)
 
     if output is None:
         results_base = os.path.join(project_dir, "results")

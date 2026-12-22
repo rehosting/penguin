@@ -816,10 +816,10 @@ def run_config(
     image_filename = f"image_{h}.qcow2"
     config_image = os.path.join(qcow_dir, image_filename)
 
-    # Make sure we have a clean out_dir every time. XXX should we raise an error here instead?
-    if os.path.isdir(out_dir):
-        shutil.rmtree(out_dir)
-    os.makedirs(out_dir)
+    # Results of two runs must not mix, and what is there may be the user's:
+    # `run --force` and `compose --force` have already emptied it if asked to.
+    if os.path.isdir(out_dir) and any(os.scandir(out_dir)):
+        raise ValueError(f"Output directory is not empty: {out_dir}")
 
     # Make sure we have a qcows dir
     if not os.path.isdir(qcow_dir):
