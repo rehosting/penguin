@@ -79,8 +79,11 @@ name of the analysis that produced it:
   the same init candidates under `igloo_init`.
 * `PseudofileFinder.yaml`: Statically-identified `/dev` and `/proc` files that you may later need to model in the rehosting process.
 * `InterfaceFinder.yaml`: Statically-identified network interface names.
-* `ArchId.yaml` / `KernelVersionFinder.yaml`: The detected architecture, and the
-  kernel version chosen for it.
+* `ArchId.yaml`: The detected architecture.
+* `KernelVersionFinder.yaml`: `potential_kernels` are the kernel versions the
+  firmware has modules for, and `source` says where they were found.
+  `selected_kernel` is the kernel the guest will run, which is the closest one
+  available, not necessarily the firmware's own.
 * `ArchIdReport.yaml`: The evidence behind `ArchId.yaml`: ELF counts per
   architecture and per ISA family, binaries of other ISAs that were ignored,
   and any ambiguity (a close runner-up, a tie, or a `/bin/sh` of a different
