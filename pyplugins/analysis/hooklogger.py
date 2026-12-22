@@ -32,6 +32,10 @@ syscalls = plugins.syscalls
 mem = plugins.mem
 osi = plugins.osi
 
+# One format of an action string. The size after the letter reads that many
+# bits from the pointer; ":out" reads it when the function returns.
+FORMAT = re.compile(r'%(?:proc|fd|l[diux]|[diuxXpscb]|[uix](?:8|16|32|64))(?::out)?')
+
 
 class HookLogger(Plugin):
     """
@@ -106,11 +110,9 @@ class HookLogger(Plugin):
         except (ValueError, TypeError):
             target_val = symbol
 
+        is_break, arg_fmts, ret_fmts = self._parse_action(action_str)
         hook_id = self.next_hook_id
         self.next_hook_id += 1
-
-        is_break = 'break' in action_str or 'bp' in action_str
-        arg_fmts, ret_fmts = self._parse_print_formats(action_str)
 
         entry_method = None
         if arg_fmts and len(arg_fmts) == 1:
@@ -174,7 +176,8 @@ class HookLogger(Plugin):
                         # The tgid_pid comes as a 64-bit int: (tgid << 32) | tid
                         # We just need tid for stack matching
                         tgid_pid = kwargs.get('tgid_pid', 0)
-                        self.call_stacks[hook_id][tgid_pid].append(resolved_args)
+                        self.call_stacks[hook_id][tgid_pid].append(
+                            (regs.get_sp() or 0, resolved_args))
                 else:
                     # Print immediately
                     self._log_action(resolved_args, [],
@@ -188,20 +191,19 @@ class HookLogger(Plugin):
             if arg_fmts:
                 tgid_pid = kwargs.get('tgid_pid', 0)
                 stack = self.call_stacks[hook_id][tgid_pid]
+                # Deeper calls whose return was never reported: longjmp, or
+                # more than the 64 nested calls the kernel tracks. Their stack
+                # pointer was below this one's. (On x86 the return itself
+                # moves it up by one word.)
+                sp = (regs.get_sp() or 0) - self.arch_bits // 8
+                while len(stack) > 1 and stack[-1][0] < sp:
+                    stack.pop()
                 if stack:
                     # Pop the raw/partially-resolved args
-                    raw_saved = stack.pop()
+                    _, raw_saved = stack.pop()
 
-                    # FINAL RESOLUTION: Check for deferred items
-                    for arg in raw_saved:
-                        # Identifier for deferred: tuple like ("__DEFERRED__", fmt, val)
-                        if isinstance(arg, tuple) and len(arg) == 3 and arg[0] == "__DEFERRED__":
-                            _, fmt, ptr = arg
-                            # Read memory NOW at exit
-                            val = yield from self._format_value(fmt, ptr)
-                            saved_args.append(val)
-                        else:
-                            saved_args.append(arg)
+                    # FINAL RESOLUTION: read the deferred items now, at exit
+                    saved_args = yield from self._resolve_deferred(raw_saved)
                 else:
                     saved_args = ["<lost-context>"] * len(arg_fmts)
 
@@ -273,43 +275,66 @@ class HookLogger(Plugin):
         return hook_id
 
     def register_syscall(self, name, action_str, pid_filter=None, process_filter=None, logfile=None):
+        is_break, arg_fmts, ret_fmts = self._parse_action(action_str)
         hook_id = self.next_hook_id
         self.next_hook_id += 1
 
-        is_break = 'break' in action_str
-        arg_fmts, _ = self._parse_print_formats(action_str)
-
-        syscall_method = None
-        if arg_fmts and len(arg_fmts) == 1:
-            syscall_method = self._resolve_plugin_method(arg_fmts[0])
+        entry_method = self._resolve_plugin_method(arg_fmts[0]) if len(arg_fmts) == 1 else None
+        exit_method = self._resolve_plugin_method(ret_fmts[0]) if ret_fmts and len(ret_fmts) == 1 else None
+        # Log at return if the action has a return value or an output buffer
+        at_return = ret_fmts is not None or any(f.endswith(':out') for f in arg_fmts)
 
         prefix = f"syscall:{name}"
         self.hooks_by_id[hook_id] = {
             'type': 'syscall', 'raw_action': action_str, 'name': name, 'logfile': logfile, 'handles': []
         }
+        # The arguments of the system call each thread is in
+        pending = self.call_stacks[hook_id]
 
-        def handler(regs, proto, sc, *args):
+        def on_enter(regs, proto, sc, *args):
             if hook_id not in self.hooks_by_id:
                 return
 
-            if syscall_method:
-                yield from syscall_method(regs, proto, sc, *args)
+            if entry_method:
+                yield from entry_method(regs, proto, sc, *args)
+                return
+            saved = yield from self._resolve_values(arg_fmts, args, allow_defer=at_return)
+            if at_return:
+                pending[int(sc.pid)] = saved
             else:
-                vals = []
-                if arg_fmts:
-                    count = len([f for f in arg_fmts if f != '%proc'])
-                    vals = yield from regs.get_args_portal(count, 'syscall')
+                self._log_action(saved, [], prefix, is_break, logfile)
 
-                # Syscalls in this mode are entry-only, so allow_defer=False
-                resolved_args = yield from self._resolve_values(arg_fmts, vals, allow_defer=False)
-                self._log_action(resolved_args, [], prefix, is_break, logfile)
+        def on_return(regs, proto, sc, *args):
+            if hook_id not in self.hooks_by_id:
+                return
 
-        h = syscalls.syscall(
-            name_or_pattern=name,
-            comm_filter=process_filter,
-            pid_filter=pid_filter
-        )(handler)
-        self.hooks_by_id[hook_id]['handles'].append(('syscall', h))
+            saved = pending.pop(int(sc.pid), None)
+            if exit_method:
+                yield from exit_method(regs, proto, sc, *args)
+                return
+            if entry_method:
+                saved = []
+            elif saved is None:
+                # The hook was added while this call was running
+                saved = yield from self._resolve_values(arg_fmts, args)
+            else:
+                saved = yield from self._resolve_deferred(saved)
+            retval = int(sc.retval) & self.ptr_mask
+            rets = yield from self._resolve_values(ret_fmts or [], [retval])
+            self._log_action(saved, rets, prefix, is_break, logfile, is_ret=ret_fmts is not None)
+
+        def add(handler, **when):
+            h = syscalls.syscall(
+                name_or_pattern=name,
+                comm_filter=process_filter,
+                pid_filter=pid_filter,
+                **when
+            )(handler)
+            self.hooks_by_id[hook_id]['handles'].append(('syscall', h))
+
+        add(on_enter, on_enter=True)
+        if at_return:
+            add(on_return, on_return=True)
 
         target_log = logfile if logfile else "Logger"
         self.logger.info(
@@ -352,17 +377,34 @@ class HookLogger(Plugin):
             return None
         return None
 
-    def _parse_print_formats(self, action_str):
-        body = re.sub(r'^print\s*\(?', '', action_str,
-                      flags=re.IGNORECASE).rstrip(')')
-        if '=' in body:
-            parts = body.split('=', 1)
-            arg_fmts = [f.strip() for f in parts[0].split(',') if f.strip()]
-            ret_fmts = [f.strip() for f in parts[1].split(',') if f.strip()]
-            return arg_fmts, ret_fmts
-        else:
-            fmts = [f.strip() for f in body.split(',') if f.strip()]
-            return fmts, None
+    def _parse_action(self, action_str):
+        """
+        Split ``[bp|break] [print] [name](formats) [= formats]`` into
+        ``(is_break, arg_fmts, ret_fmts)``. The parentheses may be left out
+        when there is no name; ``ret_fmts`` is None without a ``=``.
+        Raises ValueError for anything else.
+        """
+        body = action_str.strip()
+        is_break = False
+        m = re.match(r'(bp|break)\b(?!\s*\()\s*', body, re.IGNORECASE)
+        if m:
+            is_break = True
+            body = body[m.end():]
+        body = re.sub(r'^print\b\s*', '', body, flags=re.IGNORECASE)
+
+        args, has_ret, rets = body.partition('=')
+        parts = []
+        for part in (args, rets):
+            m = re.fullmatch(r'[^()%,]*\((.*)\)\s*', part)
+            fmts = [f.strip() for f in (m.group(1) if m else part).split(',')]
+            fmts = [f for f in fmts if f]
+            for fmt in fmts:
+                if not (FORMAT.fullmatch(fmt) or (len(fmts) == 1 and self._resolve_plugin_method(fmt))):
+                    raise ValueError(
+                        f"Can't read '{fmt}' in action '{action_str}'. Expected e.g. "
+                        "'sys_read(%fd, %s:out, %d) = %d'; see docs/hooklogger.md")
+            parts.append(fmts)
+        return is_break, parts[0], parts[1] if has_ret else None
 
     def _resolve_values(self, fmts, vals, allow_defer=False):
         """
@@ -405,6 +447,16 @@ class HookLogger(Plugin):
                     out.append("?")
         return out
 
+    def _resolve_deferred(self, args):
+        """Read the ``:out`` arguments that _resolve_values left for later."""
+        out = []
+        for arg in args:
+            # Identifier for deferred: tuple like ("__DEFERRED__", fmt, val)
+            if isinstance(arg, tuple) and len(arg) == 3 and arg[0] == "__DEFERRED__":
+                arg = yield from self._format_value(arg[1], arg[2])
+            out.append(arg)
+        return out
+
     def _log_action(self, arg_strs, ret_strs, prefix, is_break, logfile=None, is_ret=False):
         if is_break:
             self.logger.warning(f"Dynamic Breakpoint: {prefix}")
@@ -437,10 +489,20 @@ class HookLogger(Plugin):
     def _format_value(self, fmt, val):
         if val is None:
             return "nil"
+        if val < 0:
+            val &= self.ptr_mask
+        # As in C: %d and %u are 32-bit ints, whose upper register half on a
+        # 64-bit guest is not part of the value; %ld and %lu are full width.
         if fmt in ['%d', '%i']:
-            return str(self._to_signed(val))
+            return str(self._to_signed(val & 0xffffffff, 32))
         if fmt == '%u':
-            return str(val)
+            return str(val & 0xffffffff)
+        if fmt in ['%ld', '%li']:
+            return str(self._to_signed(val & self.ptr_mask))
+        if fmt == '%lu':
+            return str(val & self.ptr_mask)
+        if fmt == '%lx':
+            fmt = '%x'
         if fmt in ['%x', '%X']:
             return f"{val:x}" if fmt == '%x' else f"{val:X}"
         if fmt == '%p':
@@ -451,6 +513,7 @@ class HookLogger(Plugin):
             return str(bool(val))
 
         if fmt == '%fd':
+            val = self._to_signed(val & 0xffffffff, 32)
             try:
                 name = yield from osi.get_fd_name(val)
                 return f"{val}({name or '?'})"
