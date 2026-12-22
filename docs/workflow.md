@@ -72,11 +72,17 @@ regenerates `static/` and `static_patches/` to match.
   project already has. It keeps your `config.yaml` and your edits to
   `static_patches/`.
 * `penguin init --force NEW.rootfs.tar.gz --output projects/stride` starts again
-  from a different filesystem. It writes a new `config.yaml`, `static/` and
-  `static_patches/`, and moves the old ones to `old_init/<n>/`. Everything else
-  in the project stays, so your `patch_*.yaml` files, `patches/` and
-  `plugins.d/` still apply to the new config. Delete the directory yourself if
-  you want an empty project.
+  from a different filesystem. It writes a new `config.yaml`, `static/`,
+  `static_patches/` and `base/fs.tar.gz`, and moves the old ones to
+  `old_init/<n>/`. (If the filesystem is the same as before, `base/fs.tar.gz`
+  stays where it is.) Everything else in the project stays, so your
+  `patch_*.yaml` files, `patches/` and `plugins.d/` still apply to the new
+  config. Delete the directory yourself if you want an empty project.
+
+If `init --force` fails or you stop it, it moves the old files back. If penguin
+is killed outright, they are still in `old_init/<n>/`: run `init --force` again,
+or move them back yourself. Delete `old_init/` when you no longer need it; each
+different filesystem keeps its archive there.
 
 ### Static analysis outputs
 

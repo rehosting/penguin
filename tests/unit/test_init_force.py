@@ -3,14 +3,20 @@
 It used to delete the whole project directory: hand-written patches, plugins
 and results included.
 """
+import errno
+import fcntl
+import os
+import signal
 import subprocess
 import tarfile
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 import penguin.__main__ as main
 import penguin.gen_config as gen_config
+import penguin.init_force as init_force
 from penguin.gen_config import ConfigBuilder
 
 USER_FILES = {
@@ -38,11 +44,12 @@ def write(root, files):
 def project(tmp_path, monkeypatch):
     """An existing project, with config generation replaced by a stub."""
     proj = tmp_path / "proj"
-    write(proj, {**USER_FILES, **GENERATED, "base/fs.tar.gz": "old rootfs"})
+    write(proj, {**USER_FILES, **GENERATED, "base/fs.tar.gz": "previous rootfs"})
     (tmp_path / "fw.tar.gz").write_text("new rootfs")
 
     def fake_gen(rootfs, out, output, *args, **kwargs):
         assert not out.exists(), "a stale config.yaml would hide a failed init"
+        write(out.parent, {"base/fs.tar.gz": Path(rootfs).read_text()})
         out.write_text("fresh: config\n")
         return str(out)
 
@@ -72,6 +79,9 @@ def test_force_moves_old_generated_files_aside(project):
     assert init(project, "--force").exit_code == 0
     assert (project / "old_init/0/config.yaml").read_text() == "edited: config\n"
     assert (project / "old_init/1/config.yaml").read_text() == "fresh: config\n"
+    # init runs as root in the container: the user must be able to delete these.
+    assert (project / "old_init").stat().st_mode & 0o777 == 0o777
+    assert (project / "old_init/0").stat().st_mode & 0o777 == 0o777
 
 
 def test_force_clears_extraction_left_by_a_killed_init(project):
@@ -103,6 +113,165 @@ def test_init_from_the_projects_own_archive(tmp_path, monkeypatch):
     assert archive.read_bytes() == before
 
 
+# --- When it cannot work: say why, and leave the project as it was ---
+
+not_root = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permissions")
+
+
+def tree(root):
+    """Every path under root, with file contents and link targets."""
+    out = {}
+    for d, dirs, files in os.walk(root):
+        for name in dirs + files:
+            path = os.path.join(d, name)
+            if os.path.islink(path):
+                out[path] = os.readlink(path)
+            else:
+                out[path] = open(path, "rb").read() if name in files else None
+    return out
+
+
+def gen_stub(monkeypatch, effect):
+    """Replace config generation by one that does some work, then ``effect``."""
+    def gen(rootfs, out, output, *args, **kwargs):
+        write(out.parent, {"static/new.yaml": "partial", "static_patches/new.yaml": "partial",
+                           "base/fs.tar.gz": "partial", "base/extracted/etc/passwd": "x"})
+        return effect(out)
+    monkeypatch.setattr(main, "fakeroot_gen_config", gen)
+
+
+@not_root
+@pytest.mark.parametrize("name", [".", "base", "static", "static_patches", "old_init"])
+@pytest.mark.parametrize("mode", [0o555, 0o000])
+def test_directory_without_write_access(project, name, mode):
+    (project / "old_init/0").mkdir(parents=True)
+    before = tree(project)
+    locked = project / name
+    locked.chmod(mode)
+    try:
+        result = init(project, "--force")
+    finally:
+        locked.chmod(0o755)
+    assert result.exit_code == 1
+    assert f"chmod -R u+rwX {locked}" in result.output
+    assert tree(project) == before
+    # Following the advice is enough.
+    assert init(project, "--force").exit_code == 0
+
+
+@pytest.mark.parametrize("code, advice", [
+    (errno.EPERM, "chattr"), (errno.EBUSY, "mount point"),
+    (errno.EXDEV, "different filesystem"), (errno.EIO, "Input/output error")])
+@pytest.mark.parametrize("fails_on", ["config.yaml", "static", "static_patches", "fs.tar.gz"])
+def test_move_fails_halfway(project, monkeypatch, code, advice, fails_on):
+    before = tree(project)
+    real = os.rename
+
+    def rename(src, dst):
+        if os.path.basename(src) == fails_on and "old_init" in str(dst):
+            raise OSError(code, os.strerror(code), src)
+        real(src, dst)
+
+    monkeypatch.setattr(os, "rename", rename)
+    result = init(project, "--force")
+    assert result.exit_code == 1
+    assert advice in result.output and fails_on in result.output
+    assert tree(project) == before
+
+
+def test_other_owner_is_told_to_chown(project, monkeypatch):
+    before = tree(project)
+    real = os.access
+    monkeypatch.setattr(os, "access", lambda p, m: p != str(project) and real(p, m))
+    monkeypatch.setattr(os, "geteuid", lambda: 12345)
+    result = init(project, "--force")
+    assert result.exit_code == 1
+    assert f'sudo chown -R "$(id -u)" {project}' in result.output
+    assert tree(project) == before
+
+
+def test_container_paths_are_explained():
+    e = OSError(errno.EBUSY, os.strerror(errno.EBUSY))
+    assert "path on the host" in init_force._explain(e, "/host_projects/fw/static", "/host_projects/fw")
+    assert "path on the host" not in init_force._explain(e, "/work/fw/static", "/work/fw")
+
+
+def interrupt(out):
+    raise KeyboardInterrupt
+
+
+def terminate(out):
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+@pytest.mark.parametrize("effect", [lambda out: None, interrupt, terminate])
+def test_failed_generation_puts_everything_back(project, monkeypatch, effect):
+    # Ignored here, so that a regression does not kill pytest.
+    old = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        before = tree(project)
+        gen_stub(monkeypatch, effect)
+        assert init(project, "--force").exit_code != 0
+        assert tree(project) == before
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGTERM, old)
+
+
+def test_second_init_or_refresh_is_refused(project):
+    before = tree(project)
+    fd = os.open(project, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        for args in (["init", str(project.parent / "fw.tar.gz"), "--output", str(project), "--force"],
+                     ["refresh", str(project)]):
+            result = CliRunner().invoke(main.cli, args)
+            assert result.exit_code == 1
+            assert "Another penguin init or refresh is running" in result.output
+    finally:
+        os.close(fd)
+    assert tree(project) == before
+
+
+def test_not_a_penguin_project(project):
+    """config.yaml and static/ are common names in other projects."""
+    other = project.parent / "site"
+    write(other, {"config.yaml": "title: my site\n", "static/site.css": "css"})
+    before = tree(other)
+    result = CliRunner().invoke(
+        main.cli, ["init", str(project.parent / "fw.tar.gz"), "--output", str(other), "--force"])
+    assert result.exit_code == 1
+    assert "does not look like a penguin project" in result.output
+    assert tree(other) == before
+
+
+# --- The archive in base/ ---
+
+def test_old_archive_is_kept_unless_identical(project):
+    assert init(project, "--force").exit_code == 0
+    assert (project / "old_init/0/base/fs.tar.gz").read_text() == "previous rootfs"
+    assert init(project, "--force").exit_code == 0
+    assert not (project / "old_init/1/base").exists()
+    assert (project / "base/fs.tar.gz").read_text() == "new rootfs"
+
+
+@pytest.mark.parametrize("link", ["symlink", "hardlink", "base"])
+def test_files_outside_the_project_are_not_written(project, link):
+    """base/fs.tar.gz or base/ may be a link to the user's original firmware."""
+    shared = project.parent / "shared"
+    (project / "base").rename(shared)
+    if link == "base":
+        (project / "base").symlink_to(shared)
+    else:
+        (project / "base").mkdir()
+        make = os.symlink if link == "symlink" else os.link
+        make(shared / "fs.tar.gz", project / "base/fs.tar.gz")
+
+    assert init(project, "--force").exit_code == 0
+    assert (shared / "fs.tar.gz").read_text() == "previous rootfs"
+    assert (project / "base/fs.tar.gz").read_text() == "new rootfs"
+
+
 def test_truncated_config_is_a_failure(tmp_path, monkeypatch):
     """gen_config can fail after it created config.yaml, e.g. on a full disk."""
     real = subprocess.Popen
@@ -117,3 +286,9 @@ def test_generate_exits_nonzero_on_failure(tmp_path):
         "generate", "--fs", str(tmp_path / "none.tar.gz"),
         "--out", str(tmp_path / "config.yaml"), "--artifacts", str(tmp_path)])
     assert result.exit_code == 1
+
+
+def test_unfinished_first_init_suggests_force(project):
+    (project / "config.yaml").unlink()
+    result = init(project)
+    assert "did not finish" in str(result.exception) and "--force" in str(result.exception)
