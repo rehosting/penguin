@@ -109,6 +109,20 @@ def timing_cmdline_args(archend: str) -> str:
     return args
 
 
+def watchdog_acpi_cmdline_args(pkversion: tuple, smp: int) -> str:
+    """Default soft-lockup and ACPI kernel args (space on both ends).
+
+    We don't pass ``idle=poll``: only x86 reads it, and it makes an idle guest
+    spin, which keeps one host CPU busy for the whole run. A project that wants
+    it can set it in ``core.kernel_cmdline_append``.
+    """
+    # acpi=off blocks x86 secondary-CPU enumeration via MADT; only safe on
+    # single-CPU old kernels where PANDA needs it for determinism.
+    if pkversion < (6, 13) and smp <= 1:
+        return " acpi=off nosoftlockup "
+    return " nosoftlockup "
+
+
 def limit_smp(conf: dict, logger) -> None:
     """Reduce ``core.smp`` in place to what the guest's arch can boot with.
 
@@ -891,12 +905,7 @@ def run_config(
     else:
         append += " IGLOO_CGROUP_MODE=v2 IGLOO_IPTABLES_BACKEND=nft"
 
-    # acpi=off blocks x86 secondary-CPU enumeration via MADT; only safe on
-    # single-CPU old kernels where PANDA needs it for determinism.
-    if pkversion < (6, 13) and (conf["core"].get("smp") or 1) <= 1:
-        append += " idle=poll acpi=off nosoftlockup "
-    else:
-        append += " idle=poll nosoftlockup "
+    append += watchdog_acpi_cmdline_args(pkversion, conf["core"].get("smp") or 1)
     if vpn_enabled:
         append += f" CID={vpn_args['CID']} "
 

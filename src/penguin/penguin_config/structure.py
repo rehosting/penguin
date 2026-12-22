@@ -594,9 +594,12 @@ class Core(PartialModelMixin, BaseModel):
                 "/proc/cmdline. Unlike `env`, these are never diverted to the "
                 "early-boot env blob, so they always reach the kernel cmdline. "
                 "They count against the per-arch COMMAND_LINE_SIZE budget (256 "
-                "bytes on MIPS), so penguin warns/errors if they overflow it."
+                "bytes on MIPS), so penguin warns/errors if they overflow it. "
+                "`idle=poll` makes an x86_64 guest spin instead of halt when it is "
+                "idle, as older Penguin versions did; it keeps one host CPU busy per "
+                "guest CPU."
             ),
-            examples=["nokaslr mem=256M", "igloo_debug=1"],
+            examples=["nokaslr mem=256M", "igloo_debug=1", "idle=poll"],
         ),
     ]
     mem: Annotated[
