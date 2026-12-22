@@ -48,6 +48,7 @@ core:
 """
 
 import logging
+import os
 import posixpath
 import re
 import time
@@ -101,8 +102,8 @@ defaults_header = """\
 #             expert    built-in list applied to every target
 #             implicit  the config has no model for this op (poll says "ready")
 # first/last are seconds since the run started. callers are sampled (hits 1, 2,
-# 4, 8, ...), so a rare caller can be missing. If the run was killed, count and
-# last are from the last sample.
+# 4, 8, ...), so a rare caller can be missing. If the run was killed, the last
+# few samples can be missing too.
 """
 
 mem = plugins.mem
@@ -292,6 +293,7 @@ class PseudofileTracker(Plugin):
         self.file_failures = {}
         self.start_time = time.time()
         self.default_answers = {}  # (path, op, cmd or None) -> record
+        self._next_defaults_dump = 0.0
 
         # 1. Output the Models File
         if self.log_modeled and self.config and "pseudofiles" in self.config:
@@ -480,8 +482,11 @@ class PseudofileTracker(Plugin):
     def count_default_answer(self, path, op, cmd=None, provenance="default"):
         """Portal generator: count one answer from a model Penguin chose.
 
-        Runs on every such access, so it only asks the guest who is calling,
-        and only writes the file, when the count reaches a power of two.
+        Runs on every such access, with the guest stopped. So it only asks the
+        guest who is calling, and only writes the file, when the count reaches a
+        power of two, and it spends at most about 5% of the time on writing:
+        firmware that touches many nodes would otherwise rewrite a large file
+        for each one.
         """
         if not self.log_missing:
             return
@@ -496,7 +501,11 @@ class PseudofileTracker(Plugin):
         caller = yield from self._get_caller()
         if caller:
             rec["callers"].add(caller)
-        self.dump_default_answers()
+        start = time.monotonic()
+        if start >= self._next_defaults_dump:
+            self.dump_default_answers()
+            end = time.monotonic()
+            self._next_defaults_dump = end + 20 * (end - start)
 
     def dump_default_answers(self):
         """Write pseudofiles_defaults.yaml, most-used paths first."""
@@ -511,9 +520,12 @@ class PseudofileTracker(Plugin):
             else:
                 ops.setdefault(op, {})[cmd] = entry
         out = dict(sorted(out.items(), key=lambda kv: get_total_counts(kv[1]), reverse=True))
-        with open(pjoin(self.outdir, outfile_defaults), "w") as f:
+        # Replace the file in one step, so a killed run leaves a whole one.
+        dest = pjoin(self.outdir, outfile_defaults)
+        with open(dest + ".tmp", "w") as f:
             f.write(defaults_header)
             f.write(yaml.dump(out, sort_keys=False))
+        os.replace(dest + ".tmp", dest)
 
     # --- Telemetry & Logging Methods ---
 
