@@ -157,6 +157,32 @@ class KFFITest(Plugin):
         mode = "word mode" if word_mode and stack_args else "8-word driver fallback"
         self.write_result(f"Wide kffi tests passed ({mode})")
 
+    def cdef_size_test(self):
+        """size_t, long and pointers in a cdef struct are the arch's word size.
+        size_t is a typedef from the arch's musl headers. The chars in between
+        make every wrong size move the fields after it."""
+        kffi.cdef("""
+            #include <stddef.h>
+            struct penguin_cdef_sizes {
+                char pad0;
+                size_t size;
+                char pad1;
+                long slong;
+                char pad2;
+                void *ptr;
+            };
+        """)
+        word = self.panda.bits // 8
+        name = "struct penguin_cdef_sizes"
+        got = {f: kffi.ffi.offsetof(name, f) for f in ("size", "slong", "ptr")}
+        got["end"] = kffi.ffi.sizeof(name)
+        want = {"size": word, "slong": 3 * word, "ptr": 5 * word, "end": 6 * word}
+        # An exception here would end the run; the verifier reports the missing line.
+        if got == want:
+            self.write_result("cdef type sizes match the arch")
+        else:
+            self.write_result(f"cdef struct layout: expected {want}, got {got}")
+
     @syscalls.syscall("on_sys_ioctl_return", arg_filters=[0x14, 0x15, 0x17])
     def test_inet6_lookup(self, regs, proto, syscall, fd, op, arg):
         """A real named function of nine parameters (the last four on the stack
@@ -274,6 +300,8 @@ class KFFITest(Plugin):
         assert cdef_inst.magic == 0x1337, "cdef struct member 'magic' mismatch"
         assert cdef_inst.target == 0xdeadbeef, "cdef struct member 'target' mismatch"
         assert kffi.ffi.sizeof("struct penguin_cdef_test") > 0, "cdef struct size is invalid"
+
+        self.cdef_size_test()
 
         self.logger.info("DWARFFI enhancements successfully tested!")
         # ---------------------------------------------------------

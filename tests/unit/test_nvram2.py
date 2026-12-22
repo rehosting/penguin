@@ -68,3 +68,38 @@ def test_key_without_slash_is_ignored(tmp_path):
 def test_logging_enabled_returns_mask(tmp_path):
     lp, _p = _load(tmp_path, log_mask=3)
     assert lp.dispatch("igloo_nvram_logging_enabled", None) == [3]
+
+
+def _boot(tmp_path, monkeypatch, nvram, **args):
+    """Load nvram2 as a run does, __init__ included, minus the lib_inject build.
+    Returns the plugin and the nvram values its guest would start with."""
+    lp = load_pyplugin(str(NVRAM2), outdir=tmp_path, call_init=False, args={
+        "conf": {"nvram": dict(nvram)}, "proj_dir": str(tmp_path),
+        "statedir": str(tmp_path), "persist": True, **args})
+    seen = {}
+    monkeypatch.setitem(type(lp.plugin).__init__.__globals__, "prep_config",
+                        lambda conf, *a, **k: seen.update(conf["nvram"]))
+    lp.plugin.__init__()
+    return lp, seen
+
+
+def test_persisted_sets_reach_the_next_boot(tmp_path, monkeypatch):
+    config = {"wan_proto": "static", "lan_ip": "192.168.1.1"}
+    lp, seen = _boot(tmp_path, monkeypatch, config)
+    assert seen == config
+    lp.dispatch("igloo_nvram_set", None, KEY, "dhcp")
+    lp.dispatch("igloo_nvram_set", None, "/igloo/libnvram_tmpfs/count", "42")
+    lp.dispatch("igloo_nvram_set", None, "/igloo/libnvram_tmpfs/gone", "x")
+    lp.dispatch("igloo_nvram_clear", None, "/igloo/libnvram_tmpfs/gone")
+    lp.plugin.uninit()
+
+    _lp, seen = _boot(tmp_path, monkeypatch, config)
+    assert seen == {"wan_proto": "dhcp", "lan_ip": "192.168.1.1", "count": "42"}
+
+    _lp, seen = _boot(tmp_path, monkeypatch, config, persist=False)
+    assert seen == config
+
+
+def test_persist_without_logging_still_asks_for_sets(tmp_path, monkeypatch):
+    lp, _seen = _boot(tmp_path, monkeypatch, {}, logging=False)
+    assert lp.dispatch("igloo_nvram_logging_enabled", None) == [2]

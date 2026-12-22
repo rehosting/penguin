@@ -333,16 +333,16 @@ def run_test(kernel, arch, image, test_file=None, docs_only=False, execution_mod
 
     # Start from a clean nvram_state.yaml; a test may ship a preset
     # (patches/tests/<test>.state.yaml) to exercise the persistence reload path.
+    # The full suite has one state file too: nvram.yaml's.
     state_dir = Path(TEST_DIR, "state")
     state_dir.mkdir(exist_ok=True)
     state_dest = state_dir / "nvram_state.yaml"
     if state_dest.exists():
         state_dest.unlink()
-    if test_file:
-        state_preset = Path(TEST_DIR, "patches", "tests", f"{Path(test_file).stem}.state.yaml")
-        if state_preset.exists():
-            shutil.copyfile(state_preset, state_dest)
-            logger.info(f"Placed preset nvram_state.yaml from {state_preset.name}")
+    state_preset = Path(TEST_DIR, "patches", "tests", f"{Path(test_file or 'nvram.yaml').stem}.state.yaml")
+    if state_preset.exists():
+        shutil.copyfile(state_preset, state_dest)
+        logger.info(f"Placed preset nvram_state.yaml from {state_preset.name}")
 
     previous_results = latest_results()
     watch = None

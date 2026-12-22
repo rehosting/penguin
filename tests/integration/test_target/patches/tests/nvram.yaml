@@ -1,6 +1,7 @@
 plugins:
   nvram2:
     logging: true
+    persist: true
   verifier:
     conditions:
       nvram_pass:
@@ -17,13 +18,42 @@ plugins:
         type: file_contains
         file: nvram.csv
         string: "test_1,set,42"
+      nvram_miss_logged:
+        type: file_contains
+        file: nvram.csv
+        string: "test_missing,miss,"
+      nvram_unset_logged:
+        type: file_contains
+        file: nvram.csv
+        string: "newkey,clear,"
+      # nvram_clear reports every key it removes; the script never unsets test_foo.
+      nvram_clear_logged:
+        type: file_contains
+        file: nvram.csv
+        string: "test_foo,clear,"
+      # What persist: true leaves for the next boot: the value set after the
+      # clear, and none of the keys removed before it.
+      nvram_set_saved:
+        type: yaml_contains
+        file: ../../state/nvram_state.yaml
+        subkeys:
+          nvram:
+            test_after_clear: "kept"
+      nvram_removed_not_saved:
+        type: file_not_contains
+        file: ../../state/nvram_state.yaml
+        string: "newkey"
 nvram:
   test_1: 1
   test_foo: "foo"
+  # nvram.state.yaml, the saved state this run starts from, has another value.
+  test_last_boot: "from_config"
 lib_inject:
   aliases:
     nvram_get: libinject_nvram_get
     nvram_set: libinject_nvram_set
+    nvram_unset: libinject_nvram_unset
+    nvram_clear: libinject_nvram_clear
 
 static_files:
   /tests/nvram.sh:
@@ -58,6 +88,51 @@ static_files:
       nvram_match test_1 "42" || exit 1
       nvram_set newkey "newval" || exit 1
       nvram_match newkey "newval" || exit 1
+
+      # A value saved by an earlier boot wins over config.yaml's.
+      nvram_match test_last_boot "set_by_firmware" || exit 1
+
+      # A missing key reads as empty.
+      nvram_match test_missing "" || exit 1
+      $test_nvram unset newkey || exit 1
+      nvram_match newkey "" || exit 1
+
+      # The lock: a get of a key that is a FIFO takes the lock, then waits for
+      # a writer. A set in another process must wait until that get is done.
+      # /proc/locks marks a process waiting for a lock with "->".
+      BB=/igloo/utils/busybox
+      NVRAM=/igloo/libnvram_tmpfs
+      holds() { $BB grep -q ": FLOCK .* $1 " /proc/locks; }
+      waits() { $BB grep -q -- "-> FLOCK .* $1 " /proc/locks; }
+      # wait_for <holds|waits> <pid>: fails if the process exits first, or in 60 s
+      wait_for() {
+          i=0
+          while ! $1 $2; do
+              [ $i -lt 60 ] && kill -0 $2 2>/dev/null || return 1
+              i=$((i + 1))
+              $BB sleep 1
+          done
+      }
+      lock_fail() { echo "ERROR: $1" >&2; $BB cat /proc/locks >&2; kill $getter $setter; exit 1; }
+
+      $BB mkfifo $NVRAM/test_fifo || exit 1
+      setter=
+      $test_nvram get test_fifo > /tmp/nvram_fifo &
+      getter=$!
+      wait_for holds $getter || lock_fail "nvram_get did not take the lock"
+      $test_nvram set test_1 "locked" &
+      setter=$!
+      wait_for waits $setter || lock_fail "nvram_set did not wait for the lock"
+      [ "$($BB cat $NVRAM/test_1)" = "42" ] || lock_fail "nvram_set wrote without the lock"
+      echo "from_fifo" > $NVRAM/test_fifo
+      wait $getter || exit 1
+      wait $setter || exit 1
+      [ "$($BB cat /tmp/nvram_fifo)" = "from_fifo" ] || exit 1
+      nvram_match test_1 "locked" || exit 1
+
+      $test_nvram clear || exit 1
+      [ -z "$($BB ls $NVRAM)" ] || { echo "ERROR: keys left after clear" >&2; exit 1; }
+      nvram_set test_after_clear "kept" || exit 1
 
       echo "/tests/nvram.sh PASS"
       exit 0
