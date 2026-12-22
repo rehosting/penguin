@@ -1,0 +1,80 @@
+# A model with a bug must fail the guest's call. The guest used to get what was
+# in the return register: success on mips, part of a kernel pointer on aarch64.
+plugins:
+  model_errors_test: {}
+  verifier:
+    conditions:
+      model_errors:
+        type: file_contains
+        file: shared/tests/pseudofile_model_errors.py/stdout
+        string: "pseudofile_model_errors PASS"
+
+pseudofiles:
+  /dev/merr:
+    read: {model: from_plugin, plugin: model_errors_test, function: bug}
+    write: {model: from_plugin, plugin: model_errors_test, function: bug}
+    ioctl:
+      '*': {model: from_plugin, plugin: model_errors_test, function: bug}
+    poll: {model: from_plugin, plugin: model_errors_test, function: bug}
+    lseek: {model: from_plugin, plugin: model_errors_test, function: bug}
+  /dev/merr_open:
+    open: {model: from_plugin, plugin: model_errors_test, function: bug}
+  /dev/merr_late:
+    read: {model: from_plugin, plugin: model_errors_test, function: bug_late}
+  /dev/merr_once:
+    read: {model: from_plugin, plugin: model_errors_test, function: bug_once}
+  /proc/merr:
+    read: {model: from_plugin, plugin: model_errors_test, function: bug}
+  /sys/merr/value:
+    plugin: model_errors_test:RaisingShow
+
+static_files:
+  /tests/pseudofile_model_errors.py:
+    type: inline_file
+    mode: 0o755
+    contents: |
+      #!/igloo/utils/python3
+      import errno, fcntl, os, select
+
+      failed = []
+
+      def check(what, got, want):
+          print("%s: %r%s" % (what, got, "" if got == want else ", expected %r" % (want,)), flush=True)
+          if got != want:
+              failed.append(what)
+
+      def attempt(f, *args):
+          """The call's result, or the name of the errno it failed with."""
+          try:
+              return f(*args)
+          except OSError as e:
+              return errno.errorcode.get(e.errno, e.errno)
+
+      fd = os.open("/dev/merr", os.O_RDWR)
+      check("ioctl", attempt(fcntl.ioctl, fd, 0x1234, 0), "EIO")
+      check("write", attempt(os.write, fd, b"abcd"), "EIO")
+      check("lseek", attempt(os.lseek, fd, 0, os.SEEK_SET), "EIO")
+      p = select.poll()
+      p.register(fd, select.POLLIN | select.POLLOUT)
+      check("poll", p.poll(0), [])
+      # Large buffer: before the fix the count was a pointer.
+      check("read", attempt(os.read, fd, 4096), "EIO")
+      os.close(fd)
+      check("open", attempt(os.open, "/dev/merr_open", os.O_RDONLY), "EIO")
+
+      def read(path):
+          fd = os.open(path, os.O_RDONLY)
+          try:
+              return attempt(os.read, fd, 64)
+          finally:
+              os.close(fd)
+
+      check("read, answered then failed", read("/dev/merr_late"), "EIO")
+      check("read of a proc file", read("/proc/merr"), "EIO")
+      check("read of a sysfs file", read("/sys/merr/value"), "EIO")
+      check("first read", read("/dev/merr_once"), "EIO")
+      check("second read", read("/dev/merr_once"), b"ok")
+
+      if failed:
+          raise SystemExit("FAIL: " + ", ".join(failed))
+      print("pseudofile_model_errors PASS")

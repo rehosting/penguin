@@ -321,3 +321,9 @@ as the built-ins (generator methods, `ptregs.retval`, `super().__init__(**kwargs
 For a model that owns the *entire* file-operations surface in one class, use a
 backing class instead (`plugin: file:ClassName`) — see
 [plugins.md](plugins.md#pseudofiles).
+
+## When a model raises
+
+If a plugin function or backing class raises an exception, the guest's call fails
+with `EIO` (`poll()` reports no events), and the log has the device and the
+traceback.
