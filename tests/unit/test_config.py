@@ -1230,3 +1230,20 @@ def test_pseudofile_disabled_field():
                                      "/dev/bar": {"read": {"model": "zero"}}})
     assert pf.root["/dev/foo"].disabled is True
     assert pf.root["/dev/bar"].disabled is False
+
+
+@pytest.mark.parametrize("node,model", [
+    ({"read": {"model": "cycle", "val": "x"}}, "cycle"),
+    ({"poll": {"model": "always_ready"}}, "always_ready")])
+def test_models_that_cannot_work_on_sysfs_are_rejected(node, model):
+    err = str(_pf_error({"/sys/a/b": node}))
+    assert "/sys/a/b" in err and f"'{model}'" in err
+    _pf({"/dev/b": node})
+    _pf({"/sys/a/b": {**node, "disabled": True}})
+    _pf({"/sys/a/b": {**node, "plugin": "backing:Cls"}})
+
+
+def test_sysfs_accepts_models_that_work_or_were_suggested():
+    _pf({"/sys/a/b": {"read": {"model": "sequence", "vals": ["1"]},
+                      "write": {"model": "default"},
+                      "ioctl": {"*": {"model": "return_const", "val": 0}}}})

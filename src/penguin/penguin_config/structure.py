@@ -1361,6 +1361,31 @@ _PATH_CLASS_LABEL = {
 }
 
 
+def _check_sysfs_models(path: str, node: "Pseudofile") -> None:
+    """
+    Reject models that can't work on a /sys node.
+
+    A /sys read returns at most one page and then ends, so an endless read
+    can't be served, and nothing calls a poll model there. An ioctl model is
+    never called either, but it is let through: pseudofiles_failures.yaml can
+    suggest one for any path, so existing configs may have it.
+    """
+    read_model = getattr(node.read, "root", node.read)
+    if getattr(read_model, "model", None) == "cycle":
+        raise ValueError(
+            f"pseudofile '{path}': read model 'cycle' can't work on /sys: it "
+            f"never ends, but a /sys read ends after one page. Use 'const_buf' "
+            f"for fixed contents or 'sequence' for successive values."
+        )
+    if node.poll is not None:
+        poll_model = getattr(node.poll, "root", node.poll)
+        raise ValueError(
+            f"pseudofile '{path}': poll model "
+            f"'{getattr(poll_model, 'model', None)}' can't work on /sys: "
+            f"nothing calls it there. Remove it."
+        )
+
+
 def _classify_pseudofile_path(path: str) -> str:
     if path.startswith("/dev/"):
         return "dev"
@@ -1394,6 +1419,9 @@ class Pseudofiles(RootModel):
                         f"on {allowed_labels} nodes (this filesystem does not wire "
                         f"{op}()). Remove it or move the node."
                     )
+            # A backing class owns the node: its read/poll keys are ignored.
+            if cls == "sys" and not node.disabled and not node.plugin:
+                _check_sysfs_models(path, node)
         return self
 
 
