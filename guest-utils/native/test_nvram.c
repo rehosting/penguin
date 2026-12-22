@@ -14,6 +14,8 @@ void print_usage(const char *progname) {
     printf("Commands:\n");
     printf("  get <key>           Get value for the specified key\n");
     printf("  set <key> <value>   Set key to the specified value\n");
+    printf("  get_int <key>       Get the key's value as an integer\n");
+    printf("  set_int <key> <n>   Set key to the specified integer\n");
     printf("  unset <key>         Remove the specified key\n");
     printf("  clear               Remove all keys\n");
     printf("  reuse <key>         Set, get and unset key, all in this process\n");
@@ -75,6 +77,35 @@ int cmd_set(int argc, char *argv[]) {
         fprintf(stderr, "Error: Failed to set %s\n", key);
         return 1;
     }
+}
+
+int cmd_get_int(int argc, char *argv[]) {
+    if (argc < 3) {
+        fprintf(stderr, "Error: get_int command requires a key\n");
+        return 1;
+    }
+
+    int (*real_nvram_get_int)(const char*) = dlsym(RTLD_DEFAULT, "nvram_get_int");
+    if (!real_nvram_get_int) {
+        fprintf(stderr, "Error: nvram_get_int not available: %s\n", dlerror());
+        return 1;
+    }
+    printf("%d\n", real_nvram_get_int(argv[2]));
+    return 0;
+}
+
+int cmd_set_int(int argc, char *argv[]) {
+    if (argc < 4) {
+        fprintf(stderr, "Error: set_int command requires key and value\n");
+        return 1;
+    }
+
+    int (*real_nvram_set_int)(const char*, const int) = dlsym(RTLD_DEFAULT, "nvram_set_int");
+    if (!real_nvram_set_int) {
+        fprintf(stderr, "Error: nvram_set_int not available: %s\n", dlerror());
+        return 1;
+    }
+    return real_nvram_set_int(argv[2], atoi(argv[3])) ? 0 : 1;
 }
 
 int cmd_unset(int argc, char *argv[]) {
@@ -150,6 +181,10 @@ int main(int argc, char *argv[]) {
         return cmd_get(argc, argv);
     } else if (strcmp(command, "set") == 0) {
         return cmd_set(argc, argv);
+    } else if (strcmp(command, "get_int") == 0) {
+        return cmd_get_int(argc, argv);
+    } else if (strcmp(command, "set_int") == 0) {
+        return cmd_set_int(argc, argv);
     } else if (strcmp(command, "unset") == 0) {
         return cmd_unset(argc, argv);
     } else if (strcmp(command, "clear") == 0) {

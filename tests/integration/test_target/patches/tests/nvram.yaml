@@ -18,6 +18,10 @@ plugins:
         type: file_contains
         file: nvram.csv
         string: "test_1,set,42"
+      nvram_set_int_logged:
+        type: file_contains
+        file: nvram.csv
+        string: "test_int,set,-1234"
       nvram_miss_logged:
         type: file_contains
         file: nvram.csv
@@ -40,6 +44,12 @@ plugins:
           nvram:
             test_after_clear: "kept"
             test_foo: "set_again"
+      nvram_set_int_saved:
+        type: yaml_contains
+        file: ../../state/nvram_state.yaml
+        subkeys:
+          nvram:
+            test_int: "-1234"
       nvram_removed_not_saved:
         type: file_not_contains
         file: ../../state/nvram_state.yaml
@@ -49,12 +59,13 @@ plugins:
       nvram_removals_saved:
         type: file_contains
         file: ../../state/nvram_state.yaml
-        string: "removed:\n- test_1\n- test_last_boot\n- test_removed_last_boot\n- test_unset\n"
+        string: "removed:\n- test_1\n- test_int_last_boot\n- test_last_boot\n- test_removed_last_boot\n- test_unset\n"
 nvram:
   test_1: 1
   test_foo: "foo"
   # nvram.state.yaml, the saved state this run starts from, has another value.
   test_last_boot: "from_config"
+  test_int_last_boot: 0
   # nvram.state.yaml says an earlier boot removed this one.
   test_removed_last_boot: "from_config"
   test_unset: "from_config"
@@ -62,6 +73,8 @@ lib_inject:
   aliases:
     nvram_get: libinject_nvram_get
     nvram_set: libinject_nvram_set
+    nvram_get_int: libinject_nvram_get_int
+    nvram_set_int: libinject_nvram_set_int
     nvram_unset: libinject_nvram_unset
     nvram_clear: libinject_nvram_clear
 
@@ -102,7 +115,10 @@ static_files:
       # A value saved by an earlier boot wins over config.yaml's.
       nvram_match test_last_boot "set_by_firmware" || exit 1
 
-      # So does a removal.
+      # nvram_get_int reads an int saved by an earlier boot.
+      [ "$($test_nvram get_int test_int_last_boot)" = "-1234" ] || { echo "ERROR: saved int not read back" >&2; exit 1; }
+
+      # A removal wins over config.yaml too.
       [ ! -e /igloo/libnvram_tmpfs/test_removed_last_boot ] || { echo "ERROR: removed key came back" >&2; exit 1; }
 
       nvram_match test_unset "from_config" || exit 1
@@ -154,6 +170,15 @@ static_files:
       [ -z "$($BB ls $NVRAM)" ] || { echo "ERROR: keys left after clear" >&2; exit 1; }
       nvram_set test_after_clear "kept" || exit 1
       nvram_set test_foo "set_again" || exit 1
+
+      # An int is stored as text, so both getters read it. 50 is the character
+      # "2" as a raw byte, and 1234 starts with a 0 byte on big-endian.
+      for n in 50 1234 -1234; do
+          $test_nvram set_int test_int $n || exit 1
+          [ "$($BB cat $NVRAM/test_int)" = "$n" ] || { echo "ERROR: set_int didn't store $n as text" >&2; exit 1; }
+          [ "$($test_nvram get_int test_int)" = "$n" ] || { echo "ERROR: get_int didn't read $n" >&2; exit 1; }
+          nvram_match test_int "$n" || exit 1
+      done
 
       echo "/tests/nvram.sh PASS"
       exit 0
