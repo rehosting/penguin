@@ -18,10 +18,16 @@ Validate the previously-unverified snapshot paths:
            `--from-snapshot` restore, the vsock chardev reconnects to a fresh
            vhost-device-vsock so `guest_cmd` (guesthopper over vsock) still
            reaches the restored guest.
+  safety : what must hold when things go wrong.  A failed save is reported,
+           leaves the guest running and the older snapshots usable, and makes a
+           stop_after_save run exit with 1; --from-snapshot finds any tag
+           without config help, and names the tags there are; a restored run
+           warns about its hooks; pack takes a second tag or fails.
 
 Usage: python3 snapshot_paths_test.py -i <image> [-a armel] [-k 4.10]
-                                       [-m pack|socket|syscall|guestcmd|all]
+                                       [-m pack|socket|syscall|guestcmd|safety|all]
 """
+import json
 import logging
 import os
 import subprocess
@@ -43,6 +49,11 @@ PENGUIN = str(TEST_DIR.parent.parent.parent / "penguin")
 # Live-mount src/ and pyplugins/ so local edits apply without an image rebuild.
 DEV = os.environ.get("SNAP_TEST_DEV", os.environ.get("SNAP_TEST_PYDEV", "1")) == "1"
 WRAPPER_FLAGS = ["--dev"] if DEV else []
+# The same for containers started without the wrapper.
+DEV_ROOT = os.environ.get("PENGUIN_DEV_ROOT", TEST_DIR.parent.parent.parent)
+DEV_MOUNTS = ["-e", "PYTHONPATH=/pkg:/pengutils:/pyplugins", "-v", f"{DEV_ROOT}/src:/pkg:ro",
+              "-v", f"{DEV_ROOT}/pengutils:/pengutils:ro",
+              "-v", f"{DEV_ROOT}/pyplugins:/pyplugins:ro"] if DEV else []
 
 # httpd on :8000, wait for the bind, then guest-driven snapshot, then stay alive.
 INIT_SELFSAVE = """#!/igloo/utils/sh
@@ -63,6 +74,15 @@ INIT_STAYALIVE = """#!/igloo/utils/sh
 /igloo/utils/busybox echo "snap-init up"
 /igloo/utils/busybox httpd -f -p 8000 -h / &
 while true; do /igloo/utils/busybox sleep 1; done
+"""
+
+# One line per second on the console, with the contents of a modelled file.
+INIT_TICK = """#!/igloo/utils/sh
+while true; do
+  /igloo/utils/busybox echo "tick $(/igloo/utils/busybox cat /proc/snap_cfg 2>&1)"
+  /igloo/utils/busybox sync
+  /igloo/utils/busybox sleep 1
+done
 """
 
 
@@ -90,7 +110,7 @@ def docker_penguin(image, hostdir, *args, log):
     /work — deterministic paths for pure file ops (pack/unpack) without the
     wrapper's path-mapping heuristics."""
     cmd = ["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
-           "-e", "HOME=/tmp", "-v", f"{hostdir}:/work", image, "penguin", *args]
+           "-e", "HOME=/tmp", "-v", f"{hostdir}:/work", *DEV_MOUNTS, image, "penguin", *args]
     logger.info("$ " + " ".join(cmd))
     with open(proj_dir / log, "w") as f:
         r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT)
@@ -113,7 +133,7 @@ def build_project(image, arch, slug):
     return Path(proj_dir, f"projects/empty_fs_{slug}")
 
 
-def write_config(project, kernel, snapshot, init_contents, plugins, core_extra=None):
+def write_config(project, kernel, snapshot, init_contents, plugins, core_extra=None, **extra):
     core = {"kernel": str(kernel), "timeout": 90, "snapshot": snapshot}
     if core_extra:
         core.update(core_extra)
@@ -124,6 +144,7 @@ def write_config(project, kernel, snapshot, init_contents, plugins, core_extra=N
             "/snap_init.sh": {"type": "inline_file", "mode": 73, "contents": init_contents},
         },
         "plugins": plugins,
+        **extra,
     }
     patch_path = project / "patch_snappaths.yaml"
     with open(patch_path, "w") as f:
@@ -233,13 +254,13 @@ def _container_running(name):
     return name in out.stdout.split()
 
 
-def _bg_run(image, cfg, cname, log, *extra,
+def _bg_run(image, cfg, cname, log, *extra, wrapper_flags=(),
             ready_markers=("RemoteCtrl: Listening", ":8000"), timeout_s=90):
     """Launch a `penguin run` in the background and wait until `ready_markers`
     all appear in its (host stdout) log. Returns the Popen so the caller can
     poke the container, then must clean it up."""
     subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
-    cmd = [PENGUIN, "--image", image, *WRAPPER_FLAGS, "--name", cname,
+    cmd = [PENGUIN, "--image", image, *WRAPPER_FLAGS, *wrapper_flags, "--name", cname,
            "run", cfg, *extra]
     logger.info("$ (bg) " + " ".join(cmd))
     proc = subprocess.Popen(cmd, cwd=proj_dir, stdout=open(log, "w"),
@@ -455,18 +476,167 @@ def run_socket(image, arch, kernel):
     logger.info(f"[{slug}] OK: socket-triggered snapshot RESTORED cross-process")
 
 
+def _expect(what, ok):
+    if not ok:
+        raise AssertionError(f"expected: {what}")
+    logger.info(f"OK: {what}")
+
+
+def _exec(cname, *cmd):
+    r = subprocess.run(["docker", "exec", cname, *cmd], capture_output=True, text=True, timeout=120)
+    logger.info(f"$ docker exec {' '.join(cmd)[:150]}\n  rc={r.returncode} {(r.stdout + r.stderr).strip()[-300:]}")
+    return r
+
+
+def _snapshot(cname, *args):
+    # Killed runs leave their sockets in results/, so name the latest.
+    return _exec(cname, "snapshot", *args, "--sock", "/workspace/results/latest/remotectrl.sock")
+
+
+def _tags(image, project):
+    """Snapshot file -> its tags, as qemu-img sees them."""
+    out = {}
+    for f in sorted((project / "qcows").glob("snapshot_*.qcow2")):
+        info = json.loads(subprocess.check_output(
+            ["docker", "run", "--rm", "-v", f"{f.parent}:/q:ro", image,
+             "qemu-img", "info", "-U", "--output=json", f"/q/{f.name}"]))
+        out[f.name] = [s["name"] for s in info.get("snapshots", [])]
+    logger.info(f"snapshots: {out}")
+    return out
+
+
+def _ticks(project, more_than=0, wait=40):
+    """Lines the guest's init has printed; waits until there are enough."""
+    log = project / "results" / "latest" / "console.log"
+    deadline = time.time() + wait
+    while True:
+        n = log.read_text(errors="replace").count("tick ") if log.exists() else 0
+        if n > more_than or time.time() > deadline:
+            return n
+        time.sleep(1)
+
+
+def run_safety(image, arch, kernel):
+    slug = f"{arch}_{kernel}_safety"
+    cname = f"{slug}_s"
+    project = build_project(image, arch, slug)
+    up = {"ready_markers": ("RemoteCtrl: Listening", "READY guest="), "timeout_s": 150}
+
+    def config(snapshot):
+        return write_config(project, kernel, snapshot, INIT_TICK, {"remotectrl": {}},
+                            core_extra={"timeout": 150},
+                            pseudofiles={"/proc/snap_cfg": {"read": {"model": "const_buf", "val": "cfg-ok"}}})
+
+    def text(name):
+        return (proj_dir / f"snappaths_{slug}_{name}.txt").read_text(errors="replace")
+
+    logger.info(f"[{slug}] two good saves in one run")
+    cfg = config({"save_at": "manual", "tag": "warm"})
+    proc = _bg_run(image, cfg, cname, proj_dir / f"snappaths_{slug}_good.txt", **up)
+    try:
+        _expect("the guest runs", _ticks(project, 2) > 2)
+        _expect("no snapshot file before the save", not _tags(image, project))
+        for tag in ("warm", "warm2"):
+            r = _snapshot(cname, "save", "--tag", tag, "--when", "now")
+            _expect(f"'{tag}' reported as saved", r.returncode == 0 and "snapshot saved" in r.stdout)
+        n = _ticks(project)
+        _expect("the guest runs on after the saves", _ticks(project, n + 2) > n + 2)
+        r = _snapshot(cname, "load", "--tag", "nope")
+        _expect("loading a missing tag is refused", r.returncode == 1)
+        n = _ticks(project)
+        _expect("and the guest still runs", _ticks(project, n + 2) > n + 2)
+    finally:
+        _kill_bg(cname, proc)
+    both = {"snapshot_warm.qcow2": ["warm", "warm2"]}
+    _expect("both tags are in one file", _tags(image, project) == both)
+
+    logger.info(f"[{slug}] a save that runs out of space, guest goes on")
+    qcows = f"/host_{project.name}/qcows"
+    proc = _bg_run(image, cfg, cname, proj_dir / f"snappaths_{slug}_full.txt",
+                   wrapper_flags=("--extra_docker_args", f"--tmpfs {qcows}:size=1g,mode=1777"), **up)
+    try:
+        _ticks(project, 2)
+        _exec(cname, "python3", "-c", "import os; v = os.statvfs(%r); n = v.f_bavail * v.f_frsize - (45 << 20); "
+              "os.posix_fallocate(os.open(%r, os.O_CREAT | os.O_RDWR), 0, n)" % (qcows, qcows + "/ballast"))
+        r = _snapshot(cname, "save", "--when", "now")
+        _expect("the failed save is reported", r.returncode == 1 and "not saved" in r.stdout)
+        _expect("the log says so", "was NOT saved" in text("full"))
+        _expect("no snapshot.yaml", not (project / "results/latest/snapshot.yaml").exists())
+        _expect("no snapshot files", "snapshot_" not in _exec(cname, "ls", qcows).stdout)
+        n = _ticks(project)
+        _expect("the guest runs on after the failed save", _ticks(project, n + 12) > n + 12)
+    finally:
+        _kill_bg(cname, proc)
+
+    logger.info(f"[{slug}] a failed save with stop_after_save, older snapshots present")
+    cfg = config({"save_at": "manual", "tag": "warm", "stop_after_save": True})
+    proc = _bg_run(image, cfg, cname, proj_dir / f"snappaths_{slug}_stop.txt", **up)
+    try:
+        _ticks(project, 2)
+        _expect("the older snapshots are still there", _tags(image, project) == both)
+        _exec(cname, "python3", "-c",
+              "import glob, os, resource, sys\n"
+              "size = max(map(os.path.getsize, glob.glob(%r + '/unsaved_*.qcow2'))) + (36 << 20)\n"
+              "for p in glob.glob('/proc/[0-9]*'):\n"
+              "    if b'penguin.penguin_run' in open(p + '/cmdline', 'rb').read():\n"
+              "        resource.prlimit(int(p[6:]), resource.RLIMIT_FSIZE, (size, resource.RLIM_INFINITY))\n"
+              "        print('limited', p)" % qcows)
+        _snapshot(cname, "save", "--when", "now")
+        _expect("the run ends with status 1", proc.wait(timeout=90) == 1)
+    finally:
+        _kill_bg(cname, proc)
+    _expect("the older snapshots are still there", _tags(image, project) == both)
+    _expect("nothing is left behind", not list((project / "qcows").glob("unsaved_*")))
+
+    logger.info(f"[{slug}] restore by tag, without a snapshot section in the config")
+    cfg = config({})
+    rc = penguin(image, "run", cfg, "--from-snapshot", "nope", log=f"snappaths_{slug}_nope.txt",
+                 name=cname, check=False)
+    _expect("a missing tag is refused before QEMU starts, naming the others",
+            "Available: warm, warm2" in text("nope") and "Launching rehosting" not in text("nope"))
+    logger.info(f"exit status {rc}")
+    proc = _bg_run(image, cfg, cname, proj_dir / f"snappaths_{slug}_restore.txt",
+                   "--from-snapshot", "warm2", **{**up, "ready_markers": ("RemoteCtrl: Listening",)})
+    try:
+        _expect("the restored guest runs", _ticks(project, 3, wait=90) > 3)
+        _expect("its boot was skipped", "READY guest=" not in text("restore"))
+        warnings = text("restore").count("does not work in this one")
+        _expect("one warning, naming plugins and files",
+                warnings == 1 and "syscall hooks: " in text("restore") and " modelled files: " in text("restore"))
+        logger.info("modelled file after the restore: %s", (
+            project / "results/latest/console.log").read_text(errors="replace").splitlines()[-1:])
+        r = _snapshot(cname, "save", "--tag", "warm2", "--when", "now")
+        _expect("a restored run can replace its snapshot", r.returncode == 0)
+        _expect("without losing the other", _tags(image, project) == both)
+    finally:
+        _kill_bg(cname, proc)
+
+    logger.info(f"[{slug}] pack a second tag")
+    work = str(proj_dir / "projects")
+    for tag, ok in (("warm2", True), ("nope", False)):
+        bundle = proj_dir / "projects" / f"{slug}_{tag}.tar.gz"
+        try:
+            docker_penguin(image, work, "pack", f"/work/{project.name}", "-o", f"/work/{bundle.name}",
+                           "--with-snapshot", tag, log=f"snappaths_{slug}_pack.txt")
+        except RuntimeError:
+            _expect(f"packing '{tag}' fails", not ok and not bundle.exists())
+            continue
+        names = subprocess.check_output(["tar", "-tzf", bundle], text=True)
+        _expect(f"'{tag}' is packed", ok and "snapshot_warm.qcow2" in names and "snapshot_warm2.host.json" in names)
+
+
 @click.command()
 @click.option("--image", "-i", required=True)
 @click.option("--arch", "-a", default="armel")
 @click.option("--kernel", "-k", default="4.10")
 @click.option("--mode", "-m",
-              type=click.Choice(["pack", "socket", "syscall", "guestcmd", "all"]),
+              type=click.Choice(["pack", "socket", "syscall", "guestcmd", "safety", "all"]),
               default="all")
 def main(image, arch, kernel, mode):
     if proj_dir.joinpath("projects").exists():
         shutil.rmtree(proj_dir / "projects")
     runners = {"pack": run_pack, "socket": run_socket,
-               "syscall": run_syscall, "guestcmd": run_guestcmd}
+               "syscall": run_syscall, "guestcmd": run_guestcmd, "safety": run_safety}
     modes = list(runners) if mode == "all" else [mode]
     results = {}
     for m in modes:
