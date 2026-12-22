@@ -71,6 +71,25 @@ REQUIRED = [
     ("/proc/mounts", b"proc"),
 ]
 
+# Files penguin itself models (testing/procfs_test.py, testing/sysctl_test.py),
+# as (path, size, offset, the exact bytes the host must read back). Kernels
+# from 5.10 refuse the /proc ones in __kernel_read, so there the driver calls the
+# model's read directly (igloo_driver #103). /proc/large_file is over two portal
+# chunks and no two of its lines are the same, so a read that restarted the file,
+# lost its position or stopped early gives different bytes.
+LARGE = b"".join(b"%07d\n" % i for i in range(1024))
+MODELLED = [
+    ("/proc/large_file", None, 0, LARGE),
+    ("/proc/large_file", None, 0, LARGE),            # again, from a new open
+    ("/proc/large_file", 200, 4000, LARGE[4000:4200]),  # across a chunk's end
+    ("/proc/large_file", None, len(LARGE), b""),     # from EOF
+    ("/proc/short_read", None, 0, LARGE[:400]),      # 100 bytes per read
+    ("/proc/cpuinfo", None, 0, b"processor        : IGLOO\n"),
+    ("/proc/sys/vm/drop_caches", None, 0, b"drop_caches_intercepted\n"),
+]
+# The model's own errno must arrive, after the data that came before it.
+MODELLED_ERROR = ("/proc/fail_read", "after 17 bytes: errno 5 (EIO)")
+
 # Read and reported, never asserted: real sysfs layout varies across the kernel
 # configs in CI, so a miss is information rather than a verdict. The marker
 # still carries it, so a regression stays visible.
@@ -102,29 +121,6 @@ KNOWN_GAPS = {
         "inspect, so private_data cannot be proven to be a seq_file (in "
         "/proc/<pid>/mem it is an mm_struct). Consumers should read socket state "
         "from the kernel via the OSI fd walk instead of from procfs."),
-    # Measured 2026-08-21: reads (8192B, multi-chunk) on 4.10, EINVAL on 6.13.
-    # This is the widest of the gaps -- it means penguin cannot read its OWN
-    # modelled pseudofiles from the host on a modern kernel.
-    "/proc/large_file": (
-        (5, 10),
-        "a penguin-MODELLED pseudofile. Its f_op is chosen by PROCFS, not by "
-        "us: hyperfile/procfs.py builds igloo_proc_ops from whichever methods "
-        "the model overrides, and on 5.6+ procfs sets i_fop to "
-        "proc_iter_file_ops (.read_iter, no .read) iff proc_ops->proc_read_iter "
-        "is non-NULL, else proc_reg_file_ops (.read, no .read_iter). Only the "
-        "first passes __kernel_read. So the host can read a modelled pseudofile "
-        "iff its model defines read_iter -- and defining read as well costs "
-        "nothing, because the selection never looks at proc_read. On 4.10 the "
-        "model MUST still define read: every regular procfs file gets "
-        "proc_reg_file_ops there whatever the module supplied, and proc_reg_read "
-        "forwards only ->read, so read_iter alone is -EIO to the guest too. A "
-        "model needs BOTH. No read mixin in the tree defines read_iter today, "
-        "so this is every modelled pseudofile, not this one. Needs no driver "
-        "change: igloo_proc_ops already carries read_iter. Two earlier versions "
-        "of this note were wrong -- one blamed hyperfs_file_operations (the "
-        "wrong filesystem) and one said ONLY read_iter (breaks 4.10). The rule "
-        "is now a truth table in tests/unit/test_pseudofile_host_readability.py "
-        "with the kernel citations."),
     # Same class, reached a different way: proc_ops.proc_read = seq_read.
     "/proc/kallsyms": (
         (5, 10),
@@ -176,10 +172,9 @@ PROBES = [
     # working one.
     "/sys/kernel/debug",
     "/sys/kernel/debug/sched/debug",
-    # /proc/large_file (a modelled pseudofile) and /proc/kallsyms moved to
-    # KNOWN_GAPS: both are
-    # now measured facts with a mechanism, not open questions, so they belong
-    # where the canary watches them.
+    # /proc/kallsyms moved to KNOWN_GAPS: it is a measured fact with a
+    # mechanism, not an open question, so it belongs where the canary watches it.
+    # /proc/large_file (a modelled pseudofile) is asserted: see MODELLED.
 ]
 
 # Probe reads are capped. Uncapped, /proc/kallsyms alone pulled 4,202,759 bytes
@@ -227,10 +222,11 @@ class VfsReadVerify(Plugin):
     # ------------------------------------------------------------------ #
     # Reads
     # ------------------------------------------------------------------ #
-    def _read_seq(self, path, size=None):
+    def _read_seq(self, path, size=None, offset=0):
         """Read via the sequential path; return ``(bytes, error-string)``."""
         try:
-            data = yield from plugins.fs.read_file(path, size=size)
+            data = yield from plugins.fs.read_file(path, size=size,
+                                                   offset=offset)
         except Exception as e:
             return None, f"{type(e).__name__}: {e}"
         return data, None
@@ -417,6 +413,22 @@ class VfsReadVerify(Plugin):
         if len(data) != want:
             return False, f"size={want} returned {len(data)}B"
         return True, f"size={want} honoured"
+
+    def _check_modelled(self):
+        """Read penguin's own pseudofiles back; returns ``[(ok, detail)]``."""
+        results = []
+        for path, size, offset, want in MODELLED:
+            data, err = yield from self._read_seq(path, size, offset)
+            got = err or f"{len(data)}B, want {len(want)}B"
+            if data and data != want:
+                got += f", head={data[:32]!r}"
+            results.append((err is None and data == want,
+                            f"{path} size={size} offset={offset}: {got}"))
+        path, want = MODELLED_ERROR
+        data, err = yield from self._read_seq(path)
+        results.append((bool(err) and want in err,
+                        f"{path}: {err or data!r}, want {want!r}"))
+        return results
 
     # ------------------------------------------------------------------ #
     # Handle-table checks
@@ -693,6 +705,11 @@ class VfsReadVerify(Plugin):
             lines.append(f"size_cap={'OK' if cap_ok else 'FAIL'} -- {cap_detail}")
             if not cap_ok:
                 failures.append(f"size cap: {cap_detail}")
+
+        for ok, detail in (yield from self._check_modelled()):
+            lines.append(f"modelled {detail} {'OK' if ok else 'FAIL'}")
+            if not ok:
+                failures.append(f"modelled pseudofile {detail}")
 
         # Handle-table and op-shape checks. Each returns (ok, detail), where ok
         # is None for "could not be exercised here" -- recorded, never counted

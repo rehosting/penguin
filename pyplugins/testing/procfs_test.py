@@ -75,13 +75,42 @@ class DynamicProcfsFile(ProcFile):
             ptregs.retval = -1
 
 
+def numbered(lines):
+    """8-byte lines, all different, so bytes from the wrong offset show."""
+    return b"".join(b"%07d\n" % i for i in range(lines))
+
+
 class LargeProcFile(ReadConstBuf, ProcFile):
     PATH = "large_file"
 
     def __init__(self, **kwargs):
         if "buffer" not in kwargs:
-            kwargs["buffer"] = b"A" * 8192
+            kwargs["buffer"] = numbered(1024)
         super().__init__(**kwargs)
+
+
+class ShortReadProcFile(ReadConstBuf, ProcFile):
+    """Never gives more than 100 bytes at once: a short read is not EOF."""
+    PATH = "short_read"
+
+    def __init__(self, **kwargs):
+        super().__init__(buffer=numbered(50), **kwargs)
+
+    def read(self, ptregs: PtRegsWrapper, file: FilePtr, user_buf: CharPtr, size: SizeT, offset_ptr: LoffTPtr):
+        yield from super().read(ptregs, file, user_buf, min(int(size), 100), offset_ptr)
+
+
+class FailingReadProcFile(ReadConstBuf, ProcFile):
+    """Gives its content, then an error where EOF should be."""
+    PATH = "fail_read"
+
+    def __init__(self, **kwargs):
+        super().__init__(buffer=b"before the error\n", **kwargs)
+
+    def read(self, ptregs: PtRegsWrapper, file: FilePtr, user_buf: CharPtr, size: SizeT, offset_ptr: LoffTPtr):
+        yield from super().read(ptregs, file, user_buf, size, offset_ptr)
+        if ptregs.retval == 0:
+            ptregs.retval = -5  # EIO
 
 
 class WriteOnlyProcFile(ProcFile):
@@ -299,6 +328,8 @@ class ProcTest(Plugin):
         plugins.procfs.register_proc(CPUinfoFile())
         plugins.procfs.register_proc(DynamicProcfsFile())
         plugins.procfs.register_proc(LargeProcFile())
+        plugins.procfs.register_proc(ShortReadProcFile())
+        plugins.procfs.register_proc(FailingReadProcFile())
 
         # 2. Edge Case Proc Registrations
         plugins.procfs.register_proc(WriteOnlyProcFile())

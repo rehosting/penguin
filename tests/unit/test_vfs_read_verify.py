@@ -17,12 +17,16 @@ is settled before it is trusted:
 import struct
 from pathlib import Path
 
+import pytest
+
 from penguin.testing import RealKffi, load_pyplugin
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN = str(REPO_ROOT / "pyplugins" / "testing" / "vfs_read_verify.py")
 
 CALLER_PID = 431
+
+LARGE = b"".join(b"%07d\n" % i for i in range(1024))
 
 # Enough of each real file to carry the marker the check looks for.
 GUEST_FILES = {
@@ -36,6 +40,12 @@ GUEST_FILES = {
                           b"Tgid:\t%d\nPid:\t%d\n" % (CALLER_PID, CALLER_PID)),
     "/proc/uptime": b"113.55 98.20\n",
     "/proc/cmdline": b"console=ttyS0 igloo\n",
+    # The files penguin models. An exception is raised instead of returned.
+    "/proc/large_file": LARGE,
+    "/proc/short_read": LARGE[:400],
+    "/proc/cpuinfo": b"processor        : IGLOO\n",
+    "/proc/sys/vm/drop_caches": b"drop_caches_intercepted\n",
+    "/proc/fail_read": OSError("failed after 17 bytes: errno 5 (EIO)"),
     # Not a synthetic path: the sequential op should work on an ordinary file
     # too, and had never been pointed at one.
     "/igloo/utils/send_syscall": b"\x7fELF\x01\x01\x01" + b"\0" * 57,
@@ -55,6 +65,9 @@ class FakeFS:
         if path in self.raise_on or path not in self.files:
             raise OSError(f"vfs_open({path!r}) failed: errno 2 (ENOENT)")
         data = self.files[path]
+        if isinstance(data, Exception):
+            raise data
+        data = data[offset:]
         return data[:size] if size is not None else data
         yield  # noqa -- unreachable; makes this a generator, as the real API is
 
@@ -409,6 +422,47 @@ def test_stateless_counted_even_where_the_sequential_read_failed(
         "stateless was not counted on the path where seq failed")
 
 
+def test_modelled_pseudofiles_must_read_back(tmp_path, igloo_ko_isf):
+    """igloo_driver #103: the host can read penguin's own pseudofiles."""
+    lp = _load(tmp_path, igloo_ko_isf, FakeFS(GUEST_FILES))
+    _trigger(lp)
+    marker = _marker(tmp_path)
+    assert "VFS_READ_VERIFY=PASS" in marker
+    assert "modelled /proc/large_file size=None offset=0: 8192B, want 8192B OK" in marker
+    assert "modelled /proc/fail_read: " in marker
+
+
+@pytest.mark.parametrize("path,content", [
+    ("/proc/large_file", OSError("errno 22 (EINVAL)")),      # refused
+    ("/proc/large_file", b""),
+    ("/proc/large_file", LARGE[:4079]),                      # one chunk only
+    ("/proc/large_file", LARGE[:4079] + LARGE[:4113]),       # restarted
+    ("/proc/short_read", LARGE[:100]),                       # short read as EOF
+    ("/proc/cpuinfo", b"processor\t: 0\n"),                  # the kernel's own
+    ("/proc/sys/vm/drop_caches", b"0\n"),
+    ("/proc/fail_read", b"before the error\n"),              # error lost
+    ("/proc/fail_read", OSError("failed after 0 bytes: errno 22 (EINVAL)")),
+])
+def test_a_modelled_pseudofile_read_wrong_fails(tmp_path, igloo_ko_isf, path, content):
+    files = dict(GUEST_FILES)
+    files[path] = content
+    lp = _load(tmp_path, igloo_ko_isf, FakeFS(files))
+    _trigger(lp)
+    marker = _marker(tmp_path)
+    assert "VFS_READ_VERIFY=FAIL" in marker
+    assert f"FAIL: modelled pseudofile {path}" in marker
+
+
+def test_a_modelled_read_that_ignores_offset_fails(tmp_path, igloo_ko_isf):
+    class NoOffset(FakeFS):
+        def read_file(self, path, size=None, offset=0):
+            return super().read_file(path, size)
+
+    lp = _load(tmp_path, igloo_ko_isf, NoOffset(GUEST_FILES))
+    _trigger(lp)
+    assert "FAIL: modelled pseudofile /proc/large_file size=200 offset=4000" in _marker(tmp_path)
+
+
 def test_a_known_gap_does_not_fail_the_check(tmp_path, igloo_ko_isf):
     """/proc/net/tcp is unreadable on >=5.10 for a reason we cannot fix here.
 
@@ -422,7 +476,7 @@ def test_a_known_gap_does_not_fail_the_check(tmp_path, igloo_ko_isf):
 
     marker = _marker(tmp_path)
     assert "VFS_READ_VERIFY=PASS" in marker
-    assert "gaps_closed=0/3" in marker
+    assert "gaps_closed=0/2" in marker
     assert "/proc/net/tcp gap=open" in marker
 
 
@@ -439,7 +493,7 @@ def test_a_gap_that_starts_working_is_reported_loudly(tmp_path, igloo_ko_isf):
 
     marker = _marker(tmp_path)
     assert "VFS_READ_VERIFY=PASS" in marker
-    assert "gaps_closed=1/3" in marker
+    assert "gaps_closed=1/2" in marker
     assert "gap=CLOSED" in marker
     assert "remove from KNOWN_GAPS" in marker
 
@@ -605,10 +659,9 @@ def test_probes_record_chunk_size_and_multichunk_reach(tmp_path, igloo_ko_isf):
     # Every probe path is absent from GUEST_FILES, so each is reported, not skipped.
     assert "probe /proc/zoneinfo" in marker
     assert "probe /sys/kernel/debug" in marker     # the debugfs question
-    # hyperfs and kallsyms are tracked as KNOWN_GAPS rather than probes now:
-    # both have a measured mechanism, so they belong where the canary watches
-    # them instead of in the open-question sweep.
-    assert "/proc/large_file gap=" in marker
+    # kallsyms is tracked as a KNOWN_GAP rather than a probe: it has a measured
+    # mechanism, so it belongs where the canary watches it.
+    assert "/proc/kallsyms gap=" in marker
 
 
 def test_a_big_probe_is_flagged_as_multichunk(tmp_path, igloo_ko_isf):
