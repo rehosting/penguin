@@ -21,6 +21,9 @@ class PollAlwaysReady:
     _POLL_READY_MASK = _POLL_READY_MASK
 
     def poll(self, ptregs: PtRegsWrapper, file: FilePtr, poll_table_struct: PollTablePtr):
+        report = getattr(self, "_report_default", None)
+        if report:
+            yield from report("poll")
         ptregs.retval = self._POLL_READY_MASK
 
 

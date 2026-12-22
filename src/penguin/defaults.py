@@ -115,12 +115,17 @@ default_plugins: dict[str, dict] = {
 
 # Hardcoded device list and acos ioctls are from Firmadyne/FirmAE
 # https://github.com/pr0v3rbs/FirmAE_kernel-v4.1/blob/master/drivers/firmadyne/devfs_stubs.c#L37-L52
+# "provenance: expert" makes these models count their answers in
+# pseudofiles_defaults.yaml: the list is applied to every target, so nobody has
+# checked them against this one.
 _default_pseudo_model: dict = {
     "read": {
         "model": "zero",
+        "provenance": "expert",
     },
     "write": {
         "model": "discard",
+        "provenance": "expert",
     }
 }
 
@@ -129,16 +134,17 @@ _default_dev_model["ioctl"] = {
     "*": {
         "model": "return_const",
         "val": 0,
+        "provenance": "expert",
     }
 }
 
 # Hardcoded ioctl models for some devices from FirmAE
 _dev_acos_pseudo_model: dict = deepcopy(_default_dev_model)
 _dev_acos_pseudo_model["ioctl"].update({
-    0x40046431: {"model": "return_const", "val": 1},
-    0x80046431: {"model": "return_const", "val": 1},
-    0x40046432: {"model": "return_const", "val": 1},
-    0x80046432: {"model": "return_const", "val": 1},
+    0x40046431: {"model": "return_const", "val": 1, "provenance": "expert"},
+    0x80046431: {"model": "return_const", "val": 1, "provenance": "expert"},
+    0x40046432: {"model": "return_const", "val": 1, "provenance": "expert"},
+    0x80046432: {"model": "return_const", "val": 1, "provenance": "expert"},
 })
 
 expert_knowledge_pseudofiles: dict[str, dict] = {

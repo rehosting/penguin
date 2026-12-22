@@ -115,6 +115,7 @@ class LinksysHack(InitPlugin):
                 "read": {
                     "model": "return_const",
                     "val": 0xFFFFFFFF,
+                    "provenance": "expert",
                 }
             }
             # /dev/gpio/in needs /dev/gpio to be a directory, but the expert

@@ -170,7 +170,7 @@ class IoctlReturnConst(IoctlHandlerBase):
     def handle(self, file_obj, ptregs: PtRegsWrapper, file: FilePtr, cmd: CInt, arg: CInt):
         report = getattr(file_obj, "_report_default", None)
         if report:
-            report("ioctl", {"cmd": int(cmd), "arg": int(arg)}, provenance=self.provenance)
+            yield from report("ioctl", {"cmd": int(cmd), "arg": int(arg)}, provenance=self.provenance)
         ptregs.retval = self.val
 
 
@@ -192,7 +192,7 @@ class IoctlWriteData(IoctlHandlerBase):
     def handle(self, file_obj, ptregs: PtRegsWrapper, file: FilePtr, cmd: CInt, arg: CInt):
         report = getattr(file_obj, "_report_default", None)
         if report:
-            report("ioctl", {"cmd": int(cmd), "arg": int(arg)}, provenance=self.provenance)
+            yield from report("ioctl", {"cmd": int(cmd), "arg": int(arg)}, provenance=self.provenance)
         arg_addr = int(arg)
         if self.data and arg_addr != 0:
             yield from plugins.mem.write(arg_addr, self.data)

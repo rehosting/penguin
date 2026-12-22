@@ -12,6 +12,8 @@ Purpose
 - Logs access attempts to missing files in `pseudofiles_failures.yaml`, ranked
   by impact and annotated with a suggested starting model per path.
 - Exports the currently configured pseudofile models to `pseudofiles_modeled.yaml`.
+- Counts the answers of models nobody wrote for this target in
+  `pseudofiles_defaults.yaml` (see `count_default_answer`).
 
 Output format
 -------------
@@ -48,6 +50,7 @@ core:
 import logging
 import posixpath
 import re
+import time
 from os.path import join as pjoin
 from typing import Optional, Union, List
 
@@ -57,6 +60,7 @@ from apis.syscalls import ValueFilter
 
 outfile_missing = "pseudofiles_failures.yaml"
 outfile_models = "pseudofiles_modeled.yaml"
+outfile_defaults = "pseudofiles_defaults.yaml"
 crashes_file = "crashes.yaml"  # written by the crashes plugin (may be absent)
 
 AT_FDCWD = -100
@@ -86,6 +90,19 @@ failures_header = """\
 # then refine: swap a `zero` read for `const_buf` with real contents when a
 # parser consumes the file, and confirm ioctl return values against the real
 # driver's semantics.
+"""
+
+defaults_header = """\
+# Answers the guest got from pseudofile models that Penguin chose, most hits
+# first. Nobody checked these against this target, so a path with many hits, or
+# one a misbehaving process reads, is the first place to look for a wrong answer.
+#
+# provenance: default   stub for a path found by static analysis
+#             expert    built-in list applied to every target
+#             implicit  the config has no model for this op (poll says "ready")
+# first/last are seconds since the run started. callers are sampled (hits 1, 2,
+# 4, 8, ...), so a rare caller can be missing. If the run was killed, count and
+# last are from the last sample.
 """
 
 mem = plugins.mem
@@ -273,6 +290,8 @@ class PseudofileTracker(Plugin):
 
         self.ENOENT = 2
         self.file_failures = {}
+        self.start_time = time.time()
+        self.default_answers = {}  # (path, op, cmd or None) -> record
 
         # 1. Output the Models File
         if self.log_modeled and self.config and "pseudofiles" in self.config:
@@ -283,6 +302,7 @@ class PseudofileTracker(Plugin):
         # 2. Subscribe to Failure Events
         if self.log_missing:
             self.dump_results()  # Clear/initialize the failures log
+            self.dump_default_answers()
             self._register_syscall_handlers()
 
     def _resolve_absolute_path(self, dfd, filename):
@@ -457,6 +477,44 @@ class PseudofileTracker(Plugin):
         self.logger.debug(f"Default model served {op} on {path} {details or ''}")
         self.dump_results()
 
+    def count_default_answer(self, path, op, cmd=None, provenance="default"):
+        """Portal generator: count one answer from a model Penguin chose.
+
+        Runs on every such access, so it only asks the guest who is calling,
+        and only writes the file, when the count reaches a power of two.
+        """
+        if not self.log_missing:
+            return
+        now = round(time.time() - self.start_time, 3)
+        rec = self.default_answers.setdefault((path, op, cmd), {
+            "provenance": provenance, "count": 0, "first": now, "last": now,
+            "callers": set()})
+        rec["count"] += 1
+        rec["last"] = now
+        if rec["count"] & (rec["count"] - 1):
+            return
+        caller = yield from self._get_caller()
+        if caller:
+            rec["callers"].add(caller)
+        self.dump_default_answers()
+
+    def dump_default_answers(self):
+        """Write pseudofiles_defaults.yaml, most-used paths first."""
+        if not self.outdir:
+            return
+        out = {}
+        for (path, op, cmd), rec in list(self.default_answers.items()):
+            entry = {**rec, "callers": [f"{n}:{p}" for n, p in sorted(rec["callers"])]}
+            ops = out.setdefault(path, {})
+            if cmd is None:
+                ops[op] = entry
+            else:
+                ops.setdefault(op, {})[cmd] = entry
+        out = dict(sorted(out.items(), key=lambda kv: get_total_counts(kv[1]), reverse=True))
+        with open(pjoin(self.outdir, outfile_defaults), "w") as f:
+            f.write(defaults_header)
+            f.write(yaml.dump(out, sort_keys=False))
+
     # --- Telemetry & Logging Methods ---
 
     def _normalize_path(self, path):
@@ -563,3 +621,4 @@ class PseudofileTracker(Plugin):
         """Plugin teardown logic ensures final metrics are written."""
         if self.log_missing:
             self.dump_results()
+            self.dump_default_answers()

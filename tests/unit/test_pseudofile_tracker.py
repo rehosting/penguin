@@ -456,3 +456,37 @@ def test_kernel_path_filter_delivers_what_the_tracker_records(
         results[name] = _failures(lp)[1]
     assert results["filtered"] == results["unfiltered"]
     assert list(results["filtered"]) == ([recorded] if recorded else [])
+
+
+# --- answers from models Penguin chose (pseudofiles_defaults.yaml) ------------ #
+
+def _defaults(tmp_path):
+    return yaml.safe_load((Path(tmp_path) / "pseudofiles_defaults.yaml").read_text())
+
+
+def test_default_answers_are_counted_with_sampled_callers(tmp_path, igloo_ko_isf):
+    lookups = []
+
+    class Osi(_Osi):
+        def get_proc(self, pid=None):
+            lookups.append(1)
+            return (yield from super().get_proc(pid))
+
+    lp = _load(tmp_path, igloo_ko_isf, osi=Osi("spinner", 9))
+    assert _defaults(tmp_path) == {}            # ran, nothing answered yet
+    t = lp.plugin
+    drive(t.count_default_answer("/dev/quiet", "ioctl", 0x1234, "expert"))
+    for _ in range(1000):
+        drive(t.count_default_answer("/dev/hot", "read"))
+    assert len(lookups) == 1 + 10               # 1, 2, 4, ... 512
+    assert _defaults(tmp_path)["/dev/hot"]["read"]["count"] == 512  # if killed now
+
+    lp.finalize()
+    data = _defaults(tmp_path)
+    assert list(data) == ["/dev/hot", "/dev/quiet"]
+    hot = data["/dev/hot"]["read"]
+    assert hot["count"] == 1000 and hot["callers"] == ["spinner:9"]
+    assert hot["provenance"] == "default" and hot["last"] >= hot["first"]
+    assert data["/dev/quiet"]["ioctl"][0x1234]["provenance"] == "expert"
+    # the failures view is a separate file and doesn't change
+    assert _failures(lp)[1] == {}
