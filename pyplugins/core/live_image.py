@@ -1035,6 +1035,8 @@ class LiveImage(Plugin):
 
     @plugins.portalcall.portalcall(SYMLINK_NOT_MADE)
     def _on_symlink_not_made(self, line_num):
+        if self.fs_generated:  # only the setup script reports this
+            return -1
         path, target = self._symlink_lines.get(line_num, (f"line {line_num}", "?"))
         self.logger.error(
             f"static_files: {path} is a directory with files in it, so it was not replaced with a "

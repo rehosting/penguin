@@ -123,6 +123,8 @@ def test_symlink_does_not_replace_a_directory_with_files(guest, caplog):
     plugin.logger.error = messages.append
     assert plugin._on_symlink_not_made(line) == 0
     assert str(guest.root / "conf") in messages[0] and "/tmp/new" in messages[0]
+    plugin.fs_generated = True  # setup is over: not from the setup script
+    assert plugin._on_symlink_not_made(line) == -1 and len(messages) == 1
 
 
 def test_move_a_directory_and_link_its_old_path(guest):
