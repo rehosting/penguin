@@ -99,7 +99,7 @@ def _generate(tmp_path, plugin):
     runner = InitPluginRunner([plugin], ctx, manager=fresh_manager(), jobs=1)
     runner.render_patches(runner.run())
     (tmp_path / "config.yaml").write_text(yaml.safe_dump({
-        "core": {"arch": "armel", "version": 2},
+        "core": {"arch": "armel", "version": 2}, "static_files": {},
         "patches": [f"static_patches/{plugin.patch_name}.yaml"],
     }))
     return tmp_path
@@ -145,3 +145,37 @@ def test_version_auto_fix_keeps_literal_text(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         pc._validate_config_version(config, str(path))
     assert _load(tmp_path)["nvram"] == {"k": "{{ x }}"}
+
+
+def test_strings_that_look_like_numbers_stay_strings(tmp_path):
+    values = {k: k for k in ("1e5", "0o17", "012", "0x1f", "1_000", "yes", "null",
+                             "true", "~", "1.5", "12:30:45")}
+
+    class Custom(InitPlugin):
+        patch_name = "vendor.custom"
+
+        def patch(self, ctx):
+            return {"nvram": values}
+
+    assert _load(_generate(tmp_path, Custom))["nvram"] == values
+
+
+def test_unwritable_patch_does_not_stop_the_others(tmp_path):
+    class Bad(InitPlugin):
+        patch_name = "a.bad"
+
+        def patch(self, ctx):
+            return {"nvram": {"k": object()}}
+
+    class Good(InitPlugin):
+        patch_name = "b.good"
+
+        def patch(self, ctx):
+            return {"nvram": {"k": "v"}}
+
+    ctx = make_ctx(tmp_path)
+    runner = InitPluginRunner([Bad, Good], ctx, manager=fresh_manager(), jobs=1)
+    outcome = runner.render_patches(runner.run())
+    assert outcome["written"] == ["b.good"]
+    assert not (ctx.patch_dir / "a.bad.yaml").exists()
+    assert runner.manifest["Bad"]["status"] == "failed"

@@ -41,6 +41,7 @@ from typing import Any, Dict, List, Optional, Type
 import yaml
 
 from penguin import getColoredLogger
+from penguin.common import CoreDumper
 
 from .init_plugin import InitContext, InitPlugin
 from .penguin_config.templating import escape_literals
@@ -381,6 +382,17 @@ class InitPluginRunner:
                     "literal text (an init plugin that means a template must "
                     "use penguin.init_plugin.Template)"
                 )
+            owner = self._patch_owner.get(name)
+            try:
+                # The loader reads YAML 1.2: the default dumper would leave a
+                # string such as "1e5" unquoted, and it would load as a number.
+                text = yaml.dump(escaped, Dumper=CoreDumper, default_flow_style=False)
+            except yaml.YAMLError as e:
+                logger.error(f"{name}: patch not written, it holds a value that "
+                             f"is not plain YAML data: {e}")
+                if owner in self.manifest:
+                    self.manifest[owner].update(status="failed", error=str(e))
+                continue
             fname = f"{name}.yaml"
             target = self.ctx.patch_dir / fname
             if previous_manifest is not None and target.exists():
@@ -399,11 +411,10 @@ class InitPluginRunner:
                         "project?); overwriting"
                     )
             with open(target, "w") as f:
-                yaml.dump(escaped, f, default_flow_style=False)
+                f.write(text)
             if target.name == fname:
                 outcome["written"].append(name)
             # Record ownership so future refreshes can detect user edits
-            owner = self._patch_owner.get(name)
             if owner and owner in self.manifest:
                 self.manifest[owner]["patch_file"] = fname
                 self.manifest[owner]["patch_sha256"] = _sha256_file(
