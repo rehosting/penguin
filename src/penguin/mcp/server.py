@@ -121,7 +121,8 @@ def build(project: Project, runs: Runs, unrestricted: bool = False, allow_live: 
         change: Annotated[dict[str, Any], Field(description=(
             "Config sections to merge into the patch file, such as "
             '{"env": {"foo": "1"}, "pseudofiles": {"/dev/x": {"read": {"model": "zero"}}}}. '
-            "null removes a key from the patch file; lists are replaced"))],
+            "null removes a key from the patch file; lists are replaced. Ioctl numbers can be "
+            'decimal or hex: {"ioctl": {"0x40046801": {"model": "return_const", "val": 0}}}'))],
         replace: Annotated[bool, Field(description="Start from an empty patch file")] = False,
         dry_run: Annotated[bool, Field(description="Only check the change")] = False,
     ) -> dict[str, Any]:

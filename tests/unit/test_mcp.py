@@ -117,6 +117,90 @@ def test_an_invalid_change_is_explained_and_not_written(proj):
     assert open(patch_path(proj)).read() == before
 
 
+RET = {"model": "return_const", "val": 1}
+
+
+def ioctl(commands):
+    return {"pseudofiles": {"/dev/x": {"ioctl": commands}}}
+
+
+def written(proj):
+    with open(patch_path(proj)) as f:
+        return yaml.safe_load(f)["pseudofiles"]["/dev/x"]
+
+
+def over_json(value):
+    """As a client sends it: every key is a string."""
+    return json.loads(json.dumps(value))
+
+
+@pytest.mark.parametrize("key", ["0x40046801", "0X40046801", "1074030593", 1074030593])
+def test_an_ioctl_number_can_be_hex_or_decimal(proj, key):
+    config.apply(proj, ioctl({key: RET, "*": {"model": "return_const", "val": 0}}))
+    assert list(written(proj)["ioctl"]) == [0x40046801, "*"]
+
+
+def test_file_offsets_can_be_hex(proj):
+    config.apply(proj, {"pseudofiles": {"/dev/x": {"read": {
+        "model": "const_map", "size": 64, "pad": 0, "vals": {"0x10": "a", "32": "b"}}}}})
+    assert written(proj)["read"]["vals"] == {16: "a", 32: "b"}
+
+
+def test_a_number_is_the_same_key_in_any_spelling(proj):
+    config.apply(proj, ioctl({"0x10": RET, "0x20": RET}))
+    config.apply(proj, ioctl({"16": {"val": 2}}))
+    assert written(proj)["ioctl"][16] == {"model": "return_const", "val": 2}
+    config.apply(proj, ioctl({"0x10": None}))
+    assert list(written(proj)["ioctl"]) == [32]
+
+
+@pytest.mark.parametrize("key", ["foo", "", "0x", "0b1", "010", "-1", "1.5", " 16", "1_000", "40046801h", "**"])
+def test_a_key_that_is_not_a_number_is_refused(proj, key):
+    with pytest.raises(ToolError, match=r"^pseudofiles\./dev/x\.ioctl: .* is not a number.*0x40046801"):
+        config.apply(proj, ioctl({key: RET}))
+    assert not os.path.exists(patch_path(proj))
+
+
+def test_two_spellings_of_one_number_are_refused(proj):
+    with pytest.raises(ToolError, match="'0x10' and '16' are the same number"):
+        config.apply(proj, ioctl(over_json({"0x10": RET, "16": RET})))
+    assert not os.path.exists(patch_path(proj))
+
+
+def test_one_model_for_all_ioctls_keeps_its_keys(proj):
+    config.apply(proj, ioctl(RET))
+    config.apply(proj, ioctl({"val": 5}))
+    assert written(proj)["ioctl"] == {"model": "return_const", "val": 5}
+
+
+def test_other_keys_are_left_alone(proj):
+    change = {"env": {"16": "a", "0x10": "b"}, "nvram": {"0x10": "c", "16": "d"}}
+    assert config.number_keys(change) == change
+
+
+def test_every_mapping_with_number_keys_in_the_schema_is_known():
+    # A new one needs a line in config._takes_numbers.
+    import typing
+    from penguin.penguin_config import structure
+    found, seen = set(), set()
+
+    def walk(kind, path):
+        if isinstance(kind, type) and hasattr(kind, "model_fields"):
+            if kind not in seen:
+                seen.add(kind)
+                for name, info in kind.model_fields.items():
+                    walk(info.annotation, path if name == "root" else path + (name,))
+            return
+        args = typing.get_args(kind)
+        if typing.get_origin(kind) is dict and int in (args[0], *typing.get_args(args[0])):
+            found.add(path)
+        for arg in args:
+            walk(arg, path)
+
+    walk(structure.Main, ())
+    assert found == {("pseudofiles", "ioctl"), ("pseudofiles", "read", "vals")}
+
+
 def test_dry_run_and_replace(proj):
     assert config.apply(proj, {"env": {"a": "1"}}, dry_run=True)["patch"] == {"env": {"a": "1"}}
     assert not os.path.exists(patch_path(proj))

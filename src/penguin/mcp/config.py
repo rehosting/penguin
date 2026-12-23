@@ -13,6 +13,7 @@ about each thing once per process.
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,8 @@ PATCH = "patches/zz-agent.yaml"
 HEADER = "# Written by `penguin mcp`. Delete this file to undo its changes.\n"
 MAX_PATCH = 1 << 20
 LOAD_TIMEOUT = 120
+_HEX = re.compile(r"0[xX][0-9a-fA-F]+")
+_DECIMAL = re.compile(r"0|[1-9][0-9]*")
 
 # What a patch may set. Anything not listed is refused, so a new option stays
 # refused until someone decides: many reach host files or programs, or connect
@@ -95,6 +98,44 @@ def merge(base: dict, change: dict) -> dict:
             out[key] = merge(old if isinstance(old, dict) else {}, value)
         else:
             out[key] = value
+    return out
+
+
+def _takes_numbers(keys: tuple) -> bool:
+    """Whether the schema wants numbers as the keys of this mapping: ioctl
+    commands, and the file offsets of a const_map."""
+    return len(keys) > 2 and keys[0] == "pseudofiles" and keys[2:] in (("ioctl",), ("read", "vals"))
+
+
+def _number(key, option: str):
+    if key == "*" and option.endswith(".ioctl"):
+        return key
+    if isinstance(key, int) and not isinstance(key, bool):
+        return key
+    if isinstance(key, str) and _HEX.fullmatch(key):
+        return int(key, 16)
+    if isinstance(key, str) and _DECIMAL.fullmatch(key):
+        return int(key)
+    star = ', or "*" for all others' if option.endswith(".ioctl") else ""
+    raise ToolError(f"{option}: {clean(repr(key), 100)} is not a number. Write keys here as decimal or hex, "
+                    f'such as "1074030593" or "0x40046801"{star}')
+
+
+def number_keys(value, base=None, keys: tuple = ()):
+    """``value`` with integers for the keys that have to be integers: JSON only
+    has strings there. ``base`` is what ``value`` is merged into, because an
+    ``ioctl`` can also be one model for all commands, with ordinary keys."""
+    if not isinstance(value, dict):
+        return value
+    base = base if isinstance(base, dict) else {}
+    if not _takes_numbers(keys) or (keys[-1] == "ioctl" and ("model" in value or "model" in base)):
+        return {k: number_keys(v, base.get(k), keys + (k,)) for k, v in value.items()}
+    out, written = {}, {}
+    for key, v in value.items():
+        number = _number(key, ".".join(map(str, keys)))
+        if number in out:
+            raise ToolError(f"{'.'.join(map(str, keys))}: {written[number]!r} and {key!r} are the same number; give it once")
+        out[number], written[number] = v, key
     return out
 
 
@@ -212,7 +253,10 @@ def apply(proj: Project, change: dict, replace: bool = False, dry_run: bool = Fa
     ``unrestricted`` skips :func:`check_policy`; ``live`` is passed to it."""
     if not isinstance(change, dict):
         raise ToolError("the change must be a mapping of config sections, such as {\"env\": {...}}")
-    patch = merge({} if replace else read_patch(proj), change)
+    old = {} if replace else read_patch(proj)
+    old = number_keys(old)
+    change = number_keys(change, old)
+    patch = merge(old, change)
     if not unrestricted:
         check_policy(proj, patch, live)
     text = HEADER + yaml.dump(patch, Dumper=CoreDumper, sort_keys=False) if patch else ""
