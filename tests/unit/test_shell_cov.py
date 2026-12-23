@@ -34,8 +34,10 @@ class _GuestMem:
     """A tiny guest address space: ints, strings and pointer lists at made-up
     addresses, read back through the generator API BBCov uses."""
 
+    ptr_size = 4
+
     def __init__(self):
-        self.objs = {}
+        self.objs = {0: None}
         self.next = 0x1000
 
     def put(self, value):
@@ -47,6 +49,11 @@ class _GuestMem:
     def read_ptrlist(self, addr, length):
         yield from ()
         return list(self.objs[addr])[:length]
+
+    def read_ptr(self, addr):
+        yield from ()
+        base = addr & ~0xff
+        return self.objs[base][(addr - base) // self.ptr_size]
 
     def read_str(self, addr):
         yield from ()
@@ -94,7 +101,7 @@ def _line(lp, mem, filename, lineno, pid=42):
 
 def _env(lp, mem, filename, lineno, envs, pid=42):
     names = mem.put([mem.put(k) for k, _ in envs])
-    vals = mem.put([mem.put(v) for _, v in envs])
+    vals = mem.put([0 if v is None else mem.put(v) for _, v in envs])
     argv = mem.put([mem.put(filename), mem.put(lineno), mem.put(pid),
                     names, vals, mem.put(len(envs))])
     for gen in lp.dispatch("igloo_shell", None, HC_CMD_LOG_ENV_ARGS, argv, 6):
@@ -130,6 +137,30 @@ def test_rows_name_the_script_and_trace_has_its_lines(tmp_path):
         # The last line of the run: written by uninit, not by a later event.
         "/tests/t.sh:7,exit 0",
     ]
+
+
+def test_unset_variable_does_not_hide_the_next_ones(tmp_path):
+    lp, mem, _ = _load(tmp_path, {"/t.sh": b'echo "$A" "${B}" "$C"\n'})
+    _line(lp, mem, "/t.sh", 1)
+    _env(lp, mem, "/t.sh", 1, [("A", "one"), ("B", None), ("C", "three")])
+    assert _rows(tmp_path, "shell_cov_trace.csv")[1:] == [
+        '/t.sh:1,echo "$(A=>one)" "${B=>UNSET}" "$(C=>three)"']
+    assert _rows(tmp_path, "shell_env.csv")[1:] == [
+        "/t.sh,1,42,[('A', 'one'), ('B', None), ('C', 'three')]"]
+
+
+@pytest.mark.parametrize("line, envs, shown", [
+    ("$A $AB ${A} ${AB}", [("A", "1"), ("AB", "2")], "$(A=>1) $(AB=>2) ${A=>1} ${AB=>2}"),
+    ("$A $AB", [("A", "1")], "$(A=>1) $AB"),
+    # A value that looks like a variable is not looked up.
+    ("$A $B", [("A", "$B"), ("B", "2")], "$(A=>$B) $(B=>2)"),
+    ("$10 $? ${A:-x}", [("1", "a"), ("?", "0"), ("A", "1")], "$(1=>a)0 $(?=>0) ${A:-x}"),
+])
+def test_only_whole_names_are_annotated(tmp_path, line, envs, shown):
+    lp, mem, _ = _load(tmp_path, {"/t.sh": line.encode() + b"\n"})
+    _line(lp, mem, "/t.sh", 1)
+    _env(lp, mem, "/t.sh", 1, envs)
+    assert _rows(tmp_path, "shell_cov_trace.csv")[1:] == ["/t.sh:1," + shown]
 
 
 def test_last_line_is_flushed_once(tmp_path):

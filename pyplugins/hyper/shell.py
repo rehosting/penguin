@@ -33,6 +33,7 @@ Classes
 
 """
 
+import re
 from os.path import join
 
 from penguin import plugins, Plugin
@@ -44,6 +45,30 @@ HC_CMD_LOG_ENV_ARGS = 1
 outfile_cov = "shell_cov.csv"
 outfile_trace = "shell_cov_trace.csv"
 outfile_env = "shell_env.csv"
+
+# Most variables read for one line; more means the count was not one.
+MAX_ENVS = 1024
+
+# $NAME, ${NAME}, and the same for $1, $?, ...; unbraced, only one digit counts
+VAR_REGEX = re.compile(r"\$(?:\{(\w+|[?#@*!$-])\}|([A-Za-z_]\w*|[0-9?#@*!$-]))", re.ASCII)
+
+
+def annotate_vars(line: str, envs: list) -> str:
+    """
+    Show values in a line of a script: ``$A`` becomes ``$(A=>value)`` and
+    ``${A}`` becomes ``${A=>value}``, for the (name, value) pairs in ``envs``.
+    """
+    values = {}
+    for name, val in envs:
+        values.setdefault(name, "UNSET" if val is None else val)
+
+    def annotate(match):
+        braced, plain = match.groups()
+        name = braced or plain
+        if name not in values:
+            return match.group()
+        return f"${{{name}=>{values[name]}}}" if braced else f"$({name}=>{values[name]})"
+    return VAR_REGEX.sub(annotate, line)
 
 
 class BBCov(Plugin):
@@ -243,21 +268,16 @@ class BBCov(Plugin):
         try:
             envs_count = yield from plugins.mem.read_int(envs_count_ptr)
 
-            env_str_ptrs = yield from plugins.mem.read_ptrlist(
-                envs_ptr, envs_count
-            )
-            env_vals_ptrs = yield from plugins.mem.read_ptrlist(
-                env_vals_ptr, envs_count
-            )
-
-            env_names = []
-            for ptr in env_str_ptrs:
-                env_names.append((yield from self.try_read_string(cpu, ptr)))
-            env_vals = []
-            for ptr in env_vals_ptrs:
-                env_vals.append((yield from self.try_read_string(cpu, ptr)))
-
-            envs = list(zip(env_names, env_vals))
+            # Two arrays of envs_count pointers. The value of an unset variable
+            # is NULL, so NULL does not end the list (see try_read_string).
+            ptr_size = plugins.mem.ptr_size
+            envs = []
+            for i in range(min(envs_count, MAX_ENVS)):
+                pair = []
+                for array in (envs_ptr, env_vals_ptr):
+                    ptr = yield from plugins.mem.read_ptr(array + i * ptr_size)
+                    pair.append((yield from self.try_read_string(cpu, ptr)))
+                envs.append(tuple(pair))
         except ValueError:
             envs = []
 
@@ -268,15 +288,7 @@ class BBCov(Plugin):
                 and self.last_line[0] == filename
                 and self.last_line[1] == lineno
             ):
-                line = self.last_line[2]
-
-                # We want to replace "$anything" with "$anything(=VALUE)" for each env
-                for varname, val in envs:
-                    if val is None:
-                        val = "UNSET"
-                    line = line.replace(f"${varname}", f"$({varname}=>{val})")
-                    line = line.replace(
-                        f"${{{varname}}}", f"${{{varname}=>{val}}}")
+                line = annotate_vars(self.last_line[2], envs)
 
                 self.last_line = None
                 with open(join(self.outdir, outfile_trace), "a") as f:
