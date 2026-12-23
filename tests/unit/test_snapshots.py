@@ -212,6 +212,72 @@ def test_find_names_the_tags_there_are(qcows):
         snapshots.find(str(qcows), "boot")
 
 
+def test_find_tells_a_damaged_file_from_a_missing_tag(qcows):
+    _save(_new(qcows), "warm")
+    overlay = qcows / "snapshot_warm.qcow2"
+    overlay.write_bytes(b'{"snapshots": [{"name": ""}]}')    # what is left when the end is missing
+    with pytest.raises(SnapshotError, match="snapshot_warm.qcow2 is damaged"):
+        snapshots.find(str(qcows), "warm")
+    # It can have held other tags too
+    with pytest.raises(SnapshotError, match="no snapshot 'cold' .*Damaged, .*snapshot_warm.qcow2$"):
+        snapshots.find(str(qcows), "cold")
+    overlay.unlink()
+    _save(_new(qcows), "warm")
+    with pytest.raises(SnapshotError, match="Available: warm$"):
+        snapshots.find(str(qcows), "cold")
+    for path in qcows.glob("snapshot_*"):
+        path.unlink()
+    with pytest.raises(SnapshotError, match="no snapshots at all"):
+        snapshots.find(str(qcows), "cold")
+
+
+def _based(qcows):
+    base = qcows / "image_abc.qcow2"
+    disk = SnapshotDisk.create(str(qcows), str(base), {"base": snapshots.image_id(str(base))}, "core: {}\n")
+    _save(disk, "warm")
+    return base
+
+
+def test_the_image_under_a_snapshot_must_be_the_same(qcows):
+    base = _based(qcows)
+    snapshots.check_base(str(qcows), "warm")
+    good = base.read_bytes()
+    base.write_bytes(good + b" ")
+    with pytest.raises(SnapshotError, match="is not the one"):
+        snapshots.check_base(str(qcows), "warm")
+    base.write_bytes(good)
+    snapshots.check_base(str(qcows), "warm")
+    base.unlink()
+    with pytest.raises(SnapshotError, match="image_abc.qcow2, which is gone"):
+        snapshots.check_base(str(qcows), "warm")
+
+
+def test_a_snapshot_from_before_the_image_was_recorded_still_restores(qcows):
+    _save(_new(qcows), "warm")
+    snapshots.check_base(str(qcows), "warm")
+
+
+@pytest.mark.parametrize("text", ['{"tag": "wa', "[1]", ""])
+def test_damaged_meta(qcows, text):
+    _save(_new(qcows), "warm")
+    assert snapshots.read_meta(str(qcows), "warm") == {"fingerprint": "v1"}
+    (qcows / "snapshot_warm.meta.json").write_text(text)
+    with pytest.raises(SnapshotError, match="meta.json is damaged"):
+        snapshots.read_meta(str(qcows), "warm")
+    (qcows / "snapshot_warm.meta.json").unlink()
+    assert snapshots.read_meta(str(qcows), "warm") == {}
+
+
+@pytest.mark.parametrize("text", ["", "core: {a: [\n", "core:\n", "plugins: {}\n"])
+def test_damaged_saved_config(tmp_path, text):
+    path = tmp_path / "snapshot_warm.config.yaml"
+    path.write_text("core: {arch: armel}\n")
+    assert snapshots.load_config(str(path)) == {"core": {"arch": "armel"}}
+    path.write_text(text)
+    with pytest.raises(SnapshotError, match="damaged.*--ignore-saved-config"):
+        snapshots.load_config(str(path))
+
+
 @pytest.mark.parametrize("tag", ["", "../x", "a/b", "-S", ".x", "a\nb", "x" * 201])
 def test_bad_tags_are_refused(tag):
     with pytest.raises(SnapshotError):
@@ -322,6 +388,13 @@ def test_bad_tag_and_missing_tag_requests(qcows, tmp_path):
     assert not lp.plugin.request_save("../../x", when="now")
     assert not lp.plugin.request_restore("nope")
     assert lp.plugin.panda.work is None
+
+
+def test_damaged_host_state_is_named(qcows, tmp_path):
+    lp, _ = _plugin(qcows, tmp_path, boot_from="warm")
+    (qcows / "snapshot_warm.host.json").write_text('{"VPN": ')
+    with pytest.raises(SnapshotError, match="snapshot_warm.host.json is damaged"):
+        lp.plugin.dispatch_restore()
 
 
 def test_restored_run_refuses_to_wait_for_a_hook(qcows, tmp_path):
@@ -436,6 +509,19 @@ def test_stopped_work_on_a_vm_that_was_stopped_and_qemu_errors(compat):
         compat.schedule_stopped(lambda: None, seen.append)
 
 
+def test_machine_up_is_reported_once_qemu_has_started(compat):
+    order = []
+    compat.lib.qemu_init = lambda *a: order.append("init")
+
+    def up():
+        order.append("up")
+        raise KeyError      # far enough
+    compat.on_machine_up, compat.lib_path, compat.panda_args = up, "lib", ["qemu"]
+    with pytest.raises(KeyError):
+        compat.run()
+    assert order == ["init", "up"]
+
+
 # --- penguin run, penguin pack ----------------------------------------------
 
 @pytest.mark.parametrize("reason, raises", [("guest_exit", True), ("sigterm", False)])
@@ -465,6 +551,25 @@ def test_run_fails_when_its_snapshot_did(tmp_path, monkeypatch, reason, raises):
     else:
         assert run(None) == reason
     assert run("warm") == reason
+
+
+def test_run_says_why_a_snapshot_did_not_load(tmp_path, monkeypatch):
+    """QEMU exits when it can't load it; the run that then raises is explained."""
+    (tmp_path / "base").mkdir()
+    (tmp_path / "config.yaml").write_text("")
+
+    def emulate(proj, config, out, **kw):
+        Path(out).mkdir()
+        Path(out, snapshots.FAILED_FILE).write_text("QEMU could not load snapshot 'warm'\n")
+        raise RuntimeError("the emulation process exited")
+    monkeypatch.setattr(penguin_main, "run_from_config", emulate)
+    monkeypatch.setattr(penguin_main, "_startup_checks", lambda v: None)
+    errors = []
+    monkeypatch.setattr(penguin_main.logger, "error", errors.append)
+    with pytest.raises(RuntimeError):
+        penguin_main._run(SimpleNamespace(obj={"VERBOSE": False}), str(tmp_path), None,
+                          str(tmp_path / "out"), False, 1, "warm", False)
+    assert errors == ["QEMU could not load snapshot 'warm'"]
 
 
 def test_pack_takes_the_file_that_holds_the_tag(qcows, tmp_path):

@@ -417,8 +417,12 @@ class Snapshot(Plugin):
         if not os.path.isfile(path):
             self.logger.debug("No host sidecar for snapshot '%s'", tag)
             return
-        with open(path) as f:
-            states = json.load(f)
+        try:
+            with open(path) as f:
+                states = dict(json.load(f))
+        except (ValueError, TypeError) as e:
+            raise SnapshotError(f"{path} is damaged ({e}). Without the file the snapshot can be "
+                                "restored, but open ports and VPN bridges are lost") from e
         by_name = {p.name: p for p in self._iter_plugins()}
         for name, data in states.items():
             p = by_name.get(name)

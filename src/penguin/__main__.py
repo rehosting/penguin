@@ -858,9 +858,14 @@ def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
     snapshot_failed = os.path.join(output, snapshots.FAILED_FILE)
     if os.path.exists(snapshot_failed):
         os.unlink(snapshot_failed)   # from an earlier run into the same --output
-    end_reason = run_from_config(project_dir, config, output, timeout=timeout, verbose=ctx.obj['VERBOSE'],
-                                 from_snapshot=from_snapshot, ignore_saved_config=ignore_saved_config)
-    # With stop_after_save the snapshot is what the run was for.
+    try:
+        end_reason = run_from_config(project_dir, config, output, timeout=timeout, verbose=ctx.obj['VERBOSE'],
+                                     from_snapshot=from_snapshot, ignore_saved_config=ignore_saved_config)
+    except Exception:
+        if os.path.exists(snapshot_failed):
+            logger.error(Path(snapshot_failed).read_text().strip())
+        raise
+    # With stop_after_save, or a restore, the snapshot is what the run was for.
     if os.path.exists(snapshot_failed) and not _exit_status(end_reason):
         raise click.ClickException(Path(snapshot_failed).read_text().strip())
     return end_reason

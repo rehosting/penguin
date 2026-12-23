@@ -59,6 +59,14 @@ the snapshot was made with, not your current `config.yaml`. With
 architecture, memory, `env`, NVRAM, network devices, the set of modelled files,
 the firmware and Penguin's own guest files) must still be the same.
 
+**If the snapshot can't be used,** `penguin run` says why and stops. It never boots
+the firmware from the start instead. Reasons besides those above:
+
+- There is no such tag, or a file of the snapshot is damaged.
+- The disk image `image_*.qcow2` that it was saved over is gone, or was made
+  again. A new image doesn't fit the snapshot, even if the firmware is the same.
+- The kernel is another build of the same version, after a Penguin upgrade.
+
 The restored guest writes to the snapshot's file, so only one run at a time can
 use it. The snapshot itself doesn't change: each restore starts from the same
 point. `snapshot load --tag NAME` in the container goes back to a snapshot within
@@ -72,6 +80,7 @@ Snapshots are in the project's `qcows/`:
 |---|---|
 | `snapshot_NAME.qcow2` | the guest's disk and memory. All tags saved in one run are in one file, named after the first |
 | `snapshot_NAME.meta.json`, `snapshot_NAME.config.yaml` | what the guest booted from, and the config |
+| `image_*.qcow2` | the disk image that `snapshot_NAME.qcow2` needs. Don't delete it while you want the snapshot |
 | `snapshot_TAG.host.json` | plugin state, such as open ports and VPN bridges |
 | `unsaved_*` | the disk of a run that hasn't saved anything yet; removed when it ends |
 
