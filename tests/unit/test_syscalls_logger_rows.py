@@ -908,3 +908,73 @@ def test_event_fields_come_from_the_isf(tmp_path):
     assert lg.ident_missing == [] and lg._has_compat
     sc = SimpleNamespace(tgid=5, pid=7, time_ns=9, comm=b"x\0")
     assert lg._ident(sc) == (5, 7, 9, b"x\0")
+
+
+# --- one row per call: syscalls the kernel implements with another one ------- #
+
+def _nested_logger(tmp_path, kernel):
+    _, lg = _logger(tmp_path)
+    lg.DB = _DB()
+    core = {"kernel": f"/igloo_static/kernels/{kernel}/zImage.armel"} if kernel else {}
+    lg.get_arg = {"conf": {"core": core}}.get
+    lg._init_nested()
+
+    def call(name, *args, ret=-2, tid=42):
+        row = b"\0".join([b"p", *(b"a=%x" % a for a in args), b"-0x2"])
+        assert lg.log_row((name, len(args)), (*args, *[0] * (6 - len(args))), ret, row,
+                          (tid, tid, 0, b"p\0")) is True
+    return lg, call, lambda: [d["name"] for d in lg.DB.rows]
+
+
+CWD = 0xFFFFFF9C
+
+
+@pytest.mark.parametrize("outer, inner", [
+    (("sys_access", 0xBEEF, 4), ("sys_faccessat", CWD, 0xBEEF, 4)),
+    (("sys_readlink", 0xBEEF, 0x100, 64), ("sys_readlinkat", CWD, 0xBEEF, 0x100, 64)),
+    (("sys_creat", 0xBEEF, 0o644), ("sys_open", 0xBEEF, 0o1101, 0o644)),
+    (("sys_rename", 0xBEEF, 0xF00D), ("sys_renameat2", CWD, 0xBEEF, CWD, 0xF00D, 0)),
+    (("sys_mmap", 0, 0x1000, 1, 2, 3, 0x4000), ("sys_mmap_pgoff", 0, 0x1000, 1, 2, 3, 4)),
+    # an int that a 64-bit kernel narrowed on the way
+    (("sys_access", 0xBEEF, 0xABCD_00000004), ("sys_faccessat", 0xFFFFFFFF_00000000 + CWD, 0xBEEF, 4)),
+])
+def test_a_nested_syscall_gets_no_row(tmp_path, outer, inner):
+    lg, call, names = _nested_logger(tmp_path, "4.10")
+    call(*inner)
+    call(*outer)
+    assert names() == [outer[0]]
+    assert lg._held == {}
+
+
+def test_nested_twice(tmp_path):
+    lg, call, names = _nested_logger(tmp_path, "4.10")
+    call("sys_fchownat", CWD, 0xBEEF, 1, 1, 0, ret=0)
+    call("sys_chown", 0xBEEF, 1, 1, ret=0)
+    call("sys_chown16", 0xBEEF, 1, 1, ret=0)
+    assert names() == ["sys_chown16"] and lg._held == {}
+
+
+def test_newer_kernels_and_unknown_ones_log_every_row(tmp_path):
+    for kernel in ("4.17", "6.13", None):
+        lg, call, names = _nested_logger(tmp_path, kernel)
+        call("sys_faccessat", CWD, 0xBEEF, 4)
+        assert names() == ["sys_faccessat"]      # and at once
+        call("sys_access", 0xBEEF, 4)
+        assert names() == ["sys_faccessat", "sys_access"]
+
+
+def test_the_programs_own_calls_keep_their_rows(tmp_path):
+    lg, call, names = _nested_logger(tmp_path, "4.10")
+    call("sys_faccessat", CWD, 0xBEEF, 4)        # the program's
+    call("sys_faccessat", CWD, 0xBEEF, 4)        # access()'s
+    call("sys_faccessat", 3, 0xF00D, 0, tid=43)  # another thread's, in between
+    call("sys_access", 0xBEEF, 4)
+    assert names() == ["sys_faccessat", "sys_access"]
+    call("sys_dup3", 1, 5, 0, ret=5)
+    call("sys_dup2", 5, 5, ret=5)                # no change: the kernel doesn't call dup3
+    call("sys_read", 5, 0x100, 1, ret=1)
+    assert names()[2:] == ["sys_dup3", "sys_dup2", "sys_read"]
+    call("sys_open", 0xF00D, 0, 0, ret=7)
+    lg.uninit()                                  # the run ends: nothing may be lost
+    assert sorted(names()[5:]) == ["sys_faccessat", "sys_open"]
+    assert lg.DB.rows[-2]["tid"] == 43

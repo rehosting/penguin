@@ -59,6 +59,13 @@ Every guest string (procname, comm, paths, strings, array entries) is escaped th
 (``escape_guest_str``): valid UTF-8 is kept, controls and backslash are escaped, and bytes that are not
 valid UTF-8 become ``\\xNN``, so each quoted string is a valid Python string literal.
 
+One row per call
+----------------
+
+Before 4.17 the kernel implements some syscalls by calling another one: ``sys_access()`` is a call to
+``sys_faccessat()``. Both reach the hooks, the inner one first. Only the call the program made gets a
+row (see ``NESTED_SYSCALLS`` and ``_add_row``).
+
 Older drivers
 -------------
 
@@ -82,6 +89,7 @@ from typing import Dict, List, Optional, Tuple
 from os.path import join
 from pengutils.events import Syscall
 from penguin import plugins, Plugin, PluginArgs
+from penguin.utils import get_penguin_kernel_version
 from pydantic import Field
 import functools
 
@@ -108,12 +116,40 @@ IDENT_FIELDS = ("tgid", "time_ns", "comm", "compat")
 # verify_guest_rows: a time_ns may run ahead of the host's clock since the
 # plugin started by this much (guest clock calibration, startup)
 TIME_SLACK_NS = 60 * 10**9
+# Syscalls that a kernel before 4.17 implements by calling another one. Not
+# socketcall and ipc: their own arguments don't say what the call does.
+NESTED_SYSCALLS = {
+    "sys_access": "sys_faccessat", "sys_readlink": "sys_readlinkat", "sys_creat": "sys_open",
+    "sys_mkdir": "sys_mkdirat", "sys_mknod": "sys_mknodat", "sys_link": "sys_linkat",
+    "sys_symlink": "sys_symlinkat", "sys_rename": "sys_renameat2", "sys_renameat": "sys_renameat2",
+    "sys_chmod": "sys_fchmodat", "sys_chown": "sys_fchownat", "sys_lchown": "sys_fchownat",
+    "sys_chown16": "sys_chown", "sys_lchown16": "sys_lchown", "sys_fchown16": "sys_fchown",
+    "sys_utimes": "sys_futimesat", "sys_oldumount": "sys_umount",
+    "sys_dup2": "sys_dup3", "sys_pipe": "sys_pipe2", "sys_eventfd": "sys_eventfd2",
+    "sys_signalfd": "sys_signalfd4", "sys_waitpid": "sys_wait4",
+    "sys_accept": "sys_accept4", "sys_send": "sys_sendto", "sys_recv": "sys_recvfrom",
+    "sys_mmap": "sys_mmap_pgoff", "sys_mips_mmap": "sys_mmap_pgoff", "sys_mips_mmap2": "sys_mmap_pgoff",
+}
 
 
 def is_dirfd_arg(protoname: str, argname: str) -> bool:
     """A directory fd of an *at syscall: dfd, olddfd, newdfd, from_dfd,
     to_dfd, ...; and execveat's, which is named fd."""
     return argname.endswith("dfd") or (argname == "fd" and "execveat" in protoname)
+
+
+def is_nested(inner: dict, outer: dict) -> bool:
+    """Whether the kernel made the call of row ``inner`` to carry out the one
+    of row ``outer``, given that they are one thread's consecutive rows. The
+    inner call gets all arguments of the outer one, in the same order, and
+    more (faccessat's dfd). This tells a program's own dup3() apart from the
+    dup2() after it, which doesn't call dup3() if both fds are the same."""
+    if NESTED_SYSCALLS.get(outer["name"]) != inner["name"] or inner["retno"] != outer["retno"]:
+        return False
+    # 32 bits: the kernel narrows an int before it passes it on. Not the sixth
+    # argument: only mmap() has one, an offset that the inner call gets in pages.
+    given = iter([inner[f"arg{i}"] & 0xFFFFFFFF for i in range(6) if inner[f"arg{i}_repr"]])
+    return all(outer[f"arg{i}"] & 0xFFFFFFFF in given for i in range(5) if outer[f"arg{i}_repr"])
 
 
 def dirfd_path_args(protoname: str, names: List[str], types: List[str]) -> dict:
@@ -208,6 +244,9 @@ class PyPandaSysLog(Plugin):
                         "guest's (results in syscall_rows_verify.txt). Slower than either.",
         )
 
+    # Names of the syscalls the guest's kernel also calls itself (see _add_row)
+    inner_syscalls = frozenset()
+
     def __init__(self, panda) -> None:
         """
         Initialize the PyPandaSysLog plugin.
@@ -234,6 +273,7 @@ class PyPandaSysLog(Plugin):
         self._comm_cache = {}
         self.osi_get_fd = plugins.osi.get_fd_name
         self.cbs = []
+        self._init_nested()
 
         self.ptr_size = plugins.mem.ptr_size
         self.word_mask = (1 << (8 * self.ptr_size)) - 1
@@ -275,6 +315,29 @@ class PyPandaSysLog(Plugin):
         self.cbs = []
         for cb in cbs:
             syscalls.unregister(cb)
+
+    def _init_nested(self) -> None:
+        self._held: Dict[int, dict] = {}    # tid -> row that may be a nested call's
+        try:
+            version = get_penguin_kernel_version(self.get_arg("conf") or {"core": {}})
+        except ValueError:
+            return      # unknown: rather two rows than a missing one
+        if version < (4, 17):
+            self.inner_syscalls = frozenset(NESTED_SYSCALLS.values())
+
+    def _add_row(self, row: dict) -> None:
+        """Log a row. One that may belong to a nested call waits for the
+        thread's next row, which says whether it does: the outer call returns
+        right after the inner one."""
+        if self.inner_syscalls:
+            tid = row["tid"]
+            held = self._held.pop(tid, None)
+            if held is not None and not is_nested(held, row):
+                self.DB.add_event(Syscall, held)
+            if row["name"] in self.inner_syscalls:
+                self._held[tid] = row
+                return
+        self.DB.add_event(Syscall, row)
 
     def _init_type_handlers(self):
         """Define specialized handlers to avoid string matching in hot path"""
@@ -540,7 +603,7 @@ class PyPandaSysLog(Plugin):
         d = self._row_from_guest(info, args, retval, row, ident)
         if d is None:
             return False
-        self.DB.add_event(Syscall, d)
+        self._add_row(d)
         return True
 
     # ---- verify_guest_rows ----
@@ -657,6 +720,10 @@ class PyPandaSysLog(Plugin):
         return (int(syscall.tgid), int(syscall.pid), int(syscall.time_ns), bytes(syscall.comm))
 
     def uninit(self) -> None:
+        if self.inner_syscalls:
+            for row in self._held.values():
+                self.DB.add_event(Syscall, row)
+            self._held.clear()
         if self.verify_rows:
             with open(join(self.outdir, "syscall_rows_verify.txt"), "w") as f:
                 f.write(f"{self.verify_counts}\n")
@@ -763,4 +830,4 @@ class PyPandaSysLog(Plugin):
         if self.verify_rows and not self.ident_missing:
             # (a driver without these fields builds no rows to compare)
             yield from self._verify_row(row_data)
-        self.DB.add_event(Syscall, row_data)
+        self._add_row(row_data)
