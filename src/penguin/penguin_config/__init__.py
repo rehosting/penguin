@@ -586,6 +586,24 @@ def _patch_hint(option, base_value, patch_rel, config_name, proj_dir):
     return hint
 
 
+def _keep_written_model(option, base_value, new_value, origin_map):
+    """
+    Whether to ignore a patch's pseudofile model because config.yaml has its
+    own for the same operation and the patch's is only a stub.
+
+    ``penguin init`` generates a stub (tagged ``provenance: default``) for each
+    path static analysis finds, in a patch, so it would replace a model someone
+    wrote in config.yaml. Models without that tag still win, like any patch.
+    """
+    return (
+        option.startswith("pseudofiles.")
+        and "model" in getattr(base_value, "model_fields_set", ())
+        and origin_map.get(f"{option}.model") == _prov.BASE_CONFIG
+        and getattr(base_value, "provenance", None) is None
+        and getattr(new_value, "provenance", None) == "default"
+    )
+
+
 def _short(value, limit=200):
     """repr of a config value, cut off if it is long (a model's buffer)."""
     text = repr(value)
@@ -753,6 +771,7 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
                     record=prov.record if provenance is not None else None,
                     on_base_override=lambda *a: _warn_base_override(
                         path, proj_dir, prov, *a),
+                    keep_base=_keep_written_model,
                 )
             else:
                 logger.error(f"patch file {patch} not found, ignoring")
