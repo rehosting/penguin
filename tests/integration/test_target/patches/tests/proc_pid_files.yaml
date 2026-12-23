@@ -1,0 +1,200 @@
+# tests/integration/test_target/patches/tests/proc_pid_files.yaml
+# Files modelled in process directories (/proc/self/x, /proc/<pid>/x). A model
+# there applies to every process. The kernel builds these directories, and the
+# driver adds the file when a lookup misses, so what matters is which lookup
+# comes first in a process's directory, and who makes it.
+#
+# See also pid_lookup_context.yaml (where the driver creates the inodes) and
+# proc_lookup_race_smp.yaml (lookups racing on 2 vCPUs).
+plugins:
+  verifier:
+    conditions:
+      proc_pid_files:
+        type: file_contains
+        file: console.log
+        string: "/tests/proc_pid_files.sh PASS"
+
+pseudofiles:
+  /proc/self/ppf_a:
+    read:
+      model: const_buf
+      val: "aa\n"
+  /proc/1/ppf_b:
+    read:
+      model: const_buf
+      val: "bb\n"
+  /proc/self/ppf_w:
+    read:
+      model: const_buf
+      val: "ww\n"
+    write:
+      model: discard
+  # The kernel has this file, so the model must never be read.
+  /proc/self/stat:
+    read:
+      model: const_buf
+      val: "modelled\n"
+
+static_files:
+  /tests/proc_pid_files.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      T=/tmp/proc_pid_files
+      $BB rm -rf $T; $BB mkdir -p $T
+      bad=0
+      fail() { echo "FAIL: $*"; bad=1; }
+      # Also on the console: test.py takes 180 s of silence there for a hang.
+      section() { echo "== $*"; echo "proc_pid_files: $*" > /dev/console; }
+
+      # A new process, so nothing has been looked up in its directory yet.
+      new() { $BB sleep 1000 & P=$!; }
+      # Not SIGTERM: lifeguard.yaml, in the same suite, blocks it for everyone.
+      end() { kill -9 $P; wait $P 2>/dev/null; }
+
+      # These use shell builtins, so that this process makes the lookup.
+      # -n 8: a shell reads one byte at a time, and stat is long.
+      get() { v=; read -n 8 v rest < "$1"; } 2>/dev/null
+      is() { get "$1"; [ "$v" = "$2" ] || fail "$3: $1 read '$v', not '$2'"; }
+      absent() {
+        [ ! -e "$1" ] || fail "$2: $1 exists"
+        err="$($BB cat "$1" 2>&1)" && fail "$2: $1 opened"
+        case "$err" in *"No such file"*) ;; *) fail "$2: $1: '$err'" ;; esac
+      }
+
+      section "first lookup in another process's directory"
+      new; is /proc/$P/ppf_a aa "open"
+           is /proc/$P/ppf_b bb "second name"
+           is /proc/$P/stat $P "kernel file after modelled ones"; end
+      new; [ -e /proc/$P/ppf_a ] || fail "stat: ppf_a missing"
+           is /proc/$P/ppf_a aa "open after stat"; end
+      new; [ "$($BB cat /proc/$P/ppf_b)" = bb ] || fail "cat: ppf_b"; end
+      new; (cd /proc/$P && is ppf_a aa "relative" && exit $bad) || bad=1; end
+      new; is /proc/$P/stat $P "kernel file first"
+           is /proc/$P/ppf_a aa "after a kernel file"; end
+      new; absent /proc/$P/ppf_none "absent name first"
+           is /proc/$P/ppf_a aa "after an absent name"
+           absent /proc/$P/ppf_none "absent name again"; end
+      # Opened with O_CREAT.
+      new; echo x > /proc/$P/ppf_w || fail "write: ppf_w"
+           is /proc/$P/ppf_w ww "after a write"; end
+
+      section "again, and from other processes"
+      new
+      i=0
+      while [ $i -lt 30 ]; do
+        is /proc/$P/ppf_a aa "repeat $i"
+        is /proc/self/ppf_a aa "self, repeat $i"
+        is /proc/$$/ppf_b bb "own pid, repeat $i"
+        is /proc/$P/stat $P "kernel file, repeat $i"
+        [ ! -e /proc/$P/ppf_none ] || fail "repeat $i: ppf_none exists"
+        i=$((i + 1))
+      done
+      for i in 1 2 3; do
+        [ "$($BB cat /proc/$P/ppf_a)" = aa ] || fail "other process $i: ppf_a"
+        absent /proc/$P/ppf_none "other process $i"
+      done
+      is /proc/1/ppf_a aa "pid 1"
+      absent /proc/ppf_a "outside a process directory"
+
+      section "the rest of the directory still works"
+      ls="$($BB ls /proc/$P)" || fail "ls failed"
+      for f in stat status maps fd task; do
+        n="$(echo "$ls" | $BB grep -cx $f)"
+        [ "$n" = 1 ] || fail "ls shows $f $n times"
+      done
+      [ "$($BB readlink /proc/$P/cwd)" = "$($BB pwd)" ] || fail "cwd link"
+      [ "$($BB stat -c %u /proc/$P)" = 0 ] || fail "directory owner"
+      is /proc/$P/task/$P/stat $P "task directory"
+      for f in ppf_a stat; do
+        err="$($BB mkdir /proc/$P/$f 2>&1)" && fail "mkdir over $f worked"
+        case "$err" in *"File exists"*) ;; *) fail "mkdir over $f: '$err'" ;; esac
+      done
+      $BB mkdir /proc/$P/ppf_none 2>/dev/null && fail "mkdir ppf_none worked"
+      is /proc/$P/ppf_a aa "after mkdir"
+      end
+
+      section "several processes at once"
+      # Each one reads in its own new directory and in all the others'. They
+      # start and report through FIFOs, not by polling: see until_gone().
+      worker() {
+        bad=0
+        read all < $T/go.$1
+        for i in 1 2 3; do
+          for p in $all; do
+            is /proc/$p/ppf_a aa "worker $1"
+            is /proc/$p/stat $p "worker $1"
+            is /proc/$p/ppf_b bb "worker $1"
+            [ ! -e /proc/$p/ppf_none ] || fail "worker $1: ppf_none exists"
+          done
+          is /proc/self/ppf_a aa "worker $1, self"
+        done
+        echo $bad > $T/done.$1
+        # Stay until killed, so that every directory still exists. Also, a
+        # worker's exit would interrupt the main shell's open of a FIFO.
+        read v < $T/stop
+      }
+      pids=
+      $BB mkfifo $T/stop
+      for w in 1 2 3 4 5 6; do
+        $BB mkfifo $T/go.$w $T/done.$w
+        worker $w & pids="$pids $!"
+      done
+      for w in 1 2 3 4 5 6; do echo $pids > $T/go.$w; done
+      for w in 1 2 3 4 5 6; do
+        read v < $T/done.$w
+        [ "$v" = 0 ] || fail "worker $w failed"
+      done
+      kill -9 $pids; wait $pids 2>/dev/null
+
+      section "a process that exits"
+      new
+      exec 3< /proc/$P/ppf_a
+      is /proc/$P/ppf_a aa "before the exit"
+      cd /proc/$P
+      end
+      absent /proc/$P/ppf_a "after the exit"
+      absent /proc/$P/stat "after the exit"
+      # Through a directory or file that was open before the exit, the model may
+      # still answer or not. It must not give anything else, or crash.
+      get stat && fail "stat of a dead process read '$v'"
+      get ppf_b; echo "ppf_b in the dead process's directory: '$v'"
+      case "$v" in ""|bb) ;; *) fail "dead process: ppf_b read '$v'" ;; esac
+      v=; read v <&3; echo "ppf_a, opened before the exit: '$v'"
+      case "$v" in ""|aa) ;; *) fail "dead process: ppf_a read '$v'" ;; esac
+      exec 3<&-
+      cd /
+
+      section "lookups while a process exits"
+      # Read in a directory until its process is gone. The other shell reaps it,
+      # so give it the CPU after each round: on 64-bit MIPS the scheduler's clock
+      # can fall back, and then a task that never sleeps keeps every other busy
+      # one waiting.
+      until_gone() {
+        bad=0 seen=0
+        while get /proc/$1/ppf_a; do
+          [ "$v" = aa ] || fail "exiting process: ppf_a read '$v'"
+          get /proc/$1/stat && [ "$v" != $1 ] && fail "exiting process: stat read '$v'"
+          seen=$((seen + 1))
+          $BB usleep 10000
+        done
+        echo $seen >> $T/seen
+        exit $bad
+      }
+      i=0
+      while [ $i -lt 40 ]; do
+        $BB sleep 0.$((i % 4))$((i % 10)) & P=$!
+        until_gone $P & R=$!
+        wait $P
+        [ ! -e /proc/$P/ppf_a ] || fail "exited process $P: ppf_a exists"
+        wait $R || fail "reader $i"
+        i=$((i + 1))
+      done
+      n="$($BB awk '{ s += $1 } END { print s }' $T/seen)"
+      echo "40 exiting processes, $n reads before they were gone"
+      [ "$n" -gt 0 ] || fail "every process was gone before the first read"
+
+      $BB rm -rf $T
+      exit $bad

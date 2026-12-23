@@ -1,0 +1,60 @@
+# Modelled /proc/<pid> entries work on the first lookup in a process's
+# directory and on later ones, and their inodes are not created inside a probe
+# handler (see pid_lookup_context_test.py). Needs a driver that creates them
+# from its own ->lookup.
+plugins:
+  pid_lookup_context_test: {}
+  verifier:
+    conditions:
+      pid_lookup_context+host:
+        type: file_contains
+        file: pid_lookup_context_test.txt
+        string: "pid lookup context test passed"
+      pid_lookup_context+guest:
+        type: file_contains
+        file: console.log
+        string: "/tests/pid_lookup_context.sh PASS"
+
+pseudofiles:
+  /proc/self/igloo_ctx_self:
+    read:
+      model: const_buf
+      val: "ctx-self"
+  /proc/1/igloo_ctx_pid:
+    read:
+      model: const_buf
+      val: "ctx-pid"
+
+static_files:
+  /tests/pid_lookup_context.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      fail() { echo "pid_lookup_context: $*"; exit 1; }
+
+      # A new process each time, so the open is the first lookup in its own
+      # /proc/<pid>, then a second name in the same directory.
+      for i in 1 2 3 4 5; do
+        v="$($BB cat /proc/self/igloo_ctx_self)" || fail "first lookup $i failed"
+        [ "$v" = "ctx-self" ] || fail "first lookup $i read '$v'"
+      done
+      v="$($BB cat /proc/self/stat /proc/self/igloo_ctx_self)" || fail "second lookup failed"
+      case "$v" in *ctx-self) ;; *) fail "second lookup read '$v'" ;; esac
+
+      # Names nobody models are still missing, on a first and a later lookup.
+      err="$($BB cat /proc/self/igloo_ctx_none 2>&1)" && fail "unmodelled name opened"
+      case "$err" in *"No such file"*) ;; *) fail "unmodelled name: '$err'" ;; esac
+      $BB sh -c ': < /proc/self/stat; : < /proc/self/igloo_ctx_none' 2>/dev/null && fail "unmodelled name opened"
+
+      # Counted by the host: redirections, so the opening task is the actor.
+      $BB sh -c '
+        echo -n plc_actor > /proc/self/comm
+        read a < /proc/self/igloo_ctx_self
+        read b < /proc/1/igloo_ctx_pid
+        [ "$a" = "ctx-self" ] && [ "$b" = "ctx-pid" ]
+      ' || fail "actor read wrong values"
+
+      echo "/tests/pid_lookup_context.sh PASS"
+      exit 0
+    mode: 73

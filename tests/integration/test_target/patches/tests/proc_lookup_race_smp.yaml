@@ -1,0 +1,46 @@
+# tests/integration/test_target/patches/tests/proc_lookup_race_smp.yaml
+# Modelled /proc/<pid> entries looked up by two threads at once, and while the
+# process exits. Needs 2 vCPUs, so it sets core.smp: 2 and is NOT in
+# base_config.yaml (that would make the whole merged suite SMP). Run it on its
+# own:
+#   test.py -t proc_lookup_race_smp.yaml
+# With one CPU (MIPS) nothing races, unless the kernel is preemptible, and the
+# test still has to pass.
+#
+# Needs an igloo_driver that answers a miss whichever ->lookup the VFS called,
+# and that leaves a dentry the 4.10 kernel already filled in alone
+# (rehosting/igloo_driver#143). See guest-utils/native/proc_lookup_race.c.
+# Kernel crashes are also caught by test.py's console scan.
+core:
+  smp: 2
+plugins:
+  verifier:
+    conditions:
+      proc_lookup_race_smp:
+        type: file_contains
+        file: console.log
+        string: "/tests/proc_lookup_race_smp.sh PASS"
+
+pseudofiles:
+  /proc/self/plr_a:
+    read:
+      model: const_buf
+      val: "a"
+  /proc/self/plr_b:
+    read:
+      model: const_buf
+      val: "b"
+  # The kernel has this file, so the model is never read. It is here because
+  # the 4.10 crash needs a modelled name that is also a kernel one.
+  /proc/self/status:
+    read:
+      model: const_buf
+      val: "not used"
+
+static_files:
+  /tests/proc_lookup_race_smp.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      exec /igloo/utils/proc_lookup_race

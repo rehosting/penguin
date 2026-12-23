@@ -112,8 +112,12 @@
   # v0.0.131 (also against v4.0.5) reports only binds that succeeded, with the
   # process id (igloo_driver#145), lets the host read the procfs files penguin
   # models on 5.17+ (#147), and makes igloonet look like an Ethernet port (#148).
+  #
+  # v0.0.134 (also against v4.0.5) creates the files modelled in /proc/<pid>
+  # outside probe handlers (igloo_driver#143), never runs the host's queued work
+  # from a trampoline (#144), and fixes overruns in the uname override (#146).
   inputs.igloo-driver = {
-    url = "https://github.com/rehosting/igloo_driver/releases/download/v0.0.131/igloo_driver.tar.gz";
+    url = "https://github.com/rehosting/igloo_driver/releases/download/v0.0.134/igloo_driver.tar.gz";
     flake = false;
   };
   # v0.0.25 is the slimmed penguin-tools: it no longer ships the forked guest
