@@ -3,13 +3,12 @@ Pseudofile model patches: FirmAE expert knowledge, models tailored from
 filesystem references, and the FirmAE Linksys GPIO hack.
 """
 
-import os
-
 from collections import defaultdict
 
 from penguin import getColoredLogger
 from penguin.defaults import expert_knowledge_pseudofiles
 from penguin.init_plugin import InitContext, InitPlugin
+from penguin.static_analyses import isfile_in_root
 
 logger = getColoredLogger("penguin.init.pseudofile_patches")
 
@@ -108,7 +107,7 @@ class LinksysHack(InitPlugin):
         # as we can't consider this information as part of our search if it's in the initial config
         # Linksys specific hack from firmae
         if all(
-            os.path.isfile(os.path.join(self.extract_dir, x[1:]))
+            isfile_in_root(self.extract_dir, x)
             for x in ["/bin/gpio", "/usr/lib/libcm.so", "/usr/lib/libshared.so"]
         ):
             result["pseudofiles"]["/dev/gpio/in"] = {

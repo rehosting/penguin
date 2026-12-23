@@ -33,6 +33,7 @@ from typing import Any, ClassVar, Dict, NamedTuple, Optional
 
 from .penguin_config.templating import Template  # noqa: F401 - for init plugins
 from .plugin_manager import Plugin
+from .static_analyses import resolve_in_root
 
 # Default patch-render position for plugins that don't set one. Built-in
 # penguin patches use 10..990; user plugins default to rendering after (and
@@ -160,9 +161,10 @@ class FileEntry(NamedTuple):
     path: str        # absolute path in the extracted tree
     rel: str         # path relative to the fs root, with a leading /
     name: str        # basename
-    is_file: bool    # regular file (after following symlinks)
+    is_file: bool    # regular file (after following symlinks in the fs root)
     is_symlink: bool
     executable: bool
+    real: str | None  # the path to open: symlinks followed in the fs root
 
 
 class FileIndex:
@@ -179,13 +181,18 @@ class FileIndex:
         for r, _dirs, files in os.walk(self.root):
             for fn in files:
                 p = os.path.join(r, fn)
+                rel = "/" + os.path.relpath(p, self.root)
+                is_symlink = os.path.islink(p)
+                # Following a link on the host could lead to the host's files.
+                real = resolve_in_root(self.root, rel) if is_symlink else p
                 entries.append(FileEntry(
                     path=p,
-                    rel="/" + os.path.relpath(p, self.root),
+                    rel=rel,
                     name=fn,
-                    is_file=os.path.isfile(p),
-                    is_symlink=os.path.islink(p),
-                    executable=os.access(p, os.X_OK),
+                    is_file=real is not None and os.path.isfile(real),
+                    is_symlink=is_symlink,
+                    executable=real is not None and os.access(real, os.X_OK),
+                    real=real,
                 ))
         # os.walk order depends on the underlying filesystem and is not
         # reproducible across machines/extractions. Sort by relative path so

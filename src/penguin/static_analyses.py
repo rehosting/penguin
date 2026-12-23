@@ -242,12 +242,13 @@ _MODULE_NAME = re.compile(r"\.ko(\.(gz|xz|zst|bz2))?$")
 _VERMAGIC = re.compile(rb"vermagic=(\d{1,3}\.\d{1,3}\.\d{1,3})(?!\d)([^\s\0]*)")
 
 
-def _version_dirs(modules_dir: str) -> set[str]:
-    """Subdirectories of a lib/modules directory that are named as kernel versions."""
+def _version_dirs(extract_dir: str) -> set[str]:
+    """Subdirectories of lib/modules that are named as kernel versions."""
     try:
         return {
-            e.name for e in os.scandir(modules_dir)
-            if e.is_dir() and is_kernel_version(e.name)
+            name for name in os.listdir(os.path.join(extract_dir, "lib/modules"))
+            if is_kernel_version(name)
+            and os.path.isdir(resolve_in_root(extract_dir, f"lib/modules/{name}") or "")
         }
     except OSError:
         return set()
@@ -322,7 +323,7 @@ def find_kernel_versions(extract_dir: str, search_modules: bool = True) -> dict[
     in_tree = os.path.commonpath([root, os.path.realpath(modules_dir)]) == root
 
     if in_tree:
-        potential_kernels = _version_dirs(modules_dir)
+        potential_kernels = _version_dirs(extract_dir)
     if potential_kernels:
         source = "lib/modules"
         firmware_kernel = max(potential_kernels, key=lambda v: (_version_key(v), v))

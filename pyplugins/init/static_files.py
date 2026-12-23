@@ -298,7 +298,7 @@ class DeleteFiles(InitPlugin):
 
         # TODO: does securetty matter if our root shell is disabled?
         for f in ["/etc/securetty", "/etc/scripts/sys_resetbutton"]:
-            if os.path.isfile(os.path.join(self.extract_dir, f[1:])):
+            if isfile_in_root(self.extract_dir, f):
                 result["static_files"][f] = {
                     "type": "delete",
                 }
