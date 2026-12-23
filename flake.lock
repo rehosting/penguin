@@ -197,11 +197,11 @@
     "libnvram": {
       "flake": false,
       "locked": {
-        "lastModified": 1780521704,
-        "narHash": "sha256-dXLQvAfFrDLCMbKQ1tLaie4qkRRMxEN/Cd3PcsEygs8=",
+        "lastModified": 1798039058,
+        "narHash": "sha256-7h1tjugAWjv/sfDGwlSJQpt7daRSdJCRz5CCRsxN6lE=",
         "owner": "rehosting",
         "repo": "libnvram",
-        "rev": "e013c0686facbb62df09b30d0d5b92dd75fd4d58",
+        "rev": "c18859557fe96b9664067e388f2abe7ebc34982a",
         "type": "github"
       },
       "original": {
