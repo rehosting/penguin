@@ -282,6 +282,16 @@ class Uprobes(Plugin):
             if probe_id in self._hook_info:
                 del self._hook_info[probe_id]
 
+    def _probe_offset(self, path: str, symbol: str, offset: int) -> Optional[int]:
+        """The file offset to probe for a symbol, or None after logging an error."""
+        probe_offset = plugins.symbols.probe_offset(path, symbol, offset)
+        if probe_offset is None:
+            self.logger.error(
+                f"'{symbol}' in {path} is a function descriptor (PowerPC64 ELFv1), and "
+                "the code it points to was not found. The probe is not placed. "
+                "Give the code's file offset or address instead.")
+        return probe_offset
+
     def _warn_never_fires(self, uprobe_configs):
         """Warn about probes that are placed but that the guest won't hit."""
         conf = self.get_arg("conf") or {}
@@ -354,7 +364,9 @@ class Uprobes(Plugin):
             Required if 'address' is used.
             If None (and using 'symbol'), matches all libraries containing the symbol.
         symbol : Union[str, int]
-            Symbol name (string) or file offset (integer).
+            Symbol name (string) or file offset (integer). An offset is used
+            as it is. A name finds the place that every call goes through; see
+            `Symbols.probe_offset`.
         address : Optional[int]
             Virtual address to hook. If provided, overrides 'symbol'.
         base_addr : Optional[int]
@@ -466,11 +478,16 @@ class Uprobes(Plugin):
 
             uprobe_configs = []
             for lib_path, offset in matching_libs:
+                offset = self._probe_offset(lib_path, symbol, offset)
+                if offset is None:
+                    continue
                 cfg = base_config.copy()
                 cfg.update(
                     {"path": lib_path, "offset": offset, "symbol": symbol})
                 uprobe_configs.append(cfg)
 
+            if not uprobe_configs:
+                return _no_op_decorator
             return _register_decorator(uprobe_configs)
 
         # --- CASE C: SPECIFIC PATH (Symbol or Offset) ---
@@ -519,6 +536,10 @@ class Uprobes(Plugin):
                     return _no_op_decorator
                 self.logger.error(
                     f"Symbol '{symbol}' not found in '{path}'. The probe is not placed.")
+                return _no_op_decorator
+
+            offset = self._probe_offset(resolved_path, symbol, offset)
+            if offset is None:
                 return _no_op_decorator
 
         cfg = base_config.copy()

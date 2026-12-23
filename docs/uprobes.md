@@ -66,6 +66,10 @@ A full path means that file only. A bare name (`libssl` or `libssl.so`) or a wil
 
 Function name (string) or file offset (integer) at which to place the probe. If the symbol is not found, no probe is placed and an error is logged.
 
+On PowerPC64, a function can have two entry points: calls from the same file start a few instructions after the symbol. A probe by name goes to the second entry point, which every call runs through, so `pt_regs.pc` can be a few bytes (usually 8) past the symbol. In older big-endian files (ELFv1), the symbol is a descriptor, and the probe goes to the code it points to.
+
+A file offset or an address is used exactly as given. So is one you compute from `plugins.symbols.get_offset()`, which returns the symbol itself: `get_offset(path, "foo") + 0x20` is instruction `foo+0x20` in a disassembly.
+
 #### `process_filter` (Optional[str])
 
 Filter by process name (comm):

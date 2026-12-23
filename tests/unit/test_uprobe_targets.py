@@ -91,6 +91,9 @@ class FakeSymbols:
     def lookup(self, path, symbol):
         return (path, 0x101) if symbol in ("strcmp", "work") else (None, None)
 
+    def probe_offset(self, path, symbol, offset):
+        return offset
+
 
 @pytest.fixture
 def uprobes(tmp_path, igloo_ko_isf):

@@ -57,11 +57,14 @@ import struct
 import cxxfilt
 from typing import Dict, Any, Optional, Tuple, List
 
+from elftools.elf.constants import P_FLAGS
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
 from elftools.common.exceptions import ELFError
 
 from penguin import Plugin, plugins
+
+EM_PPC64 = 21
 
 
 class Symbols(Plugin):
@@ -87,6 +90,7 @@ class Symbols(Plugin):
 
         self._symbols_cache: Optional[Dict[str, Any]] = None
         self._symbols_loaded = False
+        self._ppc64_functions_cache: Dict[str, List[tuple]] = {}
 
     def load_symbols(self, path: str) -> Dict[str, int]:
         """
@@ -333,9 +337,113 @@ class Symbols(Plugin):
         _, offset = self.lookup(path, symbol)
         return offset
 
+    def probe_offset(self, path: str, symbol: str, offset: int) -> Optional[int]:
+        """
+        Where to put a uprobe so that it sees every call to a function.
+
+        This is the symbol's own offset, except on PowerPC64. There, an ELFv2
+        function can have two entry points: calls from the same file skip the
+        first few instructions. Calls from other files start at the symbol and
+        run through the second entry point too. In an ELFv1 file, the symbol
+        is not code but a descriptor that holds the code's address.
+
+        Parameters
+        ----------
+        path : str
+            The file, as returned by `lookup` or `find_all`.
+        symbol : str
+            Function name.
+        offset : int
+            The symbol's offset, as returned by `lookup` or `find_all`.
+
+        Returns
+        -------
+        Optional[int]
+            File offset, or None if the symbol's descriptor can't be read.
+        """
+        functions = self._ppc64_functions(path)
+        if not functions:
+            return offset
+
+        demangled_target = self._demangled(symbol)
+        for name, addresses, code in functions:
+            # The static analysis stores addresses, the lookups at run time
+            # file offsets. The address also picks the right one of several
+            # functions with the same name.
+            if offset in addresses and self._resolve_symbol_in_dict(
+                    {name: 0}, symbol, demangled_target) is not None:
+                return code
+        return offset
+
     # -------------------------------------------------------------------------
     # Internal Logic
     # -------------------------------------------------------------------------
+
+    def _ppc64_functions(self, path: str) -> List[Tuple[str, Tuple[int, Optional[int]], Optional[int]]]:
+        """
+        For a PowerPC64 file, each function whose code to probe is not at its
+        symbol: its name, its symbol's address and file offset, and the file
+        offset of the code. Empty for a file of any other architecture.
+        """
+        path = self._resolve_staticfs_symlink(path)
+        if path not in self._ppc64_functions_cache:
+            functions = []
+            try:
+                f = plugins.static_fs.open(path)
+                if f:
+                    with f:
+                        functions = self._read_ppc64_functions(f)
+            except Exception as e:
+                self.logger.warning(
+                    f"Could not read the entry points of functions in {path}: {e}. "
+                    "On PowerPC64, uprobes on them may miss calls.")
+            self._ppc64_functions_cache[path] = functions
+        return self._ppc64_functions_cache[path]
+
+    @staticmethod
+    def _read_ppc64_functions(f) -> List[Tuple[str, Tuple[int, Optional[int]], Optional[int]]]:
+        # Other architectures use st_other for something else.
+        ident = f.read(20)
+        order = {1: '<', 2: '>'}.get(ident[5] if len(ident) == 20 else None)
+        if order is None or not ident.startswith(b'\x7fELF') or struct.unpack(order + 'H', ident[18:20])[0] != EM_PPC64:
+            return []
+
+        elffile = ELFFile(f)
+        elfv2 = elffile['e_flags'] & 3 == 2
+        segments = [seg for seg in elffile.iter_segments() if seg['p_type'] == 'PT_LOAD']
+
+        def locate(vaddr):
+            for seg in segments:
+                if seg['p_vaddr'] <= vaddr < seg['p_vaddr'] + seg['p_filesz']:
+                    return vaddr - seg['p_vaddr'] + seg['p_offset'], bool(seg['p_flags'] & P_FLAGS.PF_X)
+            return None, False
+
+        # Without section headers, the dynamic segment still has the symbols.
+        tables = [s for s in elffile.iter_sections() if isinstance(s, SymbolTableSection)] or [
+            s for s in elffile.iter_segments() if s['p_type'] == 'PT_DYNAMIC']
+        functions = []
+        for table in tables:
+            for sym in table.iter_symbols():
+                if sym['st_info']['type'] not in ('STT_FUNC', 'STT_GNU_IFUNC') or sym['st_shndx'] == 'SHN_UNDEF':
+                    continue
+                vaddr = sym['st_value']
+                offset, executable = locate(vaddr)
+                if elfv2:
+                    local = sym['st_other']['local']
+                    # 2 to 6: the distance is 4 to 64 bytes. 0 and 1: there is
+                    # one entry point. 7 is reserved.
+                    if offset is None or not 2 <= local <= 6:
+                        continue
+                    code = offset + (1 << local)
+                elif offset is not None and not executable:
+                    f.seek(offset)
+                    code, executable = locate(struct.unpack(order + 'Q', f.read(8))[0])
+                    if not executable:
+                        code = None
+                else:
+                    continue
+                functions.append((sym.name, (vaddr, offset), code))
+        return functions
 
     def _load_symbols_db(self) -> Dict[str, Any]:
         if self._symbols_loaded:
