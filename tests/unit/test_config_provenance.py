@@ -117,6 +117,78 @@ def test_patch_replacing_a_whole_model_warns(tmp_path, warnings):
     assert len(msg) < 1000
 
 
+STUB = {
+    "read": {"model": "zero", "provenance": "default"},
+    "write": {"model": "discard", "provenance": "default"},
+    "ioctl": {"*": {"model": "return_const", "val": 0, "provenance": "default"}},
+}
+STUB_FILE = "static_patches/pseudofiles.dynamic.yaml"
+
+
+@pytest.mark.parametrize("model", [
+    {"read": {"model": "cycle", "val": "AB"}},
+    {"read": {"model": "zero"}},  # same kind as the stub: must not get its tag
+    {"write": {"model": "to_file", "filename": "out.bin"}},
+    {"ioctl": {"*": {"model": "return_const", "val": 5}}},
+    {"ioctl": {"*": {"model": "write_data", "data": "AB", "val": 0}}},
+])
+def test_model_in_config_beats_generated_stub(tmp_path, warnings, model):
+    proj = _pseudofile_project(tmp_path, model, {STUB_FILE: STUB})
+    dev = _load(proj, validate=True)["pseudofiles"]["/dev/adc"]
+    for op, want in model.items():
+        got, want = (dev[op]["*"], want["*"]) if op == "ioctl" else (dev[op], want)
+        assert {k: got[k] for k in want} == want
+        assert got.get("provenance") is None
+    # What config.yaml doesn't model still comes from the stub.
+    for op in set(STUB) - set(model):
+        assert dev[op] == STUB[op]
+    assert warnings == []
+
+
+def test_stub_ioctl_wildcard_is_kept_next_to_a_command_from_config(tmp_path, warnings):
+    proj = _pseudofile_project(
+        tmp_path, {"ioctl": {0x1234: {"model": "write_data", "data": "AB"}}}, {STUB_FILE: STUB})
+    ioctl = _load(proj)["pseudofiles"]["/dev/adc"]["ioctl"]
+    assert ioctl[0x1234]["data"] == "AB"
+    assert ioctl["*"] == STUB["ioctl"]["*"]
+
+
+@pytest.mark.parametrize("config_read, patch, patch_read", [
+    # Only stubs lose. Penguin's device list and a person's patch still win,
+    ({"model": "cycle", "val": "AB"}, "static_patches/expert.yaml",
+     {"model": "zero", "provenance": "expert"}),
+    ({"model": "cycle", "val": "AB"}, "patches/adc.yaml", {"model": "empty"}),
+    # and so does a stub over a stub that an older init put in config.yaml.
+    ({"model": "const_buf", "val": "", "provenance": "default"}, STUB_FILE,
+     {"model": "zero", "provenance": "default"}),
+])
+def test_other_patches_still_beat_config(tmp_path, warnings, config_read, patch, patch_read):
+    proj = _pseudofile_project(tmp_path, {"read": config_read}, {patch: {"read": patch_read}})
+    read = _load(proj)["pseudofiles"]["/dev/adc"]["read"]
+    assert read["model"] == patch_read["model"]
+    assert len(warnings) == 1
+
+
+def test_patch_beats_model_that_beat_a_stub(tmp_path, warnings):
+    proj = _pseudofile_project(
+        tmp_path, {"read": {"model": "cycle", "val": "AB"}},
+        {STUB_FILE: STUB, "patches/adc.yaml": {"read": {"model": "empty"}}})
+    assert _load(proj)["pseudofiles"]["/dev/adc"]["read"]["model"] == "empty"
+    (msg,) = warnings
+    assert "patches/adc.yaml" in msg
+
+
+def test_explain_shows_ignored_stub(tmp_path, warnings):
+    proj = _pseudofile_project(
+        tmp_path, {"read": {"model": "cycle", "val": "AB"}}, {STUB_FILE: STUB})
+    prov = provenance.Provenance()
+    cfg = _load(proj, prov)
+    out = provenance.explain("pseudofiles./dev/adc.read", cfg, prov)
+    assert f"{STUB_FILE}: {{model: zero, provenance: default}} (ignored:" in out
+    assert prov.source_of("pseudofiles./dev/adc.read.model") == "config.yaml"
+    assert "model: cycle  # config.yaml" in out
+
+
 def test_model_replaced_twice_warns_once(tmp_path, warnings):
     # The second patch replaces the first one's model, not config.yaml's.
     proj = _pseudofile_project(

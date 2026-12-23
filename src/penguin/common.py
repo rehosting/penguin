@@ -127,7 +127,7 @@ def hash_yaml(section_to_hash):
 
 
 def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None, verbose=False,
-                 record=None, on_base_override=None):
+                 record=None, on_base_override=None, keep_base=None):
     """
     Merge ``patch`` over ``base_config`` and return the result.
 
@@ -141,6 +141,9 @@ def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None
     ``on_base_override(path, base_value, new_value, patch_name)``, if given, is
     called when the patch replaces a value that the base config itself set
     with a different one: a scalar, or a whole pseudofile model.
+
+    ``keep_base(path, base_value, new_value, origin_map)``, if given, is asked
+    before each merge; when it returns true the patch's value is ignored.
     """
     # Initialize origin map if it wasn't passed in
     if origin_map is None:
@@ -180,6 +183,10 @@ def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None
             _record_origins(new, config_option, patch_name)
             return new
         if new is None:
+            return base
+
+        if keep_base is not None and keep_base(config_option, base, new, origin_map):
+            _note(config_option, patch_name, new, "ignored")
             return base
 
         if hasattr(base, "merge"):

@@ -230,6 +230,13 @@ defaults self-report. Overriding one of Penguin's models in a patch drops its ta
   write: {model: discard, provenance: default}
 ```
 
+A model you write in `config.yaml` replaces a generated `provenance: default`
+stub for the same operation (and, for `ioctl`, the same command). Everything
+else in a patch is applied on top of `config.yaml` as usual, including Penguin's
+built-in device list (`provenance: expert`): to change one of those, put your
+model in a file in `patches/`. penguin warns when a patch overrides a value from
+`config.yaml`.
+
 ## Disabling an entry, and `/dev` paths that conflict
 
 Patches merge into earlier patches and can't delete a key. To switch off an

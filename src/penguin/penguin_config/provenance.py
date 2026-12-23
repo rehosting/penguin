@@ -111,7 +111,7 @@ class Event:
     path: str
     source: str
     value: Any
-    how: str  # "set", "override", "same", "append", "merge", "replace"
+    how: str  # "set", "override", "same", "append", "merge", "replace", "ignored"
 
 
 @dataclass
@@ -136,7 +136,8 @@ class Provenance:
         path = clean_path(path)
         name = self.display(source)
         self.events.append(Event(path, name, plain(value), how))
-        self.origin[path] = name
+        if how != "ignored":
+            self.origin[path] = name
 
     def source_of(self, path: str) -> Optional[str]:
         """The layer that last set ``path`` or its nearest recorded parent."""
@@ -260,6 +261,7 @@ def explain(key: str, config: dict, prov: Provenance) -> str:
                 "merge": " (merged)",
                 "replace": " (replaces the previous value)",
                 "same": " (same value)",
+                "ignored": " (ignored: a generated stub doesn't replace a model set in the config file)",
             }.get(ev.how, "")
             lines.append(f"  {i}. {ev.source}:{sub} {_scalar(ev.value)}{note}")
     if effective is not MISSING:
