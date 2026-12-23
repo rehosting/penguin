@@ -498,7 +498,7 @@ def refresh_project(
     ran = [c.__name__ for c in all_classes if _norm_name(c.__name__) not in skip]
     logger.info(
         f"Refreshed {len(ran)} init plugins"
-        + (f" ({len(rendered['preserved'])} user-edited patch files preserved)"
+        + (f" ({len(rendered['preserved'])} patch files kept as they were)"
            if rendered["preserved"] else "")
     )
 
@@ -513,7 +513,27 @@ def refresh_project(
         previous=base_manifest_entry(previous_manifest).get("generated") or {},
         base_preserved=BASE_PATCH in rendered["preserved"],
     )
+    logger.info(f"Refreshed init analyses in {proj}")
+    _report_kept_patches(rendered)
     return True
+
+
+def _report_kept_patches(rendered: dict) -> None:
+    """Say last, where it is read, that the project does not use the new
+    version of some patches yet, and how to change that."""
+    if not rendered["preserved"]:
+        return
+    files = {name: f"{ConfigBuilder.PATCH_DIR}/{name}.yaml" for name in rendered["preserved"]}
+    first = next(iter(files.values()))
+    logger.warning(
+        "Refresh kept these patch files, so the project does not use their new versions yet:\n"
+        + "".join(
+            f"  {file} ({'may be edited: no record' if name in rendered['unrecorded'] else 'edited'})\n"
+            for name, file in files.items())
+        + "The new version of each is next to it. In the project directory, for example:\n"
+        f"  compare:  diff {first} {first}.new\n"
+        f"  take it:  mv {first}.new {first}"
+    )
 
 
 def _report_config_values(

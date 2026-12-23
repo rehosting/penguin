@@ -837,7 +837,8 @@ def refresh(ctx, project_dir, only, jobs, init_plugin_path, enable, disable, upd
     project's base/fs.tar.gz. Project-local plugins in plugins.d/ are
     included. The config's init_plugins: section selects what runs; the
     patches: list is updated in place (backup in config.yaml.bak) and
-    user-edited patch files are preserved (new content goes to *.yaml.new).
+    user-edited patch files are preserved (new content goes to *.yaml.new;
+    to use it, move it over the patch file).
     If config.yaml sets core.arch, that architecture is used instead of
     detecting one, so the regenerated patches match it. core.arch,
     core.kernel and env.igloo_init in config.yaml are never changed: if the
@@ -847,10 +848,20 @@ def refresh(ctx, project_dir, only, jobs, init_plugin_path, enable, disable, upd
     _startup_checks(ctx.obj['VERBOSE'])
 
     proj = Path(project_dir)
+    if proj.name == "config.yaml" and proj.is_file():
+        proj = proj.parent  # as `penguin run` accepts it
+        project_dir = str(proj)
+    if not proj.is_dir():
+        raise click.ClickException(
+            f"{project_dir} is not a directory. Give a project directory, such as projects/<name>.")
     if not (proj / "config.yaml").is_file():
-        raise ValueError(f"No config.yaml in {project_dir} - not a penguin project?")
+        raise click.ClickException(
+            f"No config.yaml in {project_dir}, so it is not a penguin project. "
+            "Give a project directory, such as projects/<name>.")
     if not (proj / "base" / "fs.tar.gz").is_file():
-        raise ValueError(f"No base/fs.tar.gz in {project_dir} - cannot re-analyze")
+        raise click.ClickException(
+            f"No base/fs.tar.gz in {project_dir}: refresh needs the firmware's root "
+            "filesystem that `penguin init` put there.")
 
     ok = fakeroot_refresh(
         project_dir,
@@ -865,7 +876,6 @@ def refresh(ctx, project_dir, only, jobs, init_plugin_path, enable, disable, upd
     if not ok:
         logger.error(f"Refresh failed for {project_dir}")
         exit(1)
-    logger.info(f"Refreshed init analyses in {project_dir}")
 
 
 @cli.command()

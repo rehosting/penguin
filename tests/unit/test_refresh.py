@@ -7,10 +7,13 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
+from click.testing import CliRunner
 
-from penguin.gen_config import _reconcile_config
+import penguin.__main__ as main
+from penguin.gen_config import _reconcile_config, _report_kept_patches
 from penguin.init_plugin import InitContext, InitPlugin
 from penguin.init_runner import InitPluginRunner, load_manifest
 
@@ -177,6 +180,89 @@ class TestRenderOwnership(unittest.TestCase):
             Owned.patch = lambda self, ctx: {"core": {"v": 2}}
             self.assertEqual(self._refresh(ctx, Owned)["written"], ["owned"])
             self.assertEqual(yaml.safe_load(target.read_text()), {"core": {"v": 2}})
+
+    def test_new_version_taken_over_is_not_an_edit(self):
+        """Also when the next refresh already generates something else."""
+        for recorded in (True, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                ctx, Owned = self._run_once(tmp)
+                target = ctx.patch_dir / "owned.yaml"
+                new = ctx.patch_dir / "owned.yaml.new"
+                target.write_text("core: {v: 99}\n")
+                if not recorded:
+                    (ctx.static_dir / "manifest.yaml").unlink()
+                outcome = self._refresh(ctx, Owned)
+                self.assertEqual(outcome["unrecorded"], [] if recorded else ["owned"])
+                new.rename(target)
+
+                Owned.patch = lambda self, ctx: {"core": {"v": 2}}
+                self.assertEqual(self._refresh(ctx, Owned)["written"], ["owned"])
+                self.assertEqual(yaml.safe_load(target.read_text()), {"core": {"v": 2}})
+                self.assertFalse(new.exists())
+
+                # An edit made after that is still one
+                target.write_text("core: {v: 98}\n")
+                self.assertEqual(self._refresh(ctx, Owned)["preserved"], ["owned"])
+
+    def test_new_version_is_removed_once_out_of_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, Owned = self._run_once(tmp)
+            target = ctx.patch_dir / "owned.yaml"
+            new = ctx.patch_dir / "owned.yaml.new"
+            generated = target.read_text()
+
+            for merged in (False, True):
+                target.write_text("core: {v: 99}\n")
+                self._refresh(ctx, Owned)
+                self.assertTrue(new.exists())
+                if merged:
+                    new.write_text("core: {v: 1, mine: 2}\n")
+                target.write_text(generated)  # the user drops the edit
+                self.assertEqual(self._refresh(ctx, Owned)["written"], ["owned"])
+                self.assertEqual(new.exists(), merged)  # the user's own is kept
+
+
+class TestReportKeptPatches(unittest.TestCase):
+    def test_names_the_files_and_what_to_do(self):
+        with self.assertLogs("penguin.gen_config", "WARNING") as logs:
+            _report_kept_patches({"preserved": ["base", "manual"], "unrecorded": ["manual"]})
+        text = logs.output[-1]
+        self.assertIn("static_patches/base.yaml (edited)", text)
+        self.assertIn("static_patches/manual.yaml (may be edited", text)
+        self.assertIn("mv static_patches/base.yaml.new static_patches/base.yaml", text)
+
+    def test_silent_when_all_were_written(self):
+        with self.assertNoLogs("penguin.gen_config"):
+            _report_kept_patches({"preserved": [], "unrecorded": []})
+
+
+class TestRefreshArgument(unittest.TestCase):
+    """`penguin refresh` on something that is not a project directory."""
+
+    def _refresh(self, path, ok=True):
+        with mock.patch.object(main, "_startup_checks"), \
+                mock.patch.object(main, "fakeroot_refresh", return_value=ok) as refresh:
+            return CliRunner().invoke(main.cli, ["refresh", str(path)]), refresh
+
+    def test_config_file_means_its_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "config.yaml").write_text("core: {}\n")
+            Path(tmp, "base").mkdir()
+            Path(tmp, "base", "fs.tar.gz").touch()
+            result, refresh = self._refresh(Path(tmp, "config.yaml"))
+            self.assertEqual(result.exit_code, 0)
+            self.assertEqual(refresh.call_args.args[0], tmp)
+
+    def test_wrong_path_is_an_error_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for path, text in ((tmp, "No config.yaml"), (Path(tmp, "no"), "not a directory")):
+                result, refresh = self._refresh(path)
+                self.assertEqual(result.exit_code, 1)
+                self.assertTrue(result.output.startswith("Error: "), result.output)
+                self.assertIn(text, result.output)
+                refresh.assert_not_called()
+            Path(tmp, "config.yaml").touch()
+            self.assertIn("No base/fs.tar.gz", self._refresh(tmp)[0].output)
 
 
 class TestReconcileConfig(unittest.TestCase):
