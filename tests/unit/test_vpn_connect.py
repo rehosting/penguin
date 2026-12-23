@@ -218,6 +218,7 @@ def test_fixed_map_wildcard_bind_bridges_every_seen_ip():
 def _port_vpn(mod):
     vpn = mod.VPN.__new__(mod.VPN)
     vpn.mapped_ports = set()
+    vpn.fixed_maps = {}
     vpn.has_perms = True
     return vpn
 

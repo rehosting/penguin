@@ -270,8 +270,16 @@ and the reason for it as each bind happens:
 An explicit mapping is available when you need a fixed port: set
 `plugins.vpn.IGLOO_VPN_PORT_MAPS` (or the `IGLOO_VPN_PORT_MAPS` environment
 variable) to comma-separated `<proto>:<host_port>:<guest_ip>:<guest_port>`
-rules, e.g. `tcp:8080:192.168.0.1:80`. A fixed mapping is never relocated: if
-the host port is busy the run fails loudly instead.
+rules, e.g. `tcp:8080:192.168.0.1:80`. The host port is reserved for that
+service: other services never get it. A service that binds `0.0.0.0:80` is
+reachable through this mapping too; `0.0.0.0` itself gets another host port
+unless you map it as well. A fixed mapping is never relocated: if something
+else in the container already uses the host port, the run continues, but its log
+has an error with `is NOT reachable` for that service.
+
+The host side of the VPN writes its own messages to `vpn_host.log`. If it can't
+open a host port, the run's log says so and the service is left out of
+`endpoints.txt` (its row in `vpn_bridges.csv` stays).
 
 ### connect.sh
 
