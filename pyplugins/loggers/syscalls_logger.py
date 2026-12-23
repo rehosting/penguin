@@ -412,7 +412,7 @@ class PyPandaSysLog(Plugin):
                 mapping_expl[errcode] = explanation
             return mapping_name, mapping_expl
 
-        if panda.arch_name in ["mips", "mipsel"]:
+        if panda.arch_name.startswith("mips"):
             content = errno_base + "\n" + read_file("mips.h")
         else:
             content = errno_base + "\n" + read_file("generic.h")
