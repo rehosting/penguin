@@ -11,7 +11,9 @@ from hyper.consts import igloo_hypercall_constants as iconsts
 from hyper.consts import igloo_base_hypercalls as bconsts
 from hyper.portal import PortalCmd
 from wrappers.ptregs_wrap import get_pt_regs_wrapper
+import difflib
 import functools
+import re
 import struct
 from collections import defaultdict
 from hyper.consts import HYPER_OP as hop
@@ -686,6 +688,29 @@ class Syscalls(Plugin):
                 func_name = getattr(original_func, "__name__", None)
                 if func_name:
                     self._name_to_hook_ptrs[func_name].append(hook_ptr)
+
+    def check_name(self, name: str) -> None:
+        """
+        Raise ValueError if the guest's kernel has no system call ``name``: a
+        hook on it would never fire.
+
+        The kernel lists its system calls when it boots. Before that, any name
+        passes, as do the ``on_...`` forms and "all" and "unknown".
+
+        Parameters
+        ----------
+        name : str
+            A system call name, with or without ``sys_``.
+        """
+        known = self._syscall_info_table
+        # The prefixes that the driver skips
+        clean = re.sub(r"^_*((compat|arm64|riscv)_)?sys_", "", name).lstrip("_")
+        if not known or clean in known or name in ("", "all", "unknown") or name.startswith("on_"):
+            return
+        similar = [n for n in known if n.endswith("_" + clean) or n.startswith((clean, "new" + clean))]
+        similar += [n for n in difflib.get_close_matches(clean, known) if n not in similar]
+        hint = f" Similar: {', '.join('sys_' + n for n in similar[:5])}." if similar else ""
+        raise ValueError(f"This guest's kernel has no system call '{name}'.{hint}")
 
     def _get_proto(self, cpu: int, sce: Any, on_all: bool) -> SyscallPrototype:
         """

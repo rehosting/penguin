@@ -26,6 +26,11 @@ architecture-specific:
 The name is only for the reader: the hook goes where `path`/`symbol` or `name`
 say. An action that does not follow this form is refused when it is registered.
 
+A hook on a system call that the guest's kernel does not have is refused too, if
+the guest is already running. The name is the kernel's own, which can differ
+from the C library's: `sys_newuname` for `uname`, or `sys_mips_mmap2` for `mmap2`
+on MIPS. The error lists similar names.
+
 A hook with a return value or an `:out` argument logs one line when the call
 returns. Any other hook logs when the call starts.
 

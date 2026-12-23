@@ -276,6 +276,7 @@ class HookLogger(Plugin):
 
     def register_syscall(self, name, action_str, pid_filter=None, process_filter=None, logfile=None):
         is_break, arg_fmts, ret_fmts = self._parse_action(action_str)
+        syscalls.check_name(name)
         hook_id = self.next_hook_id
         self.next_hook_id += 1
 

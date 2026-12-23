@@ -137,6 +137,15 @@ def test_a_string_can_not_look_like_another_call(hl):
                         'a:check("caf\u00e9 ' + r'\\n\x1b[2J\u2028", 2)']
 
 
+def test_a_syscall_the_kernel_does_not_have_is_refused(hl):
+    def check_name(name):
+        raise ValueError("no system call")
+    hl.lp.manager.syscalls.check_name = check_name
+    with pytest.raises(ValueError, match="no system call"):
+        hl.register_syscall("sys_bogus", "print %d")
+    assert hl.list_hooks() == []
+
+
 def test_nested_calls_with_missing_returns(hl):
     # The kernel reports the returns of at most 64 nested calls, so the ones
     # below that have an entry and no return.
