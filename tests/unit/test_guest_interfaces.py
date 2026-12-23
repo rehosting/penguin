@@ -103,6 +103,27 @@ def test_every_source_is_in_the_table():
     assert [(i.provider, i.name, i.nic) for i in default] == [("qemu", None, "user.0")]
 
 
+def _dev(name, props=""):
+    return f"-netdev user,id={name} -device virtio-net-pci,netdev={name}{props}"
+
+
+@pytest.mark.parametrize("arch, extra, last_bytes", [
+    # Compared with "info network" of the QEMU we ship, on mipsel, armel and x86_64.
+    ("arm", f"{_dev('a')} {_dev('b')}", {"a": 0x56, "b": 0x57}),
+    ("arm", f"{_dev('a')} -nic user,id=b {_dev('c')} -nic user,id=d", {"a": 0x58, "b": 0x56, "c": 0x59, "d": 0x57}),
+    ("arm", "-net nic,netdev=a -netdev user,id=a -nic user,id=b", {"a": 0x57, "b": 0x56}),
+    # QEMU avoids the MACs it has already seen, not later ones.
+    ("arm", f"{_dev('a')} {_dev('b', ',mac=52:54:00:12:34:56')}", {"a": 0x56, "b": 0x56}),
+    ("arm", f"{_dev('a', ',mac=52:54:00:12:34:56')} {_dev('b')}", {"a": 0x56, "b": 0x57}),
+    ("arm", f"{_dev('a')} -nic user,id=b,mac=52:54:00:12:34:56", {"a": 0x57, "b": 0x56}),
+    # No network option: QEMU's default NIC has the first MAC.
+    ("x86_64", "-device virtio-net-pci,id=a", {"a": 0x57}),
+])
+def test_macs_are_the_ones_qemu_picks(arch, extra, last_bytes):
+    plan = plan_nics({"core": {"extra_qemu_args": extra}}, arch, "p")
+    assert {i.nic: i.mac for i in plan.interfaces} == {n: f"52:54:00:12:34:{b:02x}" for n, b in last_bytes.items()}
+
+
 def test_composes_interface_names_are_in_the_fingerprint():
     def fingerprint(name, port=4000):
         extra = (f"-netdev socket,id=compose.0,mcast=230.0.0.1:{port} "

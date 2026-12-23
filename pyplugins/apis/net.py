@@ -64,6 +64,7 @@ class Netdevs(Plugin):
 
         conf = self.get_arg("conf")
         declared = conf.get("interfaces") or {}
+        self._mips = str((conf.get("core") or {}).get("arch") or "").startswith("mips")
         self._configured = {*(conf.get("netdevs") or []), *declared}
         # Who provides which interface (penguin.guest_nics). None: leave the
         # guest's interfaces as they are, because it is a restored snapshot.
@@ -354,7 +355,7 @@ class Netdevs(Plugin):
 
     def _check_plan(self) -> Generator:
         """Record what the interface table promised and the guest doesn't have."""
-        found, _ = yield from self._list_interfaces()
+        found, complete = yield from self._list_interfaces()
         rows = [row for _, _, row in found]
         providers = {row["name"]: row["provider"] for row in rows}
         by_mac = {row["mac"]: row["name"] for row in rows if row["provider"] == "qemu"}
@@ -367,10 +368,38 @@ class Netdevs(Plugin):
             elif want.mac not in by_mac:
                 self._problem(want.name, f"interface '{want.name}' does not exist: the guest has no "
                                          f"interface for QEMU's NIC '{want.nic}' (MAC {want.mac}). "
-                                         "Its kernel may have no driver for that NIC model")
+                                         + self._why_no_interface(want.nic))
             elif by_mac[want.mac] != want.name:
                 self._problem(want.name, f"QEMU's NIC '{want.nic}' is '{by_mac[want.mac]}', not "
                                          f"'{want.name}' as configured")
+        self._check_missing_nics(rows, complete)
+
+    def _check_missing_nics(self, rows: List[dict], complete: bool) -> None:
+        """Report the QEMU NICs that have no interface in the guest, also those
+        nobody gave a name."""
+        nics = [want for want in self._table if want.provider == "qemu"]
+        present = {row["mac"] for row in rows if row["provider"] in ("qemu", "unknown")}
+        missing = [want for want in nics if want.mac not in present
+                   and want.nic not in self._problems and want.name not in self._problems]
+        if missing and (not complete or present - {want.mac for want in nics}):
+            # One of them may be there: we could not read all interfaces, or a
+            # NIC has another MAC than planned.
+            self.logger.info("Cannot tell whether the guest has an interface for each of these QEMU NICs: "
+                             f"{', '.join(want.nic for want in missing)}")
+            return
+        for want in missing:
+            self._problem(want.nic, f"QEMU's NIC '{want.nic}' (MAC {want.mac}) has no interface in the guest. "
+                                    + self._why_no_interface(want.nic))
+
+    def _why_no_interface(self, nic: str) -> str:
+        why = "The guest's kernel may have no driver for that NIC model"
+        if not self._mips:
+            return why
+        why += ", or the NIC may be in a PCI slot without an interrupt line"
+        if nic in ("user.0", "ext"):    # Penguin's own
+            return why
+        return why + (". Add it with '-netdev' and '-device virtio-net-pci', with addr=0x0b (or addr=0x0c "
+                      "for a second one) in the '-device' option")
 
     # --- reading the guest's interfaces ------------------------------------- #
     def _read_struct(self, addr: int, type_: str) -> Generator:

@@ -532,6 +532,57 @@ def test_plan_moves_a_radio_only_for_an_explicit_interface(igloo_ko_isf, tmp_pat
     assert rows["wlan0"][0] == "igloo" and rows["wlan2"][0] == "kernel" and problems == []
 
 
+TWO_NICS = [("n0", CORE), ("n1", EXT)]
+
+
+def _problems(isf, conf, nics, present, unreadable=None):
+    """The problems in a guest that has interfaces only for the MACs ``present``."""
+    from penguin.guest_nics import plan_interfaces
+    guest = _Guest(isf)
+    guest.add("lo", mac="00:00:00:00:00:00")
+    for i, mac in enumerate(present):
+        guest.add(f"eth{i}", bus="virtio", driver="virtio_net", mac=mac)
+    if unreadable:
+        dev = guest.ffi.from_buffer("net_device", guest.mem[guest.devs[unreadable]])
+        guest.broken.add(dev.dev.parent.address)
+    p = _load_guest(isf, guest, conf, table=plan_interfaces(conf, nics))
+    _drive(p, guest, p._netdevs_interrupt_handler(), registered="add")
+    problems = list(p._problems.values())
+    assert problems == [c.args[0] for c in p.logger.warning.call_args_list]
+    return problems
+
+
+@pytest.mark.parametrize("arch, hint", [("mipsel", True), ("armel", False)])
+def test_a_nic_without_an_interface_is_reported(igloo_ko_isf, arch, hint):
+    # Penguin's own device takes the free name, so the guest seems to have eth0.
+    conf = {"core": {"arch": arch}, "netdevs": ["eth0"]}
+    problems = _problems(igloo_ko_isf, conf, TWO_NICS, [])
+    assert len(problems) == 2
+    for (nic, mac), problem in zip(TWO_NICS, problems):
+        assert f"'{nic}' (MAC {mac}) has no interface" in problem
+        assert ("addr=0x0b" in problem) == hint
+    problem, = _problems(igloo_ko_isf, conf, TWO_NICS, [CORE])
+    assert "'n1'" in problem
+    assert _problems(igloo_ko_isf, conf, TWO_NICS, [CORE, EXT]) == []
+
+
+def test_a_missing_nic_with_a_name_is_reported_once(igloo_ko_isf):
+    conf = {"core": {"arch": "mipsel"}, "interfaces": {"wan0": {"provider": "qemu"}}}
+    problem, = _problems(igloo_ko_isf, conf, [("n0", CORE)], [])
+    assert "'wan0' does not exist" in problem and "addr=0x0b" in problem
+    # The user can't choose the slot of Penguin's own NICs.
+    problem, = _problems(igloo_ko_isf, {"core": {"arch": "mipsel"}}, [("ext", EXT)], [])
+    assert "interrupt line" in problem and "addr=" not in problem
+
+
+def test_a_nic_that_may_be_there_is_not_reported(igloo_ko_isf):
+    # An interface with another MAC than planned may be the missing NIC, also
+    # if we can't read who provides it.
+    present = [CORE, "52:54:00:12:34:58"]
+    assert _problems(igloo_ko_isf, {}, TWO_NICS, present) == []
+    assert _problems(igloo_ko_isf, {}, TWO_NICS, present, unreadable="eth1") == []
+
+
 def test_a_nic_the_config_does_not_name_stays_down(igloo_ko_isf, tmp_path):
     kffi, *_ = _run_plan(igloo_ko_isf, tmp_path, {"netdevs": ["eth1"]}, [("user.0", CORE)])
     assert kffi.up == ["eth1"]

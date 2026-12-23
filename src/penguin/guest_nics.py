@@ -104,6 +104,25 @@ def normalize_mac(mac: str) -> str:
         return mac
 
 
+def _qemu_macs(configured: list[Optional[str]], order: list[int], taken=()) -> list[str]:
+    """
+    The MACs QEMU gives the NICs from ``core.extra_qemu_args``, given the
+    configured ones. It sets up the NICs from ``-nic`` first, then ``-net nic``,
+    then ``-device`` (``order``: 0, 1, 2). One without a MAC gets the first
+    address that no NIC before it has, even if a later one is configured with it.
+    ``taken``: addresses that other NICs have before all of these.
+    """
+    macs, seen = list(configured), set(taken)
+    for i in sorted(range(len(macs)), key=order.__getitem__):
+        value = QEMU_FIRST_MAC
+        while macs[i] is None:
+            if _format_mac(value) not in seen:
+                macs[i] = _format_mac(value)
+            value += 1
+        seen.add(macs[i])
+    return macs
+
+
 def _properties(value: str) -> dict[str, str]:
     """``driver,key=value,...`` (or the JSON form) as a dict; the leading word
     is stored under ``""``."""
@@ -142,6 +161,7 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
     qemu_default = True         # would QEMU still add its default NIC?
     extra_nics = []             # [(netdev id, MAC)], None if not given
     labels = []                 # what the interface table calls each of them
+    order = []                  # see _qemu_macs
     used_slots = set()
     compose = []                # indexes in extra_args of compose's NICs
     seen = []                   # for the fingerprint: all but the host side
@@ -176,17 +196,19 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
             mac = props.get("mac") or props.get("macaddr")
             seen.append([opt, *(f"{k}={props[k]}" for k in ("model", "mac", "macaddr", "addr") if k in props)])
         nic_id = props.get("netdev") or props.get("id")
+        order.append(("-nic", "-net", "-device").index(opt))
         labels.append(props["id"] if COMPOSE_NIC.fullmatch(props.get("id", ""))
                       else nic_id or f"core.extra_qemu_args NIC {len(extra_nics)}")
         extra_nics.append((nic_id, normalize_mac(mac) if mac else None))
 
-    # The configured MACs are fixed, so ours have to avoid them.
-    used = [mac for _, mac in extra_nics if mac]
-    next_mac = QEMU_FIRST_MAC
-    for _ in range(sum(mac is None for _, mac in extra_nics)):
-        while _format_mac(next_mac) in used:
-            next_mac += 1
-        used.append(_format_mac(next_mac))
+    # Ours have to avoid the configured MACs and the ones QEMU picks.
+    # QEMU's default NIC has the first address, on machines where we don't
+    # replace it. The guest has no driver for it, so it is not in the plan.
+    unused_default = (qemu_default and not core_network and external is None
+                      and qemu_arch not in DEFAULT_NIC_ARCHES)
+    qemu_macs = _qemu_macs([mac for _, mac in extra_nics], order,
+                           {_format_mac(QEMU_FIRST_MAC)} if unused_default else ())
+    used = list(qemu_macs)
     if external and external.get("mac"):
         used.append(normalize_mac(external["mac"]))
     for mac in sorted({m for m in used if used.count(m) > 1}):
@@ -230,10 +252,8 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
         extra_args[i] += place(_properties(extra_args[i])["netdev"])
     external_args = nic("ext", external.get("mac")) if external is not None else []
 
-    # QEMU's own choice of MAC, for the NICs that have none configured.
-    chosen = iter(used[len([m for _, m in extra_nics if m]):])
     nics = [("user.0", macs["user.0"])] if "user.0" in macs else []
-    nics += [(label, mac or next(chosen)) for label, (_, mac) in zip(labels, extra_nics)]
+    nics += zip(labels, qemu_macs)
     nics += [("ext", macs["ext"])] if "ext" in macs else []
     interfaces = plan_interfaces(conf, nics)
 

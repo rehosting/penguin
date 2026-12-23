@@ -148,8 +148,9 @@ interfaces:
 ```
 
 - `problems`: what is not as configured, for example a name in `netdevs` that a
-  kernel driver already uses. Each one is also a warning in the log. They are
-  found once, before the firmware starts.
+  kernel driver already uses, or a QEMU NIC without an interface in the guest
+  (no driver for that model or, on MIPS, no interrupt line). Each one is also a
+  warning in the log. They are found once, before the firmware starts.
 - `complete`: `false` if Penguin could not read the whole list.
 - `provider`:
   - `qemu`: a NIC that QEMU emulates.
