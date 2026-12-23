@@ -32,8 +32,10 @@ static_files:
         $S $M 1 0 0 0
         n=0
         while [ $n -lt 60 ]; do
-          c=$($B ls /tmp/enw.* 2>/dev/null | $B wc -l)
-          [ "$c" -ge 16 ] && break
+          # Not just present: the shell creates the file before it writes to it.
+          c=0
+          for f in /tmp/enw.*; do [ -s "$f" ] && c=$((c+1)); done
+          [ $c -ge 16 ] && break
           $B sleep 0.5; n=$((n+1))
         done
         bad=0
