@@ -288,6 +288,47 @@ def test_a_damaged_image_falls_back_to_the_argument(tmp_path):
         assert _modprobe(out, ["modprobe", "evil_mod"], image).skip_syscall is True
 
 
+# --- init_module from memory: no path in the arguments or open files ----------
+
+
+def _direct(tmp_path, image, **conf):
+    lp = load_pyplugin(str(KMODS), outdir=tmp_path,
+                       args={"allowlist": ["good-mod"], "denylist": ["evil_mod"],
+                             "blocked_result": "ENODEV", "denied_result": "EPERM", **conf},
+                       doubles={"osi": _OSI(args=["/bin/loader"]), "mem": _Mem(image)})
+    records, handler = [], logging.Handler()
+    handler.emit = records.append
+    lp.plugin.logger.addHandler(handler)
+    sc = _Sys()
+    try:
+        lp.dispatch_syscall("init_module", None, None, sc, 0x1000, len(image), 0, on_return=False)
+    finally:
+        lp.plugin.logger.removeHandler(handler)
+    return sc, [r.getMessage() for r in records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("modinfo", [True, False])
+@pytest.mark.parametrize("name,skipped,retval,row", [
+    ("good_mod", False, None, ["allowed", ""]),
+    ("evil_mod", True, -1, ["denied", "-1"]),
+    ("other", True, -19, ["faked", "-19"])])
+def test_direct_load_goes_by_the_name_in_the_image(tmp_path, name, skipped, retval, row, modinfo):
+    sc, warnings = _direct(tmp_path, _module(name, modinfo=modinfo))
+    assert (sc.skip_syscall, sc.retval) == (skipped, retval) and not warnings
+    assert _kmods_rows(tmp_path) == [[name, *row, "1"]]
+    assert (tmp_path / "modules.log").read_text() == name + "\n"
+
+
+@pytest.mark.parametrize("image,reason", [
+    (b"#!/bin/sh\n".ljust(80), "not an ELF file"), (b"\x7fELF", "damaged ELF file"),
+    (b"\x7fELF" + b"\xff" * 200, "damaged ELF file"), (_module("a b"), "it has no valid name")])
+def test_direct_load_without_a_readable_name_is_blocked(tmp_path, image, reason):
+    sc, warnings = _direct(tmp_path, image)
+    assert sc.skip_syscall is True and sc.retval == -19
+    assert len(warnings) == 1 and warnings[0].endswith(reason)
+    assert _kmods_rows(tmp_path) == [["", "faked", "-19", "1"]]
+
+
 def test_finit_module_without_a_file_name_uses_the_arguments(tmp_path):
     osi = _OSI(args=["insmod", "/lib/evil.ko"])
     lp = load_pyplugin(str(KMODS), outdir=tmp_path, args={"denylist": ["evil"]}, doubles={"osi": osi})

@@ -59,6 +59,11 @@ Both lists can be used together. Denylist takes precedence over allowlist.
 Module names should not include the .ko extension or path. As in the kernel,
 ``-`` and ``_`` in names are the same.
 
+A program can also pass a module to init_module straight from memory, with no
+.ko file in its arguments or open files. The module's name is then read from the
+module itself, so both lists still apply. If it has no readable name, the load is
+blocked like any unlisted one and the reason is logged.
+
 The default block does not apply to a program called ``modprobe`` that uses
 init_module: those modules load unless the denylist names them.
 When quiet is set to true, only errors are logged; otherwise, info-level logs are shown (default).
@@ -80,8 +85,8 @@ Outputs
 -------
 
 - modules.log: List of all kernel modules that were attempted to be loaded
-- kmods.csv: One row per load attempt: module path (for modprobe, the module's
-  name), what happened (``allowed``,
+- kmods.csv: One row per load attempt: module path (for modprobe, or a load from
+  memory, the module's name), what happened (``allowed``,
   ``faked`` or ``denied``), the result returned to the guest (empty when the
   real syscall ran) and how many times that module
   has been attempted so far, so a firmware retrying a load stands out.
@@ -260,23 +265,24 @@ class KmodTracker(Plugin):
         Read a module's name from the ELF file passed to init_module.
 
         modprobe also loads the modules that the requested one depends on, so
-        its arguments don't tell which one this is.
+        its arguments don't tell which one this is. Other programs may not name
+        a file at all.
 
         Returns:
-            Optional[str]: The name, or None if it can't be read
+            Tuple[Optional[str], str]: The name, or None and why it can't be read
         """
         def read(offset, length):
             if length <= 0 or length > MAX_ELF_PART or offset + length > size:
-                raise ValueError("not a usable ELF file")
+                raise ValueError("damaged ELF file")
             data = yield from plugins.mem.read_bytes(image + offset, length, required=True)
             if data is None:
-                raise ValueError("unreadable")
+                raise ValueError("can't read guest memory")
             return data
 
         try:
             header = yield from read(0, 64)
             if header[:4] != b"\x7fELF":
-                return None
+                return None, "not an ELF file"
             is_64 = header[4] == 2
             order = ">" if header[5] == 2 else "<"
             table, = struct.unpack_from(order + ("Q" if is_64 else "I"), header, 40 if is_64 else 32)
@@ -299,10 +305,12 @@ class KmodTracker(Plugin):
                 offset, _ = found[b".gnu.linkonce.this_module"]
                 name = (yield from read(offset + (24 if is_64 else 12), 56)).split(b"\0", 1)[0]
             if name and re.fullmatch(rb"[\w.-]+", name):
-                return name.decode()
-        except (ValueError, IndexError, struct.error) as e:
-            self.logger.debug(f"No module name in the image: {e}")
-        return None
+                return name.decode(), ""
+        except ValueError as e:
+            return None, str(e)
+        except (IndexError, struct.error):
+            return None, "damaged ELF file"
+        return None, "it has no valid name"
 
     def _load_unless_denied(self, syscall, name: Optional[str]) -> None:
         """For loads the default block does not apply to."""
@@ -391,7 +399,7 @@ class KmodTracker(Plugin):
         if any(matching_ko):
             kmod_path = matching_ko[-1]
         elif any(_is_modprobe(arg) for arg in args):
-            name = yield from self._name_in_image(module_image, size)
+            name, _ = yield from self._name_in_image(module_image, size)
             self._load_unless_denied(syscall, name or _modprobe_module(args))
             return
         else:
@@ -404,7 +412,11 @@ class KmodTracker(Plugin):
                     break
 
         if not kmod_path:
-            self.logger.info(f"Could not determine kernel module path from args: {args}")
+            # Loaded from memory: go by the module's own name
+            kmod_path, reason = yield from self._name_in_image(module_image, size)
+            if not kmod_path:
+                self.logger.warning(
+                    f"Blocking a module with no known name, loaded by {args}: {reason}")
 
         # Track the module
         if kmod_path:
