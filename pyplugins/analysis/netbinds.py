@@ -58,6 +58,12 @@ their teardown must not be reported). A TCP socket that binds but closes
 without ever listening therefore never emits a release and remains
 ``listening``/``pending`` until the end of the run.
 
+Several UDP sockets can share an address and port (``SO_REUSEPORT``, or
+``SO_REUSEADDR`` as multicast services use it). They are one socket here, which
+closes when the last of them does. For TCP the first release closes it: because
+of the limitation above, a count of binds would never get back to zero after a
+bind without a listen, and would keep a stopped service ``listening``.
+
 Snapshot / restore
 ------------------
 
@@ -363,8 +369,7 @@ class NetBinds(Plugin):
         else:
             ip = "::1"
             if sin_addr != 0:
-                if not is_le:
-                    sin_addr = struct.pack("<IIII", *(struct.unpack(">IIII", sin_addr)))
+                # 16 bytes as they are in guest memory: network order already
                 ip = f"[{socket.inet_ntop(socket.AF_INET6, sin_addr)}]"
 
         self.record_open(now, time_delta, procname, ipvn, sock_type, ip, port, pid, tgid)
@@ -547,6 +552,7 @@ class NetBinds(Plugin):
                 "announce_timer": None,
                 "pending_since": None,
                 "open_count": 1,
+                "users": 1,  # UDP sockets bound to it now
                 "close_count": 0,
                 "flap_count": 0,
                 "first_open": time_delta,
@@ -569,6 +575,8 @@ class NetBinds(Plugin):
         rec["pid"] = pid
         rec["tgid"] = tgid
         rec["ip"] = ip
+        in_use = rec["state"] in ("pending", "listening") and rec["pending_close"] is None
+        rec["users"] = rec.get("users", 1) + 1 if in_use else 1
 
         if rec["pending_close"] is not None:
             # Re-bound within the debounce window -> a flap. The close never
@@ -631,6 +639,8 @@ class NetBinds(Plugin):
             if rec is None or rec["state"] in ("closed", "transient"):
                 # Release for a socket we never saw bound, or already closed.
                 pass
+            elif sock_type == "udp" and rec.get("users", 1) > 1:
+                rec["users"] -= 1  # others still use the port
             elif rec["state"] == "pending":
                 # Released before the announce window elapsed: a transient
                 # bind. Cancel the announcement -- downstream plugins (VPN,
