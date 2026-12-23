@@ -372,6 +372,7 @@ def boot_fingerprint(proj_dir: str, conf: Dict[str, Any]) -> str:
         p = os.path.join(arch_dir, f)
         if os.path.isfile(p):
             img.update(get_file_hash(p).encode())
+    extra_cmdline = " ".join((core.get("kernel_cmdline_append") or "").split())
     frozen = {
         # disk + arch binaries + fs, by content (survives relocation)
         "image": img.hexdigest(),
@@ -380,6 +381,9 @@ def boot_fingerprint(proj_dir: str, conf: Dict[str, Any]) -> str:
         "arch": core.get("arch"),
         "machine": core.get("machine"),
         "mem": core.get("mem"),
+        # Only when set, so that other snapshots saved before it was added here
+        # still restore.
+        **({"kernel_cmdline_append": extra_cmdline} if extra_cmdline else {}),
         # boot args shape the booted state
         "env": conf.get("env"),
         # device-ish inputs baked into the booted guest
