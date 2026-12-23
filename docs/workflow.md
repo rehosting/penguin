@@ -268,7 +268,7 @@ A run that failed exits with status 1. The `end_reason` says how:
 |---|---|
 | `setup_error` | The firmware's init never ran: a plugin did not load, the emulator could not be set up, or the guest's files (`static_files`) could not be put in place. |
 | `emulator_error` | The emulator refused to start (for example a bad `core.extra_qemu_args`), crashed or was killed. |
-| `timeout_backstop` | The run was still going two minutes after its timeout, so `penguin run` had to stop it or kill it. |
+| `timeout_backstop` | The run was still going two minutes after its timeout, so `penguin run` had to stop it or kill it. If it then still ended with complete results, for example because a plugin is slow to unload, the status is 0. |
 | `plugin_error` | An exception in a plugin's handler, only with `core.on_plugin_error: fail` (see below). |
 
 A run that fails before the guest starts, or whose emulator died or was killed, has no `summary.json`. The reason and
@@ -278,7 +278,8 @@ Reaching the timeout, and a guest that exits or panics by itself, are not failur
 An exception in a plugin's handler is logged as an error and recorded in `plugin_errors.yaml` and in
 `plugin_errors` in `summary.json`, but by default it does not make the run fail. In a syscall, kprobe,
 uprobe or hypercall handler it does end the run, with `end_reason: plugin_error` and status 0.
-With `core.on_plugin_error: fail`, an exception in any handler ends the run and the status is 1,
+With `core.on_plugin_error: fail`, an exception in any handler ends the run and the status is 1, as it is
+when a plugin's `uninit()` raises,
 which suits CI.
 
 Examine the result file `env_cmp.txt` to view strings that were compared against the magic value:

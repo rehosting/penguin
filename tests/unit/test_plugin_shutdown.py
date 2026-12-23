@@ -284,7 +284,7 @@ def test_waiting_for_another_threads_drain_is_bounded(manager, monkeypatch):
     assert uninit == ["files written"]   # once
 
 
-def test_unload_all_continues_past_an_uninit_that_raises(manager, monkeypatch):
+def test_unload_all_continues_past_an_uninit_that_raises(manager, tmp_path, monkeypatch):
     # Review found that one raising uninit() (e.g. the VPN's wait timing out)
     # stopped unload_all() there: later plugins lost their final files and
     # the caller never ended the run.
@@ -307,6 +307,7 @@ def test_unload_all_continues_past_an_uninit_that_raises(manager, monkeypatch):
         p.load_time = datetime.datetime(2026, 1, 1, 0, 0, i)
         plugins[tag] = p
     manager.plugins = plugins
+    manager.args = {"outdir": str(tmp_path)}
     logged = []
     monkeypatch.setattr(manager.logger, "exception", logged.append)
     manager.unload_all()

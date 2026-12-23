@@ -210,6 +210,68 @@ def test_a_handler_that_fails_while_plugins_unload_is_not_why_the_run_ended(tmp_
     assert mgr.panda.stopped_by == [] and _handler_errors(tmp_path) is None
 
 
+def _logged(mgr, monkeypatch):
+    errors = []
+    monkeypatch.setattr(mgr.logger, "error", errors.append)
+    return errors
+
+
+def test_the_log_does_not_call_a_failed_run_fine(tmp_path, monkeypatch):
+    # live_image records a setup error, then its hypercall handler raises.
+    mgr = _plugin_manager(tmp_path)
+    errors = _logged(mgr, monkeypatch)
+    mgr.handler_failed(_raised("fine"), stop=True)
+    common.record_end(tmp_path, "setup_error", "no such file")
+    mgr.handler_failed(_raised("not fine"), stop=True)
+    assert "does not count as failed" in errors[0]
+    assert "The run has failed" in errors[1] and "does not count" not in errors[1]
+
+
+@pytest.mark.parametrize("policy, before, ends_as", [
+    ("log", ("timeout",), ("timeout", None)),
+    ("fail", ("timeout",), ("plugin_error", "BadUninit.uninit(): TypeError: bad uninit")),
+    ("fail", None, ("plugin_error", "BadUninit.uninit(): TypeError: bad uninit")),
+    ("fail", ("setup_error", "earlier"), ("setup_error", "earlier")),
+])
+def test_an_exception_in_uninit_follows_the_policy(tmp_path, policy, before, ends_as):
+    from penguin.plugin_manager import Plugin
+    unloaded = []
+
+    class BadUninit(Plugin):
+        load_time = 2
+
+        def uninit(self):
+            raise TypeError("bad uninit")
+
+    class Other(Plugin):
+        load_time = 1
+
+        def uninit(self):
+            unloaded.append(self)
+
+    mgr = _plugin_manager(tmp_path, on_plugin_error=policy)
+    mgr.plugins = {"bad": BadUninit.__new__(BadUninit), "other": Other.__new__(Other)}
+    if before:
+        common.record_end(tmp_path, *before)
+    mgr.unload_all()
+    assert _recorded(tmp_path) == ends_as
+    assert len(unloaded) == 1
+    [entry] = _handler_errors(tmp_path)
+    assert entry["error"] == "TypeError: bad uninit" and entry["where"].endswith("in uninit")
+
+
+def test_the_timeout_is_real_time(initialised_core, monkeypatch):  # noqa: F811
+    # It counted one-second sleeps, which end late when other threads are busy.
+    import threading
+    import time
+    core = initialised_core.core
+    sleep = time.sleep
+    monkeypatch.setattr(time, "sleep", lambda s: sleep(s + 0.5))
+    start = time.monotonic()
+    core.shutdown_after_timeout(3, threading.Event())
+    assert 3 <= time.monotonic() - start < 5.2     # 1.5 of it is the pause after unloading
+
+
 def test_the_hypercall_dispatcher_reports_a_failed_handler(monkeypatch):
     spec = importlib.util.spec_from_file_location(
         "hypercall_under_test", PYPLUGINS / "apis" / "hypercall.py")
@@ -217,7 +279,7 @@ def test_the_hypercall_dispatcher_reports_a_failed_handler(monkeypatch):
     spec.loader.exec_module(hypercall)
     failed = []
     monkeypatch.setattr(hypercall, "plugins", SimpleNamespace(
-        handler_failed=lambda exc, stop=False: failed.append((exc, stop))))
+        unloading=False, handler_failed=lambda exc, stop=False: failed.append((exc, stop))))
     plugin = hypercall.Hypercall.__new__(hypercall.Hypercall)
     plugin.logger = MagicMock()
     plugin.panda = _Panda()
@@ -229,6 +291,12 @@ def test_the_hypercall_dispatcher_reports_a_failed_handler(monkeypatch):
     plugin.handlers = {7: [handler]}
     plugin.dispatch(None, 7, [0])
     assert failed == [(exc, True)]
+    assert plugin.logger.exception.call_count == 1
+
+    # The guest may go on calling it while plugins unload: no traceback each time.
+    hypercall.plugins.unloading = True
+    plugin.dispatch(None, 7, [0])
+    assert plugin.logger.exception.call_count == 1
 
 
 def test_the_config_option_defaults_to_log():
@@ -279,18 +347,32 @@ def _run_child(tmp_path, monkeypatch, returncode=0, ran=True, recorded=None, con
     return runner, raised
 
 
-@pytest.mark.parametrize("hangs, returncode, how", [
-    (1, 0, "stopped with SIGTERM"),
-    (2, -signal.SIGKILL, "killed"),
+@pytest.mark.parametrize("hangs, returncode, ran, how", [
+    (1, -signal.SIGTERM, False, "stopped with SIGTERM"),
+    (1, 0, False, "stopped with SIGTERM"),        # gone without its results
+    (2, -signal.SIGKILL, False, "killed"),
+    (2, -signal.SIGKILL, True, "killed"),         # a plugin still unloading
 ])
-def test_a_run_that_ignores_its_timeout_fails(tmp_path, monkeypatch, hangs, returncode, how):
+def test_a_run_that_ignores_its_timeout_fails(tmp_path, monkeypatch, hangs, returncode, ran, how):
     # It recorded its timeout, then did not end.
-    runner, raised = _run_child(tmp_path, monkeypatch, returncode, ran=returncode == 0,
+    runner, raised = _run_child(tmp_path, monkeypatch, returncode, ran=ran,
                                 recorded=("timeout",), hangs=hangs)
     assert runner.end_reason == "timeout_backstop"
     assert how in runner.error
     assert _recorded(tmp_path) == ("timeout_backstop", runner.error)
-    assert (raised is None) == (returncode == 0)
+    assert (raised is None) == ran
+
+
+@pytest.mark.parametrize("recorded, ends_as", [
+    (("timeout",), ("timeout_backstop", None)),
+    (None, ("timeout_backstop", None)),
+    (("plugin_error", "TypeError: x"), ("plugin_error", "TypeError: x")),   # had failed before
+])
+def test_a_run_that_ends_late_with_complete_results_has_not_failed(tmp_path, monkeypatch, recorded, ends_as):
+    # Plugins that took more than two minutes to unload.
+    runner, raised = _run_child(tmp_path, monkeypatch, 0, recorded=recorded, hangs=1)
+    assert raised is None
+    assert (runner.end_reason, runner.error) == ends_as == _recorded(tmp_path)
 
 
 @pytest.mark.parametrize("returncode, says", [

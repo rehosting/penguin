@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import logging
 import os
@@ -509,11 +510,15 @@ class RunFailed(Exception):
         self.end_reasons = end_reasons
 
 
-def record_end(out_dir, reason: str, error: str | None = None) -> None:
+def record_end(out_dir, reason: str, error: str | None = None, replace: bool = False) -> None:
     """Record why the run ended, and the error if it failed. The first record
     is kept: what comes later (plugins unloading, QEMU shutting down) is a
-    consequence of it."""
+    consequence of it. ``replace``: this failure counts also if the run had
+    ended well until now; only an earlier failure is kept."""
     os.makedirs(out_dir, exist_ok=True)
+    if replace and read_end_error(out_dir) is None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(join(out_dir, END_REASON_FILE))
     try:
         with open(join(out_dir, END_REASON_FILE), "x") as f:
             f.write(reason + "\n")

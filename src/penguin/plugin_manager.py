@@ -56,7 +56,7 @@ import traceback
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from .common import HANDLER_ERRORS_FILE, describe_error
+from .common import HANDLER_ERRORS_FILE, describe_error, read_end_error, record_end
 
 # Forward reference for type annotations
 T = TypeVar('T', bound='Plugin')
@@ -1527,6 +1527,14 @@ class IGLOOPluginManager:
             except Exception as e:
                 self.logger.exception(
                     f"{type(plugin).__name__}.uninit() failed, unloading the other plugins: {e!r}")
+                self._record_plugin_error(e)
+                if self.fail_on_plugin_error:
+                    # Also when the run has ended for another reason, such as its timeout.
+                    try:
+                        record_end(self.args["outdir"], "plugin_error",
+                                   f"{type(plugin).__name__}.uninit(): {describe_error(e)}", replace=True)
+                    except OSError as err:
+                        self.logger.error(f"Could not record why the run failed: {err}")
 
     def _final_drain(self, ordered: List[Plugin]) -> None:
         """unload_all(), with _drain_lock: each drain_before_unload, once."""
@@ -1575,6 +1583,22 @@ class IGLOOPluginManager:
             # The run already ended (say, at its timeout) and the guest called
             # a plugin that has unloaded. Not a plugin error.
             return
+        fail = self.fail_on_plugin_error
+        if recorded := self._record_plugin_error(exc):
+            if read_end_error(self.args["outdir"]):
+                then = "The run has failed."     # for a reason of its own, whatever the policy
+            elif fail:
+                then = "The run ends and fails (core.on_plugin_error: fail)."
+            else:
+                then = (("The run ends here" if stop else "The run goes on")
+                        + ", and does not count as failed (core.on_plugin_error: log).")
+            self.logger.error(f"Plugin error: {recorded}. It is recorded in plugin_errors.yaml. {then}")
+        if stop or fail:
+            self.panda._record_callback_exception(exc)
+
+    def _record_plugin_error(self, exc: Exception) -> Optional[str]:
+        """Count an exception for ``plugin_errors.yaml``. Returns its
+        description the first time it is seen, else None."""
         frames = traceback.extract_tb(exc.__traceback__)
         where = (f"{basename(frames[-1].filename)}:{frames[-1].lineno} in {frames[-1].name}"
                  if frames else "unknown")
@@ -1584,16 +1608,10 @@ class IGLOOPluginManager:
             if new and len(self._handler_errors) >= MAX_HANDLER_ERRORS:
                 key, new = ("more errors, see the log", ""), False
             self._handler_errors[key] = self._handler_errors.get(key, 0) + 1
-        fail = self.fail_on_plugin_error
-        if new:
-            self._write_handler_errors()
-            self.logger.error(
-                f"Plugin error: {key[0]} ({where}). It is recorded in plugin_errors.yaml. "
-                + ("The run ends and fails (core.on_plugin_error: fail)." if fail else
-                   ("The run ends here" if stop else "The run goes on")
-                   + ", and does not count as failed (core.on_plugin_error: log)."))
-        if stop or fail:
-            self.panda._record_callback_exception(exc)
+        if not new:
+            return None
+        self._write_handler_errors()
+        return f"{key[0]} ({where})"
 
     @property
     def fail_on_plugin_error(self) -> bool:

@@ -291,21 +291,17 @@ class Core(Plugin):
             timeout (int): Timeout in seconds before shutdown.
             shutdown_event (threading.Event): Event to signal early shutdown.
         """
-        wait_time = 0
-        while wait_time < timeout:
-            # Check if the event is set
-            if shutdown_event.is_set():
-                try:
-                    self.logger.info(
-                        f"Run ended before its {timeout}s timeout: {self._describe_end()}"
-                    )
-                except OSError:
-                    pass  # Can't print but it's not important
-                return
-
-            # Sleep briefly
-            time.sleep(1)
-            wait_time += 1
+        # One wait, not a count of one-second sleeps: each of those ends late,
+        # by far more when other threads are busy, so a long run overshot its
+        # timeout until `penguin run`'s backstop stopped it.
+        if shutdown_event.wait(timeout):
+            try:
+                self.logger.info(
+                    f"Run ended before its {timeout}s timeout: {self._describe_end()}"
+                )
+            except OSError:
+                pass  # Can't print but it's not important
+            return
 
         try:
             self.logger.warning(

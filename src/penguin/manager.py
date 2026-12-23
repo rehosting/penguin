@@ -605,6 +605,16 @@ class PandaRunner:
         if backstop:
             # Not a normal timeout: the emulation did not stop when it should.
             reason = "timeout_backstop"
+            if returncode == 0 and os.path.isfile(os.path.join(out_dir, ".ran")):
+                if error := read_end_error(out_dir):
+                    return read_end_reason(out_dir), error
+                # It did unload its plugins and end, only late: plugins that
+                # take long to write their results, say. Those are complete.
+                getColoredLogger("penguin.run_manager").warning(
+                    "The emulation was still running 120 s after its timeout, but then ended with "
+                    "complete results. A plugin that is slow to unload can cause this.")
+                record_end(out_dir, reason, replace=True)
+                return reason, None
             error = ("the emulation did not stop at its timeout and had to be "
                      + ("killed" if returncode == -signal.SIGKILL else "stopped with SIGTERM"))
             # It may have recorded its timeout, and then hung.

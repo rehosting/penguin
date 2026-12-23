@@ -130,8 +130,13 @@ class Hypercall(Plugin):
                 # Fail fast (PyPANDA parity): record the error and stop the
                 # emulation rather than letting the guest continue with a
                 # half-serviced hypercall.
-                self.logger.exception("Fatal error in hypercall handler for %#x: %s", nr, exc)
-                plugins.handler_failed(exc, stop=True)
+                if plugins.unloading:
+                    # The run is over, and the guest goes on calling plugins
+                    # that have unloaded: not worth a traceback each time.
+                    self.logger.debug("hypercall handler for %#x failed while plugins unload: %s", nr, exc)
+                else:
+                    self.logger.exception("Fatal error in hypercall handler for %#x: %s", nr, exc)
+                    plugins.handler_failed(exc, stop=True)
                 break
 
         if ret_ptr[0] == 0:
