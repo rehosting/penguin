@@ -46,6 +46,8 @@ static_files:
       $BB rm -rf $T; $BB mkdir -p $T
       bad=0
       fail() { echo "FAIL: $*"; bad=1; }
+      # Also on the console: test.py takes 180 s of silence there for a hang.
+      section() { echo "== $*"; echo "proc_pid_files: $*" > /dev/console; }
 
       # A new process, so nothing has been looked up in its directory yet.
       new() { $BB sleep 1000 & P=$!; }
@@ -53,7 +55,8 @@ static_files:
       end() { kill -9 $P; wait $P 2>/dev/null; }
 
       # These use shell builtins, so that this process makes the lookup.
-      get() { v=; read v rest < "$1"; } 2>/dev/null
+      # -n 8: a shell reads one byte at a time, and stat is long.
+      get() { v=; read -n 8 v rest < "$1"; } 2>/dev/null
       is() { get "$1"; [ "$v" = "$2" ] || fail "$3: $1 read '$v', not '$2'"; }
       absent() {
         [ ! -e "$1" ] || fail "$2: $1 exists"
@@ -61,7 +64,7 @@ static_files:
         case "$err" in *"No such file"*) ;; *) fail "$2: $1: '$err'" ;; esac
       }
 
-      echo "== first lookup in another process's directory"
+      section "first lookup in another process's directory"
       new; is /proc/$P/ppf_a aa "open"
            is /proc/$P/ppf_b bb "second name"
            is /proc/$P/stat $P "kernel file after modelled ones"; end
@@ -78,7 +81,7 @@ static_files:
       new; echo x > /proc/$P/ppf_w || fail "write: ppf_w"
            is /proc/$P/ppf_w ww "after a write"; end
 
-      echo "== again, and from other processes"
+      section "again, and from other processes"
       new
       i=0
       while [ $i -lt 30 ]; do
@@ -96,7 +99,7 @@ static_files:
       is /proc/1/ppf_a aa "pid 1"
       absent /proc/ppf_a "outside a process directory"
 
-      echo "== the rest of the directory still works"
+      section "the rest of the directory still works"
       ls="$($BB ls /proc/$P)" || fail "ls failed"
       for f in stat status maps fd task; do
         n="$(echo "$ls" | $BB grep -cx $f)"
@@ -113,13 +116,13 @@ static_files:
       is /proc/$P/ppf_a aa "after mkdir"
       end
 
-      echo "== several processes at once"
-      # Each one reads in its own new directory and in all the others'.
+      section "several processes at once"
+      # Each one reads in its own new directory and in all the others'. They
+      # start and report through FIFOs, not by polling: see until_gone().
       worker() {
         bad=0
-        while [ ! -e $T/go ]; do :; done
-        read all < $T/go
-        for i in 1 2 3 4 5; do
+        read all < $T/go.$1
+        for i in 1 2 3; do
           for p in $all; do
             is /proc/$p/ppf_a aa "worker $1"
             is /proc/$p/stat $p "worker $1"
@@ -128,24 +131,25 @@ static_files:
           done
           is /proc/self/ppf_a aa "worker $1, self"
         done
-        [ $bad = 0 ] && : > $T/ok.$1
-        # Stay until all are done, so that every directory still exists.
-        while [ ! -e $T/stop ]; do $BB sleep 1; done
+        echo $bad > $T/done.$1
+        # Stay until killed, so that every directory still exists. Also, a
+        # worker's exit would interrupt the main shell's open of a FIFO.
+        read v < $T/stop
       }
       pids=
-      for w in 1 2 3 4 5 6; do worker $w & pids="$pids $!"; done
-      echo $pids > $T/go.tmp; $BB mv $T/go.tmp $T/go
-      n=0
-      while [ $n -lt 60 ]; do
-        set -- $T/ok.*
-        [ $# = 6 ] && break
-        $BB sleep 1; n=$((n + 1))
+      $BB mkfifo $T/stop
+      for w in 1 2 3 4 5 6; do
+        $BB mkfifo $T/go.$w $T/done.$w
+        worker $w & pids="$pids $!"
       done
-      : > $T/stop
-      wait $pids
-      for w in 1 2 3 4 5 6; do [ -e $T/ok.$w ] || fail "worker $w failed"; done
+      for w in 1 2 3 4 5 6; do echo $pids > $T/go.$w; done
+      for w in 1 2 3 4 5 6; do
+        read v < $T/done.$w
+        [ "$v" = 0 ] || fail "worker $w failed"
+      done
+      kill -9 $pids; wait $pids 2>/dev/null
 
-      echo "== a process that exits"
+      section "a process that exits"
       new
       exec 3< /proc/$P/ppf_a
       is /proc/$P/ppf_a aa "before the exit"
@@ -163,13 +167,18 @@ static_files:
       exec 3<&-
       cd /
 
-      # Read in a directory until its process is gone. The other shell reaps it.
+      section "lookups while a process exits"
+      # Read in a directory until its process is gone. The other shell reaps it,
+      # so give it the CPU after each round: on 64-bit MIPS the scheduler's clock
+      # can fall back, and then a task that never sleeps keeps every other busy
+      # one waiting.
       until_gone() {
         bad=0 seen=0
         while get /proc/$1/ppf_a; do
           [ "$v" = aa ] || fail "exiting process: ppf_a read '$v'"
           get /proc/$1/stat && [ "$v" != $1 ] && fail "exiting process: stat read '$v'"
           seen=$((seen + 1))
+          $BB usleep 10000
         done
         echo $seen >> $T/seen
         exit $bad
