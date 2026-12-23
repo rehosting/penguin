@@ -10,6 +10,7 @@ that Penguin's own NICs don't clash with them.
 
 import dataclasses
 import hashlib
+import ipaddress
 import json
 import shlex
 from typing import Any, Optional
@@ -28,8 +29,15 @@ DEFAULT_NIC_ARCHES = ("arm", "aarch64", "loongarch64")
 # last one without an interrupt and its driver fails to probe. The slots of the
 # board's own Ethernet (11) and sound (12) chips have one too, and QEMU leaves
 # them free: it never adds the sound chip, and it leaves out the Ethernet chip
-# once there is any ``-netdev``.
+# once there is any ``-netdev``. More NICs than free slots go into one slot
+# together, as its functions 0-7, which share the slot's interrupt line. NICs
+# from core.extra_qemu_args without a slot are placed this way too.
 MALTA_FREE_SLOTS = (0x0b, 0x0c)
+SLOT_FUNCTIONS = 8
+
+# The network behind a "user" (NAT) NIC, unless its net= option says otherwise.
+# QEMU's DHCP server always gives the guest .15, and the host is .2.
+USER_NETWORK = "10.0.2.0/24"
 
 
 @dataclasses.dataclass
@@ -99,6 +107,31 @@ def _slot(addr: Optional[str]) -> Optional[int]:
         return None
 
 
+def _user_networks(extra_args: list[str]) -> list[tuple[str, str]]:
+    """(name, IPv4 network) of each NAT network in ``extra_args``."""
+    found = []
+    for opt, value in zip(extra_args, extra_args[1:]):
+        if opt.lstrip("-") in ("netdev", "nic") and (props := _properties(value)).get("") == "user":
+            net = props.get("net", USER_NETWORK)
+            try:
+                net = str(ipaddress.ip_network(net if "/" in net else f"{net}/24", strict=False))
+            except ValueError:
+                pass        # another way to write it, or an error QEMU reports
+            found.append((props.get("id") or value, net))
+    return found
+
+
+def _malta_addresses(free_slots: list[int], count: int) -> list[str]:
+    """``-device`` options that give ``count`` NICs a PCI address, in the order
+    in which the guest finds them. May be fewer than ``count``."""
+    if len(free_slots) >= count:
+        return [f",addr={slot:#04x}" for slot in free_slots]
+    if not free_slots:
+        return []
+    slot = f",addr={free_slots[0]:#04x}"
+    return [f"{slot}.0,multifunction=on"] + [f"{slot}.{n}" for n in range(1, SLOT_FUNCTIONS)]
+
+
 def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
     """Work out the NICs for ``conf``. ``qemu_arch`` is QEMU's arch name."""
     malta = "mips" in qemu_arch
@@ -112,6 +145,8 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
     extra_nics = []             # [(netdev id, MAC)], None if not given
     used_slots = set()
     compose = []                # indexes in extra_args of compose's NICs
+    unplaced = []               # and of all PCI NICs without a slot
+    board_nics = []             # models of the NICs from -nic and -net nic
     seen = []                   # for the fingerprint: all but the host side
     for i, opt in enumerate(extra_args):
         opt = opt[1:] if opt.startswith("--") else opt
@@ -131,6 +166,10 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
                 continue
             if extra_args[i + 1].startswith("virtio-net-pci,netdev=compose.") and slot is None:
                 compose.append(i + 1)
+            # Not a USB or virtio-mmio NIC, one on another bus, or the JSON form.
+            if (slot is None and "bus" not in props and not kind.startswith("usb-")
+                    and kind != "virtio-net-device" and not extra_args[i + 1].startswith("{")):
+                unplaced.append(i + 1)
             mac = props.get("mac")
             seen.append([opt, *sorted(f"{k}={v}" for k, v in props.items() if k != "netdev")])
         elif kind == "none":
@@ -139,8 +178,7 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
         elif opt == "-net" and kind != "nic":
             continue
         else:
-            # The first NIC of this kind goes in malta's Ethernet slot.
-            used_slots.add(MALTA_FREE_SLOTS[0])
+            board_nics.append(props.get("model") or "pcnet")
             mac = props.get("mac") or props.get("macaddr")
             seen.append([opt, *(f"{k}={props[k]}" for k in ("model", "mac", "macaddr", "addr") if k in props)])
         extra_nics.append((props.get("netdev") or props.get("id"), normalize_mac(mac) if mac else None))
@@ -157,15 +195,45 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
     for mac in sorted({m for m in used if used.count(m) > 1}):
         warnings.append(f"two guest NICs are configured with the same MAC, {mac}")
 
-    # Slots in the order the devices appear on the command line, so that the
-    # guest names the NICs in the same order as on other machines.
-    free_slots = [s for s in MALTA_FREE_SLOTS if s not in used_slots] if malta else []
+    networks = _user_networks(extra_args)
+    if networks:
+        networks += [("core.network", USER_NETWORK)] * core_network
+        networks += [("network.external", USER_NETWORK)] * (external is not None)
+    for net in sorted({n for _, n in networks}):
+        same = [name for name, n in networks if n == net]
+        if len(same) > 1:
+            warnings.append(f"NICs {', '.join(same)} are all on {net}, where each gives the guest the same "
+                            "address. Its traffic leaves through one of them, and hostfwd works on only one. "
+                            "Give the NICs in core.extra_qemu_args their own network, such as 'net=10.0.3.0/24'")
+
+    # QEMU's default NIC is the same device in the same slot as the core.network
+    # one, so ask for it instead of getting it with QEMU's shared MAC.
+    default_nic = (qemu_arch in DEFAULT_NIC_ARCHES and qemu_default
+                   and not core_network and external is None)
+
+    # QEMU itself places the NICs from -nic and -net nic, before all other
+    # devices: the first pcnet in malta's Ethernet slot, any other in a slot
+    # that the root disk, the shared directory or vsock then lacks.
+    if malta and qemu_default and not core_network and external is None:
+        board_nics.append("pcnet")      # QEMU's default NIC
+    if malta and "pcnet" in board_nics:
+        used_slots.add(MALTA_FREE_SLOTS[0])
+        board_nics.remove("pcnet")
+    if malta and board_nics:
+        warnings.append("on MIPS, a NIC from '-nic' or '-net nic' takes the interrupt line of another "
+                        "device, so vsock (guest_cmd, the VPN) or the shared directory may not work. "
+                        "Use '-netdev user,id=n0 -device virtio-net-pci,netdev=n0' instead")
+
+    # Addresses in the order the devices appear on the command line, so that
+    # the guest names the NICs in the same order as on other machines.
+    free_slots = [s for s in MALTA_FREE_SLOTS if s not in used_slots]
+    addresses = _malta_addresses(free_slots, core_network + len(unplaced) + (external is not None))
 
     def place(name: str) -> str:
         if not malta:
             return ""
-        if free_slots:
-            return f",addr={free_slots.pop(0):#04x}"
+        if addresses:
+            return addresses.pop(0)
         warnings.append(f"a MIPS guest has no interrupt line left for NIC '{name}', so one "
                         "of its virtio devices may not work")
         return ""
@@ -185,14 +253,14 @@ def plan_nics(conf: dict, qemu_arch: str, project: str) -> NicPlan:
                 "-device", f"virtio-net-pci,netdev={netdev_id},mac={mac}{addr}"]
 
     args = []
-    # QEMU's default NIC is the same device in the same slot as the core.network
-    # one, so ask for it instead of getting it with QEMU's shared MAC.
-    default_nic = (qemu_arch in DEFAULT_NIC_ARCHES and qemu_default
-                   and not core_network and external is None)
     if core_network or default_nic:
         args = nic("user.0", None)
-    for i in compose:
-        extra_args[i] += place(_properties(extra_args[i])["netdev"])
+    for i in unplaced:
+        props = _properties(extra_args[i])
+        addr = place(props.get("netdev") or props.get("id") or props[""])
+        extra_args[i] += addr
+        if addr:
+            seen.append(["placed", addr])
     external_args = nic("ext", external.get("mac")) if external is not None else []
 
     fingerprint = None

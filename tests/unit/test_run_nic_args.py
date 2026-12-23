@@ -1,6 +1,7 @@
 """The guest NIC arguments run_config assembles for core.network and
 network.external."""
 import os
+import shlex
 import shutil
 import subprocess
 
@@ -96,6 +97,7 @@ def test_mips_nics_use_the_free_onboard_slots(nics, arch):
 def test_mips_slots_skip_the_users_and_cover_compose(nics):
     # -nic puts its NIC in malta's Ethernet slot.
     assert nics("mipsel", core_network=True, extra="-nic user") == [core_nic(",addr=0x0c")]
+    assert nics("mipsel", core_network=True, extra="-nic user,model=virtio") == [core_nic(",addr=0x0b")]
     dev = "virtio-net-pci,netdev=compose.0,mac=02:00:00:00:00:01"
     extra = f"-netdev socket,id=compose.0,mcast=230.0.0.1:4000 -device {dev}"
     assert nics("mipsel", core_network=True, extra=extra) == [
@@ -105,11 +107,64 @@ def test_mips_slots_skip_the_users_and_cover_compose(nics):
     assert nics("mipsel", core_network=True, extra=mine)[0] == core_nic(",addr=0x0c")
 
 
-def test_a_third_mips_nic_is_reported():
-    conf = {"core": {"network": True, "extra_qemu_args":
-                     "-netdev user,id=a -device virtio-net-pci,netdev=a,addr=0xc"},
-            "network": {"external": {}}}
-    plan = plan_nics(conf, "mipsel", "p")
+def user_nic(name, props=""):
+    return f"-netdev user,id={name} -device virtio-net-pci,netdev={name}{props}"
+
+
+@pytest.mark.parametrize("arch", MIPS)
+def test_a_users_mips_nics_get_a_slot(nics, arch):
+    a, b, c = (f"virtio-net-pci,netdev={n}" for n in "abc")
+    two = f"{user_nic('a')} {user_nic('b')}"
+    assert nics(arch, extra=user_nic("a")) == [a + ",addr=0x0b"]
+    assert nics(arch, extra=two) == [a + ",addr=0x0b", b + ",addr=0x0c"]
+    # More NICs than slots: they share one, in the same order.
+    slot = [",addr=0x0b.0,multifunction=on", ",addr=0x0b.1", ",addr=0x0b.2", ",addr=0x0b.3", ",addr=0x0b.4"]
+    assert nics(arch, extra=f"{two} {user_nic('c')}") == [a + slot[0], b + slot[1], c + slot[2]]
+    assert nics(arch, core_network=True, external={}, extra=f"{two} {user_nic('c')}") == [
+        core_nic(slot[0]), a + slot[1], b + slot[2], c + slot[3], ext_nic(addr=slot[4])]
+
+
+def test_a_users_nic_is_otherwise_left_alone(nics):
+    two = f"{user_nic('a')} {user_nic('b')}"
+    for arch in DEFAULT_NIC + OTHERS:
+        assert nics(arch, extra=two) == ["virtio-net-pci,netdev=a", "virtio-net-pci,netdev=b"]
+    for own in (user_nic("a", ",addr=0x13"), user_nic("a", ",bus=br0"),
+                "-netdev user,id=a -device usb-net,netdev=a", "-netdev user,id=a -device virtio-net-device,netdev=a",
+                """-netdev user,id=a -device '{"driver":"virtio-net-pci","netdev":"a"}'"""):
+        assert plan_nics({"core": {"extra_qemu_args": own}}, "mipsel", "p").extra_args == shlex.split(own)
+    # No -netdev: QEMU still adds its own NIC, in the first slot.
+    plan = plan_nics({"core": {"extra_qemu_args": "-device virtio-net-pci"}}, "mipsel", "p")
+    assert plan.extra_args == ["-device", "virtio-net-pci,addr=0x0c"]
+
+
+@pytest.mark.parametrize("arch, extra, warns", [
+    ("mipsel", "-nic user", False),                       # in the Ethernet slot; no driver
+    ("mipsel", "-nic none", False),
+    ("mipsel", "-nic user -nic user,net=10.0.3.0/24", True),
+    ("mipsel", "-nic user,model=virtio-net-pci", True),
+    ("mipsel", "-net nic,model=virtio -net user", True),
+    ("arm", "-nic user -nic user,net=10.0.3.0/24", False)])
+def test_board_nics_that_cost_mips_an_interrupt_are_reported(arch, extra, warns):
+    plan = plan_nics({"core": {"extra_qemu_args": extra}}, arch, "p")
+    assert [("on MIPS" in w) for w in plan.warnings] == [True] * warns
+
+
+@pytest.mark.parametrize("core, extra, warns", [
+    ({}, "-netdev user,id=a -netdev user,id=b,net=10.0.2.0", True),
+    ({}, "-nic user -nic user,hostfwd=tcp::80-:80", True),
+    ({"network": True}, "-netdev user,id=a", True),
+    ({"network": True}, "-netdev user,id=a,net=10.0.3.0/24", False),
+    ({"network": True}, "-netdev socket,id=a,mcast=230.0.0.1:4000", False),
+    ({}, "-netdev user,id=a", False)])
+def test_nics_on_the_same_network_are_reported(core, extra, warns):
+    plan = plan_nics({"core": {"extra_qemu_args": extra, **core}}, "arm", "p")
+    assert ["are all on 10.0.2.0/24" in w for w in plan.warnings] == [True] * warns
+
+
+def test_a_mips_nic_without_a_slot_is_reported():
+    mine = " ".join(user_nic(n, f",addr={slot}").replace("user,", "socket,")
+                    for n, slot in (("a", "0xb"), ("b", "0xc")))
+    plan = plan_nics({"core": {"extra_qemu_args": mine}, "network": {"external": {}}}, "mipsel", "p")
     assert "addr" not in plan.external_args[-1]
     assert ["no interrupt line left for NIC 'ext'" in w for w in plan.warnings] == [True]
 
@@ -135,7 +190,7 @@ def test_macs_differ_from_configured_ones():
 @pytest.mark.parametrize("ext, clash", [(QEMU_MAC, True), (NEXT_MAC, True), (None, False)])
 def test_two_configured_nics_with_one_mac_are_reported(ext, clash):
     # The second user NIC has no MAC, so QEMU gives it the next free one.
-    conf = {"core": {"extra_qemu_args": f"-nic user,mac={QEMU_MAC} -nic user"},
+    conf = {"core": {"extra_qemu_args": f"-nic socket,mac={QEMU_MAC} -nic socket"},
             "network": {"external": {"mac": ext}}}
     assert bool(plan_nics(conf, "x86_64", "p").warnings) == clash
 
@@ -157,7 +212,9 @@ def test_boot_fingerprint_covers_the_nics(tmp_path):
         fp(), fp(network={"external": {"mac": None}}), fp(network={"external": {"mac": QEMU_MAC}}),
         fp(extra_qemu_args="-nic none"), fp(extra_qemu_args="-nic user"),
         fp(extra_qemu_args="-netdev user,id=a"), fp(extra_qemu_args=compose.format(4000)),
-        fp(extra_qemu_args="-nic user,model=e1000")]
+        fp(extra_qemu_args="-nic user,model=e1000"),
+        # On MIPS, Penguin picks the slot, and a snapshot is tied to it.
+        fp("mipsel", extra_qemu_args=user_nic("a")), fp("mipsel", extra_qemu_args=user_nic("a", ",addr=0x13"))]
     assert len(set(different)) == len(different)
     core_on = boot_fingerprint(str(tmp_path), {"core": {"arch": "armel", "kernel": "/k/zImage", "network": True}})
     assert core_on not in different
