@@ -1,0 +1,71 @@
+Reset the connection when the host side closes before the guest answers
+
+send_pkt() unwrap()ed the write of the "OK <port>" line. When the host-side
+application had already closed its socket, that panicked the thread that serves
+every vsock connection, and no connection worked after it.
+
+Upstream has the same change in rust-vmm/vhost-device#1007, which is not merged.
+Drop this patch when moving to a release that has it.
+
+diff --git a/vhost-device-vsock/src/vsock_conn.rs b/vhost-device-vsock/src/vsock_conn.rs
+index a116593..eb271ad 100644
+--- a/vhost-device-vsock/src/vsock_conn.rs
++++ b/vhost-device-vsock/src/vsock_conn.rs
+@@ -230,9 +230,13 @@ impl<S: AsRawFd + ReadVolatile + Write + WriteVolatile> VsockConnection<S> {
+         match pkt.op() {
+             VSOCK_OP_RESPONSE => {
+                 // Confirmation for a host initiated connection
+-                // TODO: Handle stream write error in a better manner
+                 let response = format!("OK {}\n", self.peer_port);
+-                self.stream.write_all(response.as_bytes()).unwrap();
++                if let Err(err) = self.stream.write_all(response.as_bytes()) {
++                    // The host-side application closed before the guest accepted
++                    info!("Error writing confirmation to stream: {:?}", err);
++                    self.rx_queue.enqueue(RxOps::Reset);
++                    return Ok(());
++                }
+                 self.connect = true;
+             }
+             VSOCK_OP_RW => {
+@@ -387,6 +391,7 @@ mod tests {
+     use std::collections::VecDeque;
+     use std::io::{Read, Result as IoResult};
+     use std::ops::Deref;
++    use std::os::unix::net::UnixStream;
+     use std::sync::{Arc, Mutex};
+     use virtio_bindings::bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+     use virtio_queue::{mock::MockSplitQueue, Descriptor, DescriptorChain, Queue, QueueOwnedT};
+@@ -859,4 +864,33 @@ mod tests {
+         assert!(shutdown_response.is_ok());
+         assert!(conn_local.rx_queue.contains(RxOps::Reset.bitmask()));
+     }
++
++    #[test]
++    fn test_vsock_conn_host_closed_before_response() {
++        let head_params = HeadParams::new(PKT_HEADER_SIZE, 0);
++        let (host_socket, backend_socket) = UnixStream::pair().unwrap();
++        let mut conn_local = VsockConnection::new_local_init(
++            backend_socket,
++            VSOCK_HOST_CID,
++            5000,
++            3,
++            5001,
++            -1,
++            CONN_TX_BUF_SIZE,
++        );
++
++        let (mem, mut descr_chain) = prepare_desc_chain_vsock(false, &head_params, 0, 0);
++        let mem = mem.memory();
++        let mut pkt =
++            VsockPacket::from_tx_virtq_chain(mem.deref(), &mut descr_chain, CONN_TX_BUF_SIZE)
++                .unwrap();
++        pkt.set_op(VSOCK_OP_RESPONSE);
++
++        // The host-side application goes away before the guest accepts: only
++        // this connection is reset.
++        drop(host_socket);
++        conn_local.send_pkt(&pkt).unwrap();
++        assert!(!conn_local.connect);
++        assert_eq!(conn_local.rx_queue.peek(), Some(RxOps::Reset));
++    }
+ }

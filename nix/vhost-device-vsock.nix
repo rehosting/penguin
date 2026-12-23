@@ -16,6 +16,15 @@ rustPlatform.buildRustPackage {
     lockFile = "${src}/Cargo.lock";
   };
 
+  patches = [
+    # Upstream e0863e0 (rust-vmm/vhost-device#838), first released in 0.3.0:
+    # guest data was corrupted when it wrapped around a connection's buffer.
+    ./patches/vhost-device-vsock-txbuf-wrap.patch
+    # From rust-vmm/vhost-device#1007 (not merged): the helper panicked when the
+    # host side closed before the guest answered the connect.
+    ./patches/vhost-device-vsock-early-close.patch
+  ];
+
   # Workspace repo -- build only the vsock backend binary.
   buildAndTestSubdir = "vhost-device-vsock";
 
@@ -24,9 +33,8 @@ rustPlatform.buildRustPackage {
   # (collect2/ld). In the Nix image the binary's dynamic deps are in the closure,
   # so a normal dynamic build is correct here.
 
-  # The workspace's other crates' tests need extra fixtures/privileges; we only
-  # need the binary.
-  doCheck = false;
+  # Only this crate's own tests run (buildAndTestSubdir).
+  doCheck = true;
 
   meta = {
     description = "vhost-user vsock device backend";
