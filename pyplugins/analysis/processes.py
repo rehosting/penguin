@@ -52,10 +52,11 @@ The plugin depends on the ``DB`` logger plugin and emits two lean events
   event; this row carries only what the tree needs. Re-exec appends another
   ``ProcStart`` with the same ``(pid, create_time)``; the derived view
   coalesces by that key.
-- ``exit`` / ``exit_group`` syscalls -> a ``ProcExit`` row. Identity comes off
-  the syscall event (``syscall.pid`` / ``syscall.create_time``, denormalized by
-  the driver from ``current``), so exit recording costs **zero** portal
-  round-trips and never reads the dying task's memory.
+- ``exit_group``, or ``exit`` of the last thread -> a ``ProcExit`` row. Identity
+  comes off the syscall event (denormalized by the driver from ``current``), so
+  recording an ``exit_group`` costs **zero** portal round-trips. ``exit``, which
+  ends one thread, takes a few to read how many threads are left. Neither reads
+  the dying task's user memory.
 
 ``system_map.yaml`` is the derived view: ``ProcStart LEFT JOIN ProcExit`` on
 ``(pid, create_time)``, rendered at teardown. Because plugins unload in reverse
@@ -67,7 +68,8 @@ Driver-side safety
 
 Both the live walk and the exit path touch only kernel ``task_struct`` state --
 ``get_all_procs`` copies ``task->comm`` (like ``get_proc``) and skips
-``!task->mm`` (kthreads = slice 2); the exit path reads a denormalized pid. No
+``!task->mm`` (kthreads = slice 2); the exit path reads a denormalized pid
+and, for ``exit``, the thread count in ``signal_struct``. No
 ``access_remote_vm`` on userspace, so nothing faults on an exiting/stopped
 context (the class of bug behind the rv130 ``read_procargs`` panic).
 
@@ -129,6 +131,8 @@ class Processes(Plugin):
         # pid -> create_time, learned at exec, so a signal death (which carries
         # only a pid) can be paired with its ProcStart by (pid, create_time).
         self._create_time: Dict[int, int] = {}
+        # pid -> exit code of a main thread that ended before the other threads
+        self._main_exit_code: Dict[int, int] = {}
 
         # Authoritative exit source: the igloo_driver do_exit kprobe (via
         # exit_monitor) fires on EVERY user-process death -- exit, exit_group,
@@ -217,6 +221,7 @@ class Processes(Plugin):
         pid = _int(proc, "pid")
         self._create_time[pid] = _int(proc, "create_time")
         self._signal_exited.discard(pid)  # a reused pid can die again
+        self._main_exit_code.pop(pid, None)
         self.DB.add_event(ProcStart, {
             "proc_id": pid,
             "procname": name,
@@ -235,22 +240,29 @@ class Processes(Plugin):
     def _record_exit(self, syscall: Any, error_code: int, reason: str) -> None:
         """Emit a ``ProcExit`` row for the current process.
 
-        Identity is read straight off the syscall event (``syscall.pid`` /
-        ``syscall.create_time``), which the driver denormalizes from
-        ``current`` -- zero portal round-trips, no read of the dying task. The
-        derived view pairs it with a ``ProcStart`` by ``(pid, create_time)``.
+        Identity is read straight off the syscall event, which the driver
+        denormalizes from ``current`` -- zero portal round-trips, no read of
+        the dying task. ``syscall.pid`` and ``syscall.create_time`` are the
+        calling thread's; ``syscall.tgid`` is the process id, and the process's
+        creation time is known from its exec. The derived view pairs the row
+        with a ``ProcStart`` by ``(pid, create_time)``.
         """
-        pid = getattr(syscall, "pid", None)
-        if pid is None:
+        tid = getattr(syscall, "pid", None)
+        if tid is None:
             self.logger.debug(
                 f"processes: {reason} without syscall.pid (old driver?); skip")
             return
-        pid = int(pid)
+        tid = int(tid)
+        pid = _process_id(syscall)
+        create_time = int(getattr(syscall, "create_time", 0) or 0)
+        if pid != tid:
+            create_time = self._create_time.get(pid, 0)
+        self._main_exit_code.pop(pid, None)
         self.DB.add_event(ProcExit, {
             "proc_id": pid,
             "procname": "",  # name is carried by the paired ProcStart
             "pid": pid,
-            "create_time": int(getattr(syscall, "create_time", 0) or 0),
+            "create_time": create_time,
             "code": int(error_code),
             "reason": reason,
         })
@@ -322,10 +334,44 @@ class Processes(Plugin):
 
     def on_exit(self, regs: Any, proto: Any, syscall: Any,
                 error_code: int) -> Generator[Any, None, None]:
-        """Thread exit -> ProcExit row. Registered in ``__init__`` only when the
-        do_exit hook is not in use; do_exit supersedes it otherwise."""
-        self._record_exit(syscall, error_code, "exit")
-        yield from ()  # exit tracking needs no portal call; stay a generator
+        """Thread exit -> ProcExit row, if it is the process's last thread.
+        Registered in ``__init__`` only when the do_exit hook is not in use;
+        do_exit supersedes it otherwise."""
+        pid = _process_id(syscall)
+        is_main = pid == getattr(syscall, "pid", None)
+        last = True
+        if pid is not None:
+            last = yield from self._is_last_thread()
+            if last is None:  # unknown: most processes have one thread
+                last = is_main
+        if last:
+            code = error_code
+            if not self._last_thread_sets_code():
+                code = self._main_exit_code.get(pid, code)
+            self._record_exit(syscall, code, "exit")
+        elif is_main:
+            self._main_exit_code[pid] = error_code
+
+    @staticmethod
+    def _last_thread_sets_code() -> bool:
+        """Whose code wait() reports when the main thread ended before the
+        others: the last thread's on newer kernels, the main thread's on
+        older ones. The kernel change that did this added ``quick_threads``."""
+        signal = plugins.kffi.ffi.get_type("signal_struct")
+        return "quick_threads" in getattr(signal, "fields", ())
+
+    def _is_last_thread(self) -> Generator[Any, None, Optional[bool]]:
+        """Whether the calling thread is the only one left in its process, or
+        None if that can't be read. ``signal->live`` counts the threads that
+        have not begun to exit."""
+        try:
+            proc = yield from plugins.OSI.get_proc()
+            signal = yield from plugins.kffi.read_field(proc.taskd, "task_struct", "signal")
+            live = yield from plugins.kffi.read_field(signal, "signal_struct", "live")
+            return int(live.counter) == 1
+        except Exception as e:
+            self.logger.debug(f"processes: can't count the threads: {e}")
+            return None
 
     def on_exit_group(self, regs: Any, proto: Any, syscall: Any,
                       error_code: int) -> Generator[Any, None, None]:
@@ -538,6 +584,15 @@ class Processes(Plugin):
 # ---------------------------------------------------------------------- #
 # Pure helpers (host-only; unit-tested directly)
 # ---------------------------------------------------------------------- #
+def _process_id(syscall: Any) -> Optional[int]:
+    """The process that made a syscall. ``pid`` is the thread; a driver without
+    ``tgid`` leaves only that."""
+    pid = getattr(syscall, "tgid", None)
+    if pid is None:
+        pid = getattr(syscall, "pid", None)
+    return None if pid is None else int(pid)
+
+
 def _flatten_proc(proc: Any) -> Dict[str, Any]:
     """One flat, JSON-serializable record from an osi_proc / osi_proc_node.
 

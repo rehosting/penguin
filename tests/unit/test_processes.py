@@ -142,6 +142,66 @@ def test_exit_group_emits_procexit(tmp_path):
                         "create_time": 200, "code": 0, "reason": "exit_group"}
 
 
+THREADED = 400  # process id of the threaded program below
+
+
+class _Threads:
+    """OSI and kffi doubles: ``live`` is the kernel's count of its threads."""
+
+    def __init__(self, live, new_kernel=False):
+        self.live = live
+        fields = {"live": None, **({"quick_threads": None} if new_kernel else {})}
+        self.ffi = SimpleNamespace(get_type=lambda name: SimpleNamespace(fields=fields))
+
+    def get_proc(self, pid=None):
+        yield from ()
+        return SimpleNamespace(taskd=0x1000)
+
+    def read_field(self, addr, type_, field):
+        yield from ()
+        if self.live is None:
+            raise RuntimeError("unreadable")
+        return {("task_struct", "signal"): 0x2000,
+                ("signal_struct", "live"): SimpleNamespace(counter=self.live)}[type_, field]
+
+
+def _threaded_exits(tmp_path, *calls, new_kernel=False):
+    """Exit rows (pid, create_time, code, reason) for calls (how, tid, code, live)."""
+    db, threads = FakeDB(), _Threads(1, new_kernel)
+    lp = load_pyplugin(str(PROCESSES), outdir=tmp_path,
+                       doubles={"DB": db, "OSI": threads, "kffi": threads})
+    lp.dispatch("exec_event", _exec_event(THREADED, 1, 7, "/bin/httpd", ["httpd"]))
+    for how, tid, code, live in calls:
+        threads.live = live
+        evt = SimpleNamespace(pid=tid, tgid=THREADED, create_time=7 if tid == THREADED else 9)
+        drive(getattr(lp.plugin, how)(None, None, evt, code))
+    return [(r["pid"], r["create_time"], r["code"], r["reason"]) for r in db.rows(ProcExit)]
+
+
+def test_exit_group_by_any_thread_ends_the_process(tmp_path):
+    want = [(THREADED, 7, 3, "exit_group")]
+    assert _threaded_exits(tmp_path / "main", ("on_exit_group", 400, 3, 2)) == want
+    assert _threaded_exits(tmp_path / "worker", ("on_exit_group", 401, 3, 2)) == want
+
+
+def test_exit_ends_the_process_with_its_last_thread(tmp_path):
+    # Workers end first, then the main thread.
+    assert _threaded_exits(tmp_path / "a", ("on_exit", 401, 0, 2), ("on_exit", 400, 3, 1)) == [
+        (THREADED, 7, 3, "exit")]
+    # The main thread ends first: running until the worker ends too.
+    main_first = ("on_exit", 400, 3, 2)
+    assert _threaded_exits(tmp_path / "b", main_first) == []
+    # The code is what wait() reports: the main thread's, or on newer kernels the last one's.
+    for new_kernel, code in ((False, 3), (True, 0)):
+        assert _threaded_exits(tmp_path / f"c{code}", main_first, ("on_exit", 401, 0, 1),
+                               new_kernel=new_kernel) == [(THREADED, 7, code, "exit")]
+
+
+def test_exit_with_unknown_thread_count_goes_by_the_main_thread(tmp_path):
+    assert _threaded_exits(tmp_path, ("on_exit", 401, 0, None)) == []
+    assert _threaded_exits(tmp_path, ("on_exit", 400, 3, None)) == [(THREADED, 7, 3, "exit")]
+
+
 def test_exit_without_pid_is_skipped(tmp_path):
     # Older driver: syscall event lacks a denormalized pid -> nothing to record.
     db = FakeDB()
