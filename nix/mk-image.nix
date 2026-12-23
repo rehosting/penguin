@@ -210,8 +210,13 @@ let
     # vhost-device-vsock at the Dockerfile path (also on PATH).
     ln -s ${vhostDeviceVsock}/bin/vhost-device-vsock "$out/usr/local/bin/vhost-device-vsock"
 
-    # rootshell helper (Dockerfile: telnet localhost 4321).
-    printf '%s\n%s\n' '#!/bin/sh' 'telnet localhost 4321' > "$out/usr/local/bin/rootshell"
+    # rootshell helper: a shell in the guest. penguin_run writes the port file
+    # only for the serial console (core.root_shell_backend: telnet).
+    printf '%s\n' '#!/bin/sh' \
+      'p=/tmp/.penguin_root_shell_port' \
+      '[ -e "$p" ] && exec telnet localhost "$(cat "$p")"' \
+      'exec python3 /igloo_static/guesthopper/guest_cmd.py --shell "$@"' \
+      > "$out/usr/local/bin/rootshell"
     chmod +x "$out/usr/local/bin/rootshell"
 
     # /usr/local/bin/{penguin,fw2tar} for downstream-image parity. Nix puts both
