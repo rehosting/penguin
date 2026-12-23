@@ -698,13 +698,23 @@ def _image_lock(config_image, logger):
 
 def ensure_image(config_image, config_fs, conf, logger):
     """Build the disk image unless it exists. Runs that need the same one wait
-    for the first to build it. It gets its name once it is complete."""
-    if os.path.isfile(config_image):
-        return
+    for the first to build it. It gets its name once it is complete.
+
+    Older versions built it under its final name and deleted a .lock file
+    after that: an image that still has one is unfinished and built again."""
     path = Path(config_image)
+    old_lock = path.with_name(f".{path.name}.lock")
+
+    def complete():
+        return os.path.isfile(config_image) and not os.path.lexists(old_lock)
+
+    if complete():
+        return
     with _image_lock(config_image, logger) as locked:
-        if os.path.isfile(config_image):
+        if complete():
             return  # built while this run waited
+        if os.path.isfile(config_image):
+            logger.warning(f"{path.name} was not finished by an earlier run; building it again")
         if locked:
             for partial in path.parent.glob(f".{path.name}.*.tmp"):
                 partial.unlink()  # from a build that was killed
@@ -717,6 +727,7 @@ def ensure_image(config_image, config_fs, conf, logger):
             if partial.stat().st_size == 0:
                 raise ValueError(f"GenImage produced empty image file: {config_image}")
             os.replace(partial, config_image)
+            old_lock.unlink(missing_ok=True)
         except Exception as e:
             logger.error(f"Failed to make image {config_image} from {config_fs}")
             logger.error(e, exc_info=True)

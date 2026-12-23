@@ -53,7 +53,7 @@ def test_runs_that_need_the_same_image_build_it_once(image, tmp_path):
     assert (tmp_path / "builds").read_text() == "x"
 
 
-def test_killed_build_does_not_block_or_leave_a_partial_image(image):
+def test_killed_build_does_not_block_or_leave_a_partial_image(image, tmp_path):
     p = _start(image, 60)
     deadline = time.monotonic() + 20
     while not any(f.stat().st_size for f in image.parent.glob("*.tmp")):
@@ -63,9 +63,9 @@ def test_killed_build_does_not_block_or_leave_a_partial_image(image):
     time.sleep(0.2)
     os.kill(p.pid, signal.SIGKILL)
     p.join()
-    assert not image.exists()
     _join(waiting)
     assert image.read_text() == "halffull"
+    assert (tmp_path / "builds").read_text() == "xx"
     assert [f.name for f in image.parent.glob("*.tmp")] == []
 
 
@@ -73,6 +73,16 @@ def test_lock_file_of_an_older_version_is_ignored(image):
     (image.parent / f".{image.name}.lock").touch()
     _join(_start(image, 0))
     assert image.exists()
+
+
+def test_unfinished_image_of_an_older_version_is_built_again(image, tmp_path):
+    image.write_text("half")
+    lock = image.parent / f".{image.name}.lock"
+    lock.touch()
+    _join(*[_start(image, 0.2) for _ in range(3)])
+    assert image.read_text() == "halffull"
+    assert not lock.exists()
+    assert (tmp_path / "builds").read_text() == "x"
 
 
 def test_failed_build_leaves_nothing(image, monkeypatch):
