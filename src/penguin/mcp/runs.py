@@ -178,6 +178,14 @@ class Runs:
             raise ToolError(f"there is no run {run}")
         return name
 
+    def active_folder(self) -> str:
+        """The absolute results directory of the run started here that is still going."""
+        run = self.active
+        if run is None:
+            raise ToolError("no run started by this server is going, so there is no guest to work on; "
+                            "use run_start")
+        return self.project.path(self.folder(run))
+
     @property
     def reading_config(self) -> bool:
         """A run is starting, and reads the config more than once."""

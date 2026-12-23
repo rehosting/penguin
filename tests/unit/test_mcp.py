@@ -175,6 +175,28 @@ def test_ordinary_options_are_allowed(proj, change):
     config.check_policy(proj, change)
 
 
+LIVE = {"core": {"guest_cmd": True, "snapshot": {"save_at": "manual", "tag": "agent"}}, "plugins": {"remotectrl": {}}}
+
+
+def test_live_options_need_the_flag(proj):
+    config.check_policy(proj, LIVE, live=True)
+    with pytest.raises(ToolError, match=r"(?s)core.snapshot.save_at.*plugins.remotectrl"):
+        config.check_policy(proj, LIVE)
+
+
+@pytest.mark.parametrize("change", [
+    {"core": {"snapshot": {"save_at": "manual"}}},                         # would replace the default tag's
+    {"core": {"snapshot": {"save_at": "manual", "tag": "../x"}}},
+    {"core": {"snapshot": {**LIVE["core"]["snapshot"], "boot_from": "x"}}},
+    {"core": {"snapshot": None}},
+    {"core": {"root_shell": True}},
+    {"plugins": {"other": {}}},
+])
+def test_the_live_flag_allows_nothing_else(proj, change):
+    with pytest.raises(ToolError, match="not allowed here"):
+        config.check_policy(proj, change, live=True)
+
+
 def test_a_linked_patches_folder_is_not_followed_out(proj, tmp_path):
     (tmp_path / "other").mkdir()
     os.symlink(tmp_path / "other", os.path.join(proj.root, "patches"))

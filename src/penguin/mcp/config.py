@@ -40,6 +40,12 @@ ONLY_OFF = ("core.root_shell", "core.network")
 PLUGINS = ("coverage", "crashes", "db", "env", "exec_logger", "fetch_web", "ficd", "health", "hooklogger",
            "interfaces", "kernelversion", "kmods", "lifeguard", "mount", "netbinds", "nvram2", "processes",
            "pseudofile_tracker", "readiness", "rw_logger", "syscalls_logger")
+# With --allow-live, what the tools for a running guest need besides
+# core.guest_cmd. The remotectrl plugin can load any other plugin, but those
+# tools never ask it to.
+LIVE_PLUGINS = ("remotectrl",)
+# As a whole: another tag, or none, would replace a snapshot that a person saved.
+LIVE_SNAPSHOT = {"save_at": "manual", "tag": "agent"}
 # Values penguin_run gives every plugin; one set in the config would replace them.
 RUNTIME_ARGS = ("conf", "fs", "fw", "outdir", "plugin_path", "plugins", "proj_dir", "proj_name", "statedir")
 # Files shipped with Penguin, which a patch may name besides the project's.
@@ -110,9 +116,11 @@ def _strings(value):
         yield value
 
 
-def _refusal(proj: Project, keys: tuple, value) -> str | None:
+def _refusal(proj: Project, keys: tuple, value, live: bool = False) -> str | None:
     """Why a patch may not set this option, or None if it may."""
     name = ".".join(keys)
+    if live and keys[:2] == ("core", "snapshot"):
+        return None          # check_policy looks at it as a whole
     if keys[0] not in SECTIONS or (keys[0] == "core" and len(keys) > 1 and keys[1] not in CORE):
         return "this option can reach outside the guest"
     if name in ONLY_OFF and value is not False:
@@ -120,7 +128,7 @@ def _refusal(proj: Project, keys: tuple, value) -> str | None:
     if name == "core.kernel" and "/" in str(value):
         return "give a kernel version, not a path"
     if keys[0] == "plugins" and len(keys) > 1:
-        if keys[1].lower() not in PLUGINS:
+        if keys[1].lower() not in PLUGINS + (LIVE_PLUGINS if live else ()):
             return "this plugin can reach outside the guest, or is not a shipped one"
         if len(keys) > 2 and keys[2] in RUNTIME_ARGS:
             return "Penguin sets this argument"
@@ -137,12 +145,16 @@ def _refusal(proj: Project, keys: tuple, value) -> str | None:
     return None
 
 
-def check_policy(proj: Project, patch: dict) -> None:
-    """Refuse what a patch may not set (see :data:`SECTIONS`)."""
+def check_policy(proj: Project, patch: dict, live: bool = False) -> None:
+    """Refuse what a patch may not set (see :data:`SECTIONS`). ``live`` also
+    allows what the tools for a running guest need."""
     refused = {}
     for keys, value in _leaves(patch):
-        if keys and (why := _refusal(proj, keys, value)):
+        if keys and (why := _refusal(proj, keys, value, live)):
             refused[".".join(keys)] = why
+    core = patch.get("core")
+    if live and isinstance(core, dict) and core.get("snapshot", LIVE_SNAPSHOT) != LIVE_SNAPSHOT:
+        refused["core.snapshot"] = f"this can only be {json.dumps(LIVE_SNAPSHOT)}"
     if any("{{" in s or "{%" in s or "{#" in s for s in _strings(patch)):
         refused["templates"] = "write values out, without {{ }}, {% %} or {# #}"
     if refused:
@@ -195,14 +207,14 @@ def _source_of(loaded: dict, option: str) -> str | None:
 
 
 def apply(proj: Project, change: dict, replace: bool = False, dry_run: bool = False,
-          unrestricted: bool = False) -> dict:
+          unrestricted: bool = False, live: bool = False) -> dict:
     """Merge ``change`` into the patch file, if the whole config is then valid.
-    ``unrestricted`` skips :func:`check_policy`."""
+    ``unrestricted`` skips :func:`check_policy`; ``live`` is passed to it."""
     if not isinstance(change, dict):
         raise ToolError("the change must be a mapping of config sections, such as {\"env\": {...}}")
     patch = merge({} if replace else read_patch(proj), change)
     if not unrestricted:
-        check_policy(proj, patch)
+        check_policy(proj, patch, live)
     text = HEADER + yaml.dump(patch, Dumper=CoreDumper, sort_keys=False) if patch else ""
     if len(text) > MAX_PATCH:
         raise ToolError(f"the patch would be {len(text)} characters long; the limit is {MAX_PATCH}")

@@ -21,13 +21,13 @@ SERVER = f"""
 import sys
 from penguin.mcp import runs, server
 runs.Runs._command = lambda self, folder, timeout: [sys.executable, "-c", {FAKE_RUN!r}, folder, "slow"]
-server.serve(sys.argv[1])
+server.serve(sys.argv[1], allow_live="live" in sys.argv)
 """
 
 
 class Client:
-    def __init__(self, proj):
-        self.proc = subprocess.Popen([sys.executable, "-c", SERVER, proj.root],
+    def __init__(self, proj, *args):
+        self.proc = subprocess.Popen([sys.executable, "-c", SERVER, proj.root, *args],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.id = 0
         self.info = self.request("initialize", {
@@ -57,9 +57,9 @@ class Client:
 
 
 @pytest.fixture
-def client(tmp_path):
+def client(tmp_path, request):
     pytest.importorskip("mcp", reason="the MCP SDK is not installed")
-    c = Client(make_project(tmp_path))
+    c = Client(make_project(tmp_path), *getattr(request, "param", ()))
     c.project = Project(str(tmp_path / "proj"))
     yield c
     c.proc.kill()
@@ -85,6 +85,40 @@ def test_the_loop(client):
     assert out["untrusted_guest_data"]["items"][0]["text"] == "hello from the guest"
     assert client.call("run_stop")["result"] == "stopped"
     assert client.call("config_reset")["removed"] == {"env": {"a": "1"}}
+
+
+LIVE_TOOLS = {"guest_exec", "trace_function", "trace_syscall", "trace_hits", "trace_list", "trace_remove",
+              "console", "checkpoint", "rollback"}
+
+
+def test_no_live_tools_without_the_flag(client):
+    assert not LIVE_TOOLS & {t["name"] for t in client.request("tools/list", {})["tools"]}
+    assert "remotectrl" not in client.info["instructions"]
+    assert "not allowed here" in client.call("config_patch", change={"plugins": {"remotectrl": {}}})
+
+
+@pytest.mark.parametrize("client", [["live"]], indirect=True)
+def test_live_tools_only_touch_the_run_started_here(client):
+    tools = {t["name"]: t for t in client.request("tools/list", {})["tools"]}
+    assert LIVE_TOOLS <= set(tools)
+    assert not any("run" in tools[t]["inputSchema"]["properties"] for t in LIVE_TOOLS)
+    assert tools["guest_exec"]["annotations"]["destructiveHint"] and "remotectrl" in client.info["instructions"]
+
+    # A run that somebody else started looks like this.
+    other = os.path.join(client.project.root, "results", "0")
+    os.makedirs(other)
+    open(os.path.join(other, "runtime.yaml"), "w").write("{}")
+    open(os.path.join(other, "console.log"), "w").write("somebody else's\n")
+    assert "no run started by this server" in client.call("console")
+
+    assert client.call("run_start", timeout_s=60)["run"] == 1
+    folder = os.path.join(client.project.root, "results", "1")
+    open(os.path.join(folder, "runtime.yaml"), "w").write("{}")
+    wait_for(lambda: os.path.exists(os.path.join(folder, "console.log")))
+    out = client.call("console", wait_for="hello", wait_s=5)
+    assert out["untrusted_guest_data"]["lines"] == ["hello from the guest"]
+    client.call("run_stop")
+    assert "no run started by this server" in client.call("console")
 
 
 @pytest.mark.parametrize("how", ["stdin", "sigterm"])

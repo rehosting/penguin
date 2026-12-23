@@ -925,9 +925,12 @@ def validate(ctx, project_dir, config, effective, explain_key):
 @click.option("--allow-host-config", is_flag=True,
               help="Let the agent set every config option. Some reach host files and programs, or "
                    "open the guest to the network.")
+@click.option("--allow-live", is_flag=True,
+              help="Let the agent also work on the running guest: run commands in it as root, trace "
+                   "functions, and save and restore checkpoints.")
 @verbose_option
 @click.pass_context
-def mcp(ctx, project_dir, allow_host_config):
+def mcp(ctx, project_dir, allow_host_config, allow_live):
     """
     Serve one project to an AI agent, over MCP on stdin and stdout.
 
@@ -942,7 +945,7 @@ def mcp(ctx, project_dir, allow_host_config):
         raise click.ClickException(f"this installation has no MCP SDK ({e})")
     from penguin.mcp.project import ToolError
     try:
-        serve(project_dir, unrestricted=allow_host_config)
+        serve(project_dir, unrestricted=allow_host_config, allow_live=allow_live)
     except ToolError as e:
         raise click.ClickException(str(e))
 

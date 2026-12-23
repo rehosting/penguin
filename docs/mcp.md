@@ -2,7 +2,8 @@
 
 `penguin mcp PROJECT_DIR` lets an AI agent work on one project through the
 [Model Context Protocol](https://modelcontextprotocol.io). The agent can change
-the config, run the firmware and read the results. It can't use a shell or edit files.
+the config, run the firmware and read the results. It can't use a shell or edit files
+on your machine.
 
 This is experimental: tool names and results can still change.
 
@@ -55,6 +56,27 @@ undo the agent's work by hand, delete that file. To keep it, rename it.
 When the client disconnects, the server stops a run that is still going, and
 the run writes its results.
 
+## Work on the running guest
+
+With `"args": ["mcp", "--allow-live", "/path/to/..."]` the agent gets more
+tools, for the run that it started itself and no other:
+
+| Tool | What it does |
+|---|---|
+| `guest_exec` | Runs a shell command in the guest, as root |
+| `trace_function`, `trace_syscall` | Log every call of a function or system call |
+| `trace_hits`, `trace_list`, `trace_remove` | Read the logged calls, list and remove traces |
+| `console` | Shows new console lines, or waits for one |
+| `checkpoint`, `rollback` | Save the guest's state, and go back to it |
+
+They need `core.guest_cmd`, `core.snapshot` and the `remotectrl` plugin, which
+the agent can turn on with `config_patch`. Checkpoints are
+snapshots named `agent_NAME`, so they don't replace yours. They stay in `qcows/`
+until a later run saves a checkpoint with the same name.
+
+Without the flag these tools don't exist. The flag is separate from
+`--allow-host-config`, and neither turns on the other.
+
 ## Limits
 
 **Firmware output is untrusted.** Console lines, file names and process names
@@ -67,6 +89,7 @@ So the agent can only set options that stay inside the guest. These are refused:
 - host paths outside the project, and models that use a host file
 - plugins other than the shipped ones that observe or model the guest
 - emulator arguments, shared directories and templates
+- the `remotectrl` plugin and `core.snapshot`, unless `--allow-live` is given
 - `core.network` and `core.root_shell`, which open the guest to the network
 
 `run_start` also refuses a project that has `core.network` or `core.root_shell`
