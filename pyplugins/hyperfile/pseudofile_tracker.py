@@ -39,7 +39,8 @@ Entries in `pseudofiles_failures.yaml` are ranked by impact
 
 An entry without `suggest` is a real failure for which no model would help, such
 as a shell pattern that matched nothing (`/sys/class/net/wl*`), a process's own
-file, or a dotted sysctl key (see `model_would_not_help`).
+file, a dotted sysctl key (see `model_would_not_help`), or a directory: a model is
+always a file. Model the files that the guest wants in the directory instead.
 
 Usage
 -----
@@ -204,6 +205,31 @@ SHELL_PATTERN = re.compile(r"[*?]|\[[^/\]]+\]")
 PROCESS_PATH = re.compile(r"/proc/(?:PID|self|thread-self)(?:/|$)")
 # The kernel always provides these, and scripts rely on what they do
 STANDARD_DEVICES = frozenset({"/dev/null", "/dev/zero", "/dev/full", "/dev/tty"})
+
+
+# Always directories. Not here: names that can be a file as well, such as
+# /sys/class/gpio/export next to /sys/class/gpio/gpio1.
+SYSFS_DIRECTORY = re.compile(
+    r"/sys/(?:(?:class|bus|block|module|fs|devices)/[^/]+"
+    r"|class/net/(?!bonding_masters$)[^/]+"
+    r"|bus/[^/]+/(?:devices|drivers)(?:/[^/]+)?"
+    r"|module/[^/]+/parameters"
+    r"|devices/(?:platform|system|virtual)/[^/]+"
+    r"|devices/virtual/[^/]+/[^/]+)")
+
+
+def o_directory(arch: str) -> int:
+    """O_DIRECTORY for a config arch name. What it is elsewhere is O_DIRECT here."""
+    return 0o40000 if arch.startswith(("arm", "aarch64", "powerpc")) else 0o200000
+
+
+def parent_dirs(paths) -> set:
+    """Every directory above these paths."""
+    parents = set()
+    for path in paths:
+        while (path := posixpath.dirname(path)) not in parents and path != "/":
+            parents.add(path)
+    return parents
 
 
 def is_sysctl_key(path: str) -> bool:
@@ -420,6 +446,7 @@ class PseudofileTracker(Plugin):
         self.default_answers = {}  # (path, op, cmd or None) -> record
         self._next_defaults_dump = 0.0
         self.sysctl_keys = set()  # every is_sysctl_key() path, reported or not
+        self.o_directory = o_directory(self.arch)
 
         # 1. Output the Models File
         if self.log_modeled and self.config and "pseudofiles" in self.config:
@@ -594,6 +621,8 @@ class PseudofileTracker(Plugin):
             if is_sysctl_probe(proto.name, filename, path):
                 return
         caller = yield from self._get_caller()
+        if proto.name in ("sys_open", "sys_openat") and args and args[0] & self.o_directory:
+            self._record_for(path)["directory"] = True
         self.centralized_log(path, "open", caller=caller,
                              intents=self._open_intents(proto, args))
 
@@ -696,7 +725,7 @@ class PseudofileTracker(Plugin):
 
     def _record_for(self, path):
         return self.file_failures.setdefault(
-            path, {"events": {}, "callers": set(), "intents": set()}
+            path, {"events": {}, "callers": set(), "intents": set(), "directory": False}
         )
 
     def centralized_log(self, path, event, caller=None, intents=None, event_details=None):
@@ -741,6 +770,7 @@ class PseudofileTracker(Plugin):
         # reflected in later dumps (and in the final one at uninit).
         crash_pairs, crash_names = load_crashes(pjoin(self.outdir, crashes_file))
 
+        parents = parent_dirs(self.file_failures)
         rendered = {}
         for path, record in self.file_failures.items():
             events = sort_file_failures(record["events"])
@@ -760,7 +790,9 @@ class PseudofileTracker(Plugin):
                 ]
             entry["events"] = events
             suggest = suggest_models(record["events"], record["intents"])
-            if suggest and not model_would_not_help(path, self.sysctl_keys):
+            directory = (record["directory"] or path in parents or path.endswith("/")
+                         or SYSFS_DIRECTORY.fullmatch(path))
+            if suggest and not directory and not model_would_not_help(path, self.sysctl_keys):
                 entry["suggest"] = suggest
             rendered[path] = entry
 

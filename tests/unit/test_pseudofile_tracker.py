@@ -472,6 +472,52 @@ def test_nested_syscall_counts_once(tmp_path, igloo_ko_isf, kernel, nested, oute
     assert ("write" in entry["suggest"]) == (outer[0] == "sys_creat")
 
 
+# --- missing directories ----------------------------------------------------- #
+
+def _suggested(lp):
+    lp.finalize()
+    return {path for path, entry in _failures(lp)[1].items() if "suggest" in entry}
+
+
+@pytest.mark.parametrize("arch, flag, other", [
+    ("mipsel", 0o200000, 0o100000), ("intel64", 0o200000, 0o40000), ("riscv64", 0o200000, 0o40000),
+    ("armel", 0o40000, 0o200000), ("aarch64", 0o40000, 0o200000), ("powerpc64", 0o40000, 0o400000)])
+def test_opened_as_a_directory(tmp_path, igloo_ko_isf, arch, flag, other):
+    """opendir() passes O_DIRECTORY, whose value depends on the arch (here with O_DIRECT's)."""
+    mem = _Mem()
+    lp = _load(tmp_path, igloo_ko_isf, mem=mem, arch=arch)
+    for path, flags in (("/dev/snd", flag), ("/dev/disk", other)):
+        mem.s = path
+        _open_enoent(lp, flags)
+    assert _suggested(lp) == {"/dev/disk"}
+    assert _failures(lp)[1]["/dev/snd"]["events"]["open"]     # still reported
+
+
+def test_a_path_with_others_below_it_is_a_directory(tmp_path, igloo_ko_isf):
+    mem = _Mem()
+    lp = _load(tmp_path, igloo_ko_isf, mem=mem)
+    for path in ("/dev/net", "/dev/net/tun", "/dev/netx", "/sys/kernel/a/", "/proc/vendor/b/c", "/proc/vendor"):
+        mem.s = path
+        _open_enoent(lp, proto="sys_stat")
+    assert _suggested(lp) == {"/dev/net/tun", "/dev/netx", "/proc/vendor/b/c"}
+
+
+@pytest.mark.parametrize("directory, file", [
+    ("/sys/class/leds", "/sys/class/gpio/export"),
+    ("/sys/class/net/wlan0", "/sys/class/net/bonding_masters"),
+    ("/sys/bus/usb/devices/1-1", "/sys/bus/usb/drivers_probe"),
+    ("/sys/devices/virtual/ieee80211", "/sys/devices/system/cpu/online"),
+    ("/sys/devices/virtual/misc/watchdog", "/sys/devices/virtual/misc/watchdog/timeout"),
+    ("/sys/module/wl/parameters", "/sys/module/wl/version"),
+    ("/sys/block/mmcblk0", "/sys/firmware/fdt"),
+])
+def test_known_sysfs_directories(tmp_path, igloo_ko_isf, directory, file):
+    for path, want in ((directory, set()), (file, {file})):
+        lp = _load(tmp_path, igloo_ko_isf, mem=_Mem(path))
+        _open_enoent(lp, proto="sys_stat")
+        assert _suggested(lp) == want
+
+
 # --- failures with no useful model ------------------------------------------- #
 
 def _access(lp, mem, name, proto="sys_access"):
