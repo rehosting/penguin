@@ -182,6 +182,25 @@ def test_read_str_truncates_at_the_cap_without_saying_so(tmp_path, igloo_ko_isf)
     assert _drive(m.read_str(0x1000, required=True), [first, second]) is None
 
 
+def test_read_str_max_len_reads_a_long_string_whole(tmp_path, igloo_ko_isf):
+    m = _load(tmp_path, igloo_ko_isf)
+    text = b"0123456789abcdef" * 625                    # 10000 bytes
+
+    def run(gen):
+        """Answer READ_STR as the guest does: up to the NUL, without it."""
+        try:
+            cmd = next(gen)
+            while True:
+                at = cmd.addr - 0x1ff0
+                cmd = gen.send(text[at:at + min(cmd.size, PORTAL_CHUNK_SIZE - 1)])
+        except StopIteration as e:
+            return e.value
+
+    assert run(m.read_str(0x1ff0, max_len=65536)) == text.decode()
+    assert run(m.read_str(0x1ff0, max_len=9000)) == text[:9000].decode()
+    assert run(m.read_str(0x1ff0)) == text[:SAFE_MAX].decode()
+
+
 def test_read_str_success_is_identical_in_both_modes(tmp_path, igloo_ko_isf):
     m = _load(tmp_path, igloo_ko_isf)
     assert _drive(m.read_str(0x1000), [b"/bin/sh\x00rest"]) == "/bin/sh"

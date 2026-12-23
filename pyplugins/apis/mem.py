@@ -542,8 +542,8 @@ class Mem(Plugin):
 
         return self.ffi.unpack(buf, size)
 
-    def read_str(self, addr: Union[int, Ptr],
-                 required: bool = False) -> Generator[Any, Any, Optional[str]]:
+    def read_str(self, addr: Union[int, Ptr], required: bool = False,
+                 max_len: int = 4096 - 24) -> Generator[Any, Any, Optional[str]]:
         """
         Read a null-terminated string from guest memory.
 
@@ -558,9 +558,12 @@ class Mem(Plugin):
         required : bool, optional
             Whether the caller needs to know that the string is incomplete.
             Default False, which is the total contract: a read that fails
-            part-way, or a string longer than one portal region, comes back
+            part-way, or a string longer than ``max_len``, comes back
             truncated and indistinguishable from a short string. Pass True to
             get ``None`` in both of those cases instead.
+        max_len : int, optional
+            Bytes to read before giving up on finding the terminator. The
+            default is almost a page.
 
         Returns
         -------
@@ -586,8 +589,6 @@ class Mem(Plugin):
             # We align our chunks to this to ensure safe fallbacks.
             PORTAL_CHUNK_SIZE = PAGE_SIZE - 48
 
-            # Safety limit: almost a page
-            SAFE_MAX = 4096 - 24
             total_read = 0
             curr_addr = addr
             cpu = self._get_cpu()
@@ -596,7 +597,7 @@ class Mem(Plugin):
             # return value.
             terminated = False
 
-            while total_read < SAFE_MAX:
+            while total_read < max_len:
                 # 1. Calculate space left in current page
                 page_offset = curr_addr & (PAGE_SIZE - 1)
                 bytes_left_in_page = PAGE_SIZE - page_offset
@@ -606,7 +607,7 @@ class Mem(Plugin):
                 # a) Remaining page space (don't cross page boundary)
                 # b) Portal max chunk size (don't overflow portal buffer)
                 # c) Remaining safety limit
-                to_read = min(bytes_left_in_page, PORTAL_CHUNK_SIZE, SAFE_MAX - total_read)
+                to_read = min(bytes_left_in_page, PORTAL_CHUNK_SIZE, max_len - total_read)
 
                 chunk = None
                 from_portal = False
@@ -663,9 +664,9 @@ class Mem(Plugin):
                     curr_addr += len(chunk)
 
             if required and not terminated:
-                # Ran out of budget (SAFE_MAX) without finding the end. A path
-                # can legitimately be longer than this cap -- PATH_MAX is 4096
-                # and SAFE_MAX is one portal region, which is smaller.
+                # Ran out of budget (max_len) without finding the end. A path
+                # can legitimately be longer than the default -- PATH_MAX is
+                # 4096.
                 return None
 
             return result.decode('latin-1', errors='replace')

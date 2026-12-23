@@ -80,6 +80,9 @@ EVENTS = {
     0x8507FAE1: ('igloo_shell', (int, int, int)),
 }
 
+# Longest value of igloo_nvram_set. Other strings stop at mem.read_str's default.
+NVRAM_VALUE_MAX = 64 * 1024
+
 
 class Events(Plugin):
     """
@@ -163,7 +166,13 @@ class Events(Plugin):
                     args.append(argval)
                 elif arg is str:
                     try:
-                        args.append((yield from plugins.mem.read_str(argval)))
+                        if EVENTS[magic][0] == 'igloo_nvram_set' and i == 1:
+                            value = yield from plugins.mem.read_str(argval, max_len=NVRAM_VALUE_MAX)
+                            if len(value) >= NVRAM_VALUE_MAX:
+                                self.logger.warning(f"value of {args[1]} cut to {NVRAM_VALUE_MAX} bytes")
+                            args.append(value)
+                        else:
+                            args.append((yield from plugins.mem.read_str(argval)))
                     except ValueError:
                         self.logger.debug(
                             f"arg read fail: {magic} {argval:x} {i} {arg}"
