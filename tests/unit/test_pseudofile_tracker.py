@@ -424,6 +424,34 @@ def test_common_tty_ioctls_stay_in_the_guest(tmp_path, igloo_ko_isf, arch, dropp
         assert _kernel_dispatch(lp, "sys_ioctl", -25, 4, cmd, 0) == hooks, hex(cmd)
 
 
+# TCGETS2, TCSETS2, TCSETSW2, TCSETSF2
+TERMIOS2_MIPS = [0x4030542A, 0x8030542B, 0x8030542C, 0x8030542D]
+TERMIOS2 = [0x802C542A, 0x402C542B, 0x402C542C, 0x402C542D]
+# type 'T' (0x54) as well, but no terminal ioctls: TUNSETIFF, TUNSETPERSIST,
+# TUNGETFEATURES, SNDRV_TIMER_IOCTL_INFO
+TYPE_T_NOT_TTY = [0x400454CA, 0x400454CB, 0x800454CF, 0x80E85411]
+
+
+@pytest.mark.parametrize("arch, tty, other", [
+    ("mipsel", TERMIOS2_MIPS, TERMIOS2), ("mips64eb", TERMIOS2_MIPS, TERMIOS2),
+    ("armel", TERMIOS2, TERMIOS2_MIPS), ("aarch64", TERMIOS2, TERMIOS2_MIPS),
+    ("x86_64", TERMIOS2, TERMIOS2_MIPS), ("riscv64", TERMIOS2, TERMIOS2_MIPS),
+    ("powerpc", [], TERMIOS2 + TERMIOS2_MIPS),
+])
+def test_termios2_ioctls_are_terminal_ioctls(tmp_path, igloo_ko_isf, arch, tty, other):
+    """isatty() on a model, by a libc that uses TCGETS2, is no missing ioctl."""
+    lp = _load(tmp_path, igloo_ko_isf, osi=_Osi(fd_name="/dev/x"), arch=arch)
+    for cmd in tty:
+        for value in {cmd, cmd - (1 << 32) if cmd >> 31 else cmd}:  # sign-extended or not
+            assert _kernel_dispatch(lp, "sys_ioctl", -25, 4, value, 0) <= 1, hex(cmd)
+    lp.plugin.dump_results()
+    assert _failures(lp)[1] == {}
+    for cmd in other + TYPE_T_NOT_TTY:
+        assert _kernel_dispatch(lp, "sys_ioctl", -25, 4, cmd, 0) == 1, hex(cmd)
+    lp.finalize()
+    assert set(_failures(lp)[1]["/dev/x"]["events"]["ioctl"]) == set(other + TYPE_T_NOT_TTY)
+
+
 # --- failures with no useful model ------------------------------------------- #
 
 def _access(lp, mem, name, proto="sys_access"):

@@ -163,18 +163,28 @@ POWERPC_TTY_CMDS = frozenset({
 })
 
 
+# TCGETS2, TCSETS2, TCSETSW2, TCSETSF2: newer libcs use them where older ones use
+# TCGETS and TCSETS*. They have type 'T' but hold a size and a direction as well.
+# Whole numbers again: TUNSETIFF and the sound timer's ioctls have type 'T' too.
+# PowerPC has no such commands.
+MIPS_TERMIOS2_CMDS = frozenset({0x4030542A, 0x8030542B, 0x8030542C, 0x8030542D})
+TERMIOS2_CMDS = frozenset({0x802C542A, 0x402C542B, 0x402C542C, 0x402C542D})
+
+
 def arch_tty_cmds(arch: str) -> frozenset:
     """Terminal ioctls outside 0x5400-0x54ff on a config arch name."""
     if arch.startswith("mips"):
-        return MIPS_TTY_CMDS
+        return MIPS_TTY_CMDS | MIPS_TERMIOS2_CMDS
     if arch.startswith("powerpc"):
         return POWERPC_TTY_CMDS
-    return frozenset()
+    return TERMIOS2_CMDS
 
 
 # The arch_tty_cmds() programs try on every stdio stream: TIOCGWINSZ (ls, and
-# isatty() in some libcs) and TCGETS (isatty() in the others).
-COMMON_TTY_CMDS = frozenset({0x40087468, 0x402C7413})
+# isatty() in some libcs), and PowerPC's TCGETS and MIPS's TCGETS2 (isatty() in
+# the others). Not the other arches' TCGETS2: its top bit is set, so a 32-bit
+# kernel takes it for a negative number and a range can't leave it out.
+COMMON_TTY_CMDS = frozenset({0x40087468, 0x402C7413, 0x4030542A})
 
 
 def ignore_cmd(ioctl: int, arch: str = "") -> bool:
