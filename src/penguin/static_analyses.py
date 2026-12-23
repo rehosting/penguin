@@ -8,6 +8,7 @@ pyplugins/init/ (the analysis classes themselves live there).
 
 import os
 import re
+import shlex
 import stat
 
 from collections import Counter
@@ -47,7 +48,7 @@ class FileSystemHelper:
         try:
             # Get list of files containing matches
             file_list_output = check_output(
-                f"rg --files-with-matches -a '{pattern_str}' '{extract_path_str}'",
+                f"rg --files-with-matches -a {shlex.quote(pattern_str)} {shlex.quote(extract_path_str)}",
                 stderr=PIPE,
                 shell=True,
             )
