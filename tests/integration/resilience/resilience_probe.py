@@ -247,11 +247,23 @@ class ResilienceProbe(Plugin):
         self.logger.info("garbage-survival: normal command %s", "works" if ok else "WEDGED")
         return ok
 
+    def _helper_files(self):
+        """Open files of the vsock helper, which runs beside this process."""
+        for cmdline in glob.glob("/proc/[0-9]*/cmdline"):
+            try:
+                with open(cmdline, "rb") as f:
+                    if f.read().startswith(b"vhost-device-vsock"):
+                        return len(os.listdir(os.path.dirname(cmdline) + "/fd"))
+            except OSError:
+                pass
+        return None
+
     def _scenario_survives_early_close(self):
         """Clients that leave before the guest answers their connect must not
-        take the vsock helper down for everyone else."""
+        take the vsock helper down for everyone else, or stay open in it."""
         path = self._vsocket()
-        if not path:
+        before = self._helper_files()
+        if not path or before is None:
             return False
         for _ in range(EARLY_CLOSES):
             try:
@@ -262,8 +274,14 @@ class ResilienceProbe(Plugin):
             except OSError:
                 pass
         ok = self._normal_command_works()
-        self.logger.info("early-close: normal command %s", "works" if ok else "WEDGED")
-        return ok
+        end = time.time() + 10
+        while (after := self._helper_files()) is None or after > before:
+            if time.time() > end:
+                break
+            time.sleep(0.5)
+        self.logger.info("early-close: normal command %s, helper files %s -> %s",
+                         "works" if ok else "WEDGED", before, after)
+        return ok and after is not None and after <= before
 
     def _scenario_slow_reader_intact(self):
         """Output must arrive unchanged when the host reads it late: the vsock
