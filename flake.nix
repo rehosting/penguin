@@ -756,6 +756,8 @@
               # test_run_teardown.py drives the wrapper's `down` against a
               # fake container engine.
               ./penguin
+              # test_guest_client.py looks up the console scripts here.
+              ./src/pyproject.toml
             ];
           };
           # Self-test for nix/check-built-against.nix, on synthetic manifests
