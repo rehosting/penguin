@@ -67,6 +67,16 @@ persisted_file = "nvram_state.yaml"
 # access: 0 = miss get, 1 = hit get, 2 = set, 3 = clear
 
 
+def _guest_bytes(value):
+    """The bytes the guest set. mem.read_str() decodes them as latin-1, so
+    encoding as UTF-8 would make every byte over 0x7f two. Anything latin-1
+    can't hold was typed into the state file by hand: leave that alone."""
+    try:
+        return value.encode("latin-1") if isinstance(value, str) else value
+    except UnicodeEncodeError:
+        return value
+
+
 class Nvram2(Plugin):
     """
     Nvram2 Plugin
@@ -143,7 +153,8 @@ class Nvram2(Plugin):
             dropped = [k for k in config_nvram if k in self.removed]
             if dropped:
                 self.logger.info(f"persisted nvram removes config.yaml keys: {dropped}")
-            config["nvram"] = {k: v for k, v in {**config_nvram, **self.state}.items()
+            saved = {k: _guest_bytes(v) for k, v in self.state.items()}
+            config["nvram"] = {k: v for k, v in {**config_nvram, **saved}.items()
                                if k not in self.removed}
 
         # Even at debug level, logging every nvram get/clear can be very verbose.

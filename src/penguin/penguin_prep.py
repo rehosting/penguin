@@ -343,6 +343,8 @@ def prep_config(conf, cache_dir, proj_dir=None, build_log_path=None):
     for k, val in config_nvram.items():
         if isinstance(val, str):
             encoded = val.encode()
+        elif isinstance(val, bytes):
+            encoded = val
         elif isinstance(val, int):
             encoded = str(val).encode()  # ???
         else:

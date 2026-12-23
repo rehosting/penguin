@@ -10,6 +10,7 @@ from pathlib import Path
 
 import yaml
 
+from penguin import penguin_prep
 from penguin.testing import load_pyplugin
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -79,7 +80,9 @@ def _boot(tmp_path, monkeypatch, nvram, **args):
         "conf": {"nvram": dict(nvram)}, "proj_dir": str(tmp_path),
         "statedir": str(tmp_path), "persist": True, **args})
     lp.plugin.__init__()
-    return lp, lp.plugin.get_arg("conf")["nvram"]
+    # Saved values are bytes by now; config values are as in the config.
+    return lp, {k: v.decode("latin-1") if isinstance(v, bytes) else v
+                for k, v in lp.plugin.get_arg("conf")["nvram"].items()}
 
 
 def test_persisted_sets_reach_the_next_boot(tmp_path, monkeypatch):
@@ -186,3 +189,24 @@ def test_snapshot_carries_removals(tmp_path, monkeypatch):
     dst.plugin.load_state({"state": {"wan_proto": "dhcp"}})
     assert dst.plugin.state == {"wan_proto": "dhcp", "lan_ip": "10.0.0.1"}
     assert dst.plugin.removed == set()
+
+
+def test_saved_values_go_back_as_the_same_bytes(tmp_path, monkeypatch):
+    """Bytes over 0x7f must not grow each time a value is saved and loaded."""
+    monkeypatch.setattr(penguin_prep, "add_lib_inject_all_abis", lambda *a, **k: None)
+    (tmp_path / "nvram_state.yaml").write_text("nvram: {n: 5, hand: '\u20ac'}\n")
+    raw = bytes(range(1, 256))
+    for _ in range(3):
+        lp, _seen = _boot(tmp_path, monkeypatch, {"cfg": "caf\u00e9"})
+        conf = {"nvram": lp.plugin.get_arg("conf")["nvram"], "static_files": {}}
+        penguin_prep.prep_config(conf, None)
+        seen = {k.rsplit("/", 1)[1]: f["contents"] for k, f in conf["static_files"].items()
+                if f["type"] == "inline_file"}
+        # the guest reads the value and sets it again
+        value = seen.get("v", raw)
+        assert value == raw
+        lp.dispatch("igloo_nvram_set", None, _tmpfs("v"), value.decode("latin-1"))
+        lp.plugin.uninit()
+    assert seen["cfg"] == "caf\u00e9".encode()     # from the config: UTF-8, as before
+    assert seen["n"] == b"5"
+    assert seen["hand"] == "\u20ac".encode()
