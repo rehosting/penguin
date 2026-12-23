@@ -6,7 +6,7 @@
 # constantly, compiles init.d dropins at runtime, and users exec into it and
 # expect a normal userland (+ apt). So this image is layered on top of the same
 # ubuntu:22.04 base the Dockerfile used (dockerTools.buildLayeredImage with
-# `fromImage`), with all the heavy components (python env, the qemu fork,
+# `fromImage`), with all the heavy components (python env, the engine,
 # /igloo_static, the extraction stack, clang) supplied by Nix on top. The
 # Ubuntu base provides the FHS glibc userland, coreutils, and apt; the Nix
 # layers provide everything the Dockerfile previously apt-installed or built.
@@ -19,7 +19,7 @@
   pkgs,
   pythonEnv, # includes penguin + pengutils + all runtime deps
   iglooStatic, # $out/igloo_static
-  penguinQemu, # $out/usr/local (qemu fork)
+  penguinQemu, # $out/usr/local (the engine)
   vhostDeviceVsock,
   extractionBundle, # fw2tar.extractionBundle: fw2tar/unblob/binwalk + backends
   pypluginsSrc, # the pyplugins/ tree
@@ -413,7 +413,7 @@ let
       # image's bundle.
       "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
       "NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
-      # qemu fork ships shared libs under /usr/local/lib.
+      # the engine's shared libs are linked under /usr/local/lib.
       "LD_LIBRARY_PATH=/usr/local/lib"
       # Stable resources path baked into generated configs (see the
       # /pkg/resources staging in extraCommands / overlay above).

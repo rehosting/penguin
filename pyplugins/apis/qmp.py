@@ -73,11 +73,11 @@ Handler contract / caveats
   guest-memory access via the portal (``yield from plugins.mem.read_*``) is
   **not** serviceable here. A handler that returns a generator is rejected
   explicitly (logged) rather than silently failing to serialize.
-* The current QEMU ABI (``penguin_qmp_cb_t``) can only express "handled +
+* The current QEMU ABI (``panda_qmp_cb_t``) can only express "handled +
   result string" or "not handled". It cannot carry a structured
   ``{"error": {...}}``, so a handler that raises or returns a non-serializable
   value is reported to the client as ``CommandNotFound`` (with the real cause
-  logged host-side). A dedicated error out-param in the QEMU fork
+  logged host-side). A dedicated error out-param in the engine
   (``char **error``) would let a handler surface a real ``GenericError``; that
   ABI change is intentionally deferred so nothing depends on it yet.
 """

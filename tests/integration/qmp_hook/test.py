@@ -14,14 +14,14 @@ connects to that socket and drives both directions.
 
 Inbound (command):
 
-    client -> qemu qmp_dispatch -> weak penguin_handle_qmp -> CFFI trampoline
+    client -> qemu qmp_dispatch -> weak panda_handle_qmp -> CFFI trampoline
       -> Qmp plugin -> handler -> strdup'd JSON -> qemu decode/g_free -> client
 
 Outbound (event):
 
-    Qmp plugin emit_event -> CFFI -> penguin_qmp_emit_event -> main-loop
+    Qmp plugin emit_event -> CFFI -> panda_qmp_emit_event -> main-loop
       bottom half -> qobject_from_json -> qmp_event_build_dict
-      -> penguin_monitor_broadcast_event -> monitor write -> client
+      -> each QMP monitor's emit_event -> monitor write -> client
 
 On success it writes a marker file that the ``verifier`` plugin checks; the run
 ends when the condition passes (``continuous_eval``). The test then asserts the

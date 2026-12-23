@@ -118,7 +118,7 @@ by following the instructions in [docs/dev.md](docs/dev.md)
 
 The `rehosting/penguin` image is built reproducibly from a Nix flake
 (`nix build .#dockerImage`, or `./penguin --build`). See
-[docs/nix.md](docs/nix.md) for the flake outputs, the QEMU-fork seam, per-arch
+[docs/nix.md](docs/nix.md) for the flake outputs, the QEMU seam, per-arch
 coverage, and CI integration.
 
 # Learn more about Penguin

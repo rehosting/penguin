@@ -16,11 +16,11 @@ If both directions check out it writes a marker file the ``verifier`` plugin
 checks.
 
 This is deliberately end-to-end. The inbound command travels the real path
-(client -> qemu qmp_dispatch -> weak penguin_handle_qmp -> CFFI trampoline ->
+(client -> qemu qmp_dispatch -> weak panda_handle_qmp -> CFFI trampoline ->
 Qmp plugin -> handler -> strdup'd JSON -> qemu decode/g_free -> client), and
 the outbound event travels its own real path (plugin emit_event -> CFFI ->
-penguin_qmp_emit_event -> main-loop bottom half -> qobject_from_json ->
-qmp_event_build_dict -> penguin_monitor_broadcast_event -> monitor write ->
+panda_qmp_emit_event -> main-loop bottom half -> qobject_from_json ->
+qmp_event_build_dict -> each QMP monitor's emit_event -> monitor write ->
 client), driven by penguin rather than a hand-built KVMQemu.
 """
 import json

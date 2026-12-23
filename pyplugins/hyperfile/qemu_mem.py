@@ -93,11 +93,10 @@ class QemuMem(Plugin):
                 "qemu_mem requires Penguin's QEMU CFFI backend; it cannot run "
                 "on a PANDA-only backend."
             )
-        if not hasattr(self.panda.lib, "penguin_qemu_add_mmio_region"):
+        if not hasattr(self.panda.lib, "panda_add_mmio_region"):
             raise RuntimeError(
-                "qemu_mem requires QEMU to export "
-                "penguin_qemu_add_mmio_region; rebuild/install Penguin's "
-                "QEMU package before enabling native mmap."
+                "qemu_mem requires QEMU to export panda_add_mmio_region "
+                "(panda-ng's embedding API) before enabling native mmap."
             )
 
         self.base = _parse_int(self.get_arg("mmap_base"), DEFAULT_MMAP_BASE)
@@ -200,7 +199,7 @@ class QemuMem(Plugin):
 
     def _after_guest_init(self, _machine, _opaque):
         name = self.panda.ffi.new("char[]", b"penguin-mmap-aperture")
-        ret = self.panda.lib.penguin_qemu_add_mmio_region(
+        ret = self.panda.lib.panda_add_mmio_region(
             self.base,
             self.size,
             name,

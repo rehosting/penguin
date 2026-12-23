@@ -23,21 +23,21 @@ typedef uint64_t vaddr;
 typedef struct CPUState CPUState;
 typedef struct MachineState MachineState;
 
-typedef int (*penguin_guest_hypercall_cb_t)(CPUState *cs, uint64_t nr,
+typedef int (*panda_guest_hypercall_cb_t)(CPUState *cs, uint64_t nr,
                                             uint64_t a0, uint64_t a1,
                                             uint64_t a2, uint64_t a3,
                                             uint64_t a4, uint64_t a5,
                                             uint64_t *ret, void *opaque);
-typedef int (*kvm_penguin_hypercall_cb_t)(CPUState *cs, uint64_t nr,
+typedef int (*panda_kvm_hypercall_cb_t)(CPUState *cs, uint64_t nr,
                                           uint64_t a0, uint64_t a1,
                                           uint64_t a2, uint64_t a3,
                                           uint64_t a4, uint64_t a5,
                                           uint64_t *ret);
-typedef int (*kvm_penguin_after_guest_init_cb_t)(MachineState *machine,
+typedef int (*panda_kvm_after_guest_init_cb_t)(MachineState *machine,
                                                  void *opaque);
-typedef uint64_t (*penguin_mmio_read_cb_t)(uint64_t addr, unsigned size,
+typedef uint64_t (*panda_mmio_read_cb_t)(uint64_t addr, unsigned size,
                                            void *opaque);
-typedef void (*penguin_mmio_write_cb_t)(uint64_t addr, uint64_t data,
+typedef void (*panda_mmio_write_cb_t)(uint64_t addr, uint64_t data,
                                         unsigned size, void *opaque);
 
 extern MachineState *current_machine;
@@ -56,41 +56,54 @@ bool replay_mutex_locked(void);
 CPUState *qemu_get_cpu(int index);
 int cpu_memory_rw_debug(CPUState *cpu, vaddr addr, void *ptr, size_t len,
                         bool is_write);
-void set_penguin_guest_hypercall_callback(penguin_guest_hypercall_cb_t cb,
+void panda_set_guest_hypercall_callback(panda_guest_hypercall_cb_t cb,
                                           void *opaque);
-void penguin_register_guest_hypercall(uint64_t nr);
-void penguin_unregister_guest_hypercall(uint64_t nr);
-void penguin_clear_guest_hypercalls(void);
-bool penguin_guest_hypercall_registered(uint64_t nr);
-void set_kvm_penguin_hypercall_callback(kvm_penguin_hypercall_cb_t cb);
-void set_kvm_penguin_after_guest_init_callback(
-    kvm_penguin_after_guest_init_cb_t cb, void *opaque);
-bool penguin_handle_guest_hypercall(CPUState *cs, uint64_t nr,
+void panda_register_guest_hypercall(uint64_t nr);
+void panda_unregister_guest_hypercall(uint64_t nr);
+void panda_clear_guest_hypercalls(void);
+bool panda_guest_hypercall_registered(uint64_t nr);
+void panda_set_kvm_hypercall_callback(panda_kvm_hypercall_cb_t cb);
+void panda_set_kvm_after_guest_init_callback(
+    panda_kvm_after_guest_init_cb_t cb, void *opaque);
+bool panda_handle_guest_hypercall(CPUState *cs, uint64_t nr,
                                     uint64_t a0, uint64_t a1,
                                     uint64_t a2, uint64_t a3,
                                     uint64_t a4, uint64_t a5,
                                     uint64_t *ret);
-int penguin_qemu_add_mmio_region(uint64_t base, uint64_t size,
+int panda_add_mmio_region(uint64_t base, uint64_t size,
                                  const char *name,
-                                 penguin_mmio_read_cb_t read_cb,
-                                 penguin_mmio_write_cb_t write_cb,
+                                 panda_mmio_read_cb_t read_cb,
+                                 panda_mmio_write_cb_t write_cb,
                                  void *opaque);
-int penguin_read_guest_reg(CPUState *cs, int regnum, uint8_t *buf,
+int panda_read_guest_reg(CPUState *cs, int regnum, uint8_t *buf,
                            int buf_len);
-int penguin_write_guest_reg(CPUState *cs, int regnum, const uint8_t *buf,
+int panda_write_guest_reg(CPUState *cs, int regnum, const uint8_t *buf,
                             int len);
-void *penguin_cpu_env(CPUState *cs);
-void penguin_sync_cpu_state(CPUState *cs);
-typedef bool (*penguin_qmp_cb_t)(const char *command, const char *args,
+void *panda_cpu_env(CPUState *cs);
+void panda_sync_cpu_state(CPUState *cs);
+typedef bool (*panda_qmp_cb_t)(const char *command, const char *args,
                                  char **result, void *opaque);
-void set_penguin_qmp_callback(penguin_qmp_cb_t cb, void *opaque);
-bool penguin_handle_qmp(const char *command, const char *args, char **result);
-void penguin_qmp_emit_event(const char *name, const char *data_json);
+void panda_set_qmp_callback(panda_qmp_cb_t cb, void *opaque);
+bool panda_handle_qmp(const char *command, const char *args, char **result);
+void panda_qmp_emit_event(const char *name, const char *data_json);
 char *strdup(const char *s);
 """
 
+# panda-ng names its libraries by QEMU target (libqemu-system-<target>.so),
+# not by penguin's arch-and-endianness name.
+_ENGINE_TARGETS = {
+    "armel": "arm",
+    "mipseb": "mips",
+    "mips64eb": "mips64",
+    "powerpc": "ppc",
+    "powerpc64": "ppc64",
+    "powerpc64le": "ppc64",
+    "powerpc64el": "ppc64",
+    "intel64": "x86_64",
+}
+
 # Alternate spellings under which a QEMU build may have published its
-# library/header assets for the same architecture.
+# header assets for the same architecture.
 _ARCH_FILE_ALIASES = {
     "powerpc64el": ("powerpc64le",),
     "powerpc64le": ("powerpc64el",),
@@ -140,11 +153,8 @@ def resolve_qemu_paths(
     if lib_value:
         resolved_lib = Path(lib_value)
     else:
-        lib_candidates = [
-            path
-            for name in arch_names
-            for path in _candidate_paths(mode, name, f"libqemu-{mode}-{name}.so")
-        ]
+        target = _ENGINE_TARGETS.get(arch, arch)
+        lib_candidates = _candidate_paths(mode, target, f"libqemu-{mode}-{target}.so")
         resolved_lib = _resolve_existing(lib_candidates, "library")
     if not resolved_lib.exists():
         raise FileNotFoundError(f"QEMU library not found: {resolved_lib}")
@@ -174,7 +184,7 @@ def _build_gdb_regnums():
     """
     GDB core-feature register numbers per architecture, as implemented by
     each target's gdbstub (target/<arch>/gdbstub*.c). Used with the
-    penguin_{read,write}_guest_reg QEMU exports; register width is the
+    panda_{read,write}_guest_reg QEMU exports; register width is the
     guest's natural word size for every register listed here.
     """
     mips32 = {
@@ -240,6 +250,15 @@ def _build_gdb_regnums():
 
 
 _GDB_REGNUMS = _build_gdb_regnums()
+
+
+def _pandare2_arch(lib_path) -> str:
+    """pandare2's arch for an engine library (libqemu-{system,kvm}-<target>.so, libpanda-<target>-softmmu.so)."""
+    name = Path(os.path.realpath(lib_path)).name
+    for prefix in ("libpanda-", "libqemu-system-", "libqemu-kvm-"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    return name.split(".so")[0].removesuffix("-softmmu")
 
 
 class QemuArch:
@@ -479,19 +498,20 @@ class KVMLibPandaMock:
             return self.ffi.cast("void *", buf)
 
     def __getattr__(self, name):
-        if name == "panda_virtual_memory_read_external":
+        # panda_virtual_memory_{read,write}_external are the engine's own:
+        # page walk plus a copy under RCU, so unlike cpu_memory_rw_debug they
+        # need no BQL, and concurrent vCPUs don't queue behind each other.
+        # The address is a target_ulong: wrap it to the guest's width.
+        if name in ("panda_virtual_memory_read_external",
+                    "panda_virtual_memory_write_external"):
+            fn = getattr(self.lib, name)
+            mask = (1 << self.qemu.bits) - 1 if self.qemu is not None else (1 << 64) - 1
+            to_ptr = self._to_ptr
+            cast = self.ffi.cast
+
             def wrapper(cpu, addr, buf, length):
-                ptr = self._to_ptr(buf, length)
-                if self.qemu is not None:
-                    return self.qemu._cpu_memory_rw_debug(cpu, addr, ptr, length, False)
-                return self.lib.cpu_memory_rw_debug(cpu, addr, ptr, length, False)
-            return wrapper
-        if name == "panda_virtual_memory_write_external":
-            def wrapper(cpu, addr, buf, length):
-                ptr = self._to_ptr(buf, length)
-                if self.qemu is not None:
-                    return self.qemu._cpu_memory_rw_debug(cpu, addr, ptr, length, True)
-                return self.lib.cpu_memory_rw_debug(cpu, addr, ptr, length, True)
+                return fn(cpu, int(addr) & mask, cast("char *", to_ptr(buf, length)),
+                          int(length))
             return wrapper
 
         try:
@@ -534,93 +554,21 @@ class QemuCompat:
         self.lib_path, self.header_path = resolve_qemu_paths(
             self.mode, arch, lib_path=lib_path, header_path=header_path
         )
-        self.ffi = cffi.FFI()
-        cdef_source = self.header_path.read_text() if self.header_path else MINIMAL_CDEF
-        # target_long/target_ulong must match the *guest* word size so that
-        # ffi.cast("target_long", x) sign-extends correctly (e.g. a 32-bit
-        # guest's 0xFFFFFFFF fd argument casts to -1). PANDA sized these per
-        # guest arch; hard-coding int64_t silently broke negative-value /
-        # `== -1` checks on 32-bit targets (see rv130 libc_addr regression).
-        target_long_t = "int64_t" if self.bits == 64 else "int32_t"
-        target_ulong_t = "uint64_t" if self.bits == 64 else "uint32_t"
-        for declaration in (
-            f"typedef {target_long_t} target_long;",
-            f"typedef {target_ulong_t} target_ulong;",
-            "int main(int argc, char **argv);",
-            "void bql_lock_impl(const char *file, int line);",
-            "bool bql_locked(void);",
-            "void replay_mutex_lock(void);",
-            "bool replay_mutex_locked(void);",
-            "void penguin_register_guest_hypercall(uint64_t nr);",
-            "void penguin_unregister_guest_hypercall(uint64_t nr);",
-            "void penguin_clear_guest_hypercalls(void);",
-            "bool penguin_guest_hypercall_registered(uint64_t nr);",
-            "bool penguin_save_snapshot(const char *name);",
-            "bool penguin_load_snapshot(const char *name);",
-            "void penguin_schedule_snapshot(const char *name, bool load);",
-        ):
-            if declaration not in cdef_source:
-                cdef_source += f"\n{declaration}\n"
-        for symbol, declaration in (
-            (
-                "penguin_read_guest_reg",
-                "int penguin_read_guest_reg(CPUState *cs, int regnum, "
-                "uint8_t *buf, int buf_len);",
-            ),
-            (
-                "penguin_write_guest_reg",
-                "int penguin_write_guest_reg(CPUState *cs, int regnum, "
-                "const uint8_t *buf, int len);",
-            ),
-            (
-                "penguin_cpu_env",
-                "void *penguin_cpu_env(CPUState *cs);",
-            ),
-            (
-                "penguin_sync_cpu_state",
-                "void penguin_sync_cpu_state(CPUState *cs);",
-            ),
-        ):
-            if symbol not in cdef_source:
-                cdef_source += f"\n{declaration}\n"
-        if "penguin_mmio_read_cb_t" not in cdef_source:
-            cdef_source += (
-                "\ntypedef uint64_t (*penguin_mmio_read_cb_t)"
-                "(uint64_t addr, unsigned size, void *opaque);\n"
-            )
-        if "penguin_mmio_write_cb_t" not in cdef_source:
-            cdef_source += (
-                "\ntypedef void (*penguin_mmio_write_cb_t)"
-                "(uint64_t addr, uint64_t data, unsigned size, void *opaque);\n"
-            )
-        if "penguin_qemu_add_mmio_region" not in cdef_source:
-            cdef_source += (
-                "\nint penguin_qemu_add_mmio_region("
-                "uint64_t base, uint64_t size, const char *name, "
-                "penguin_mmio_read_cb_t read_cb, "
-                "penguin_mmio_write_cb_t write_cb, void *opaque);\n"
-            )
-        if "penguin_qmp_cb_t" not in cdef_source:
-            cdef_source += (
-                "\ntypedef bool (*penguin_qmp_cb_t)(const char *command, "
-                "const char *args, char **result, void *opaque);\n"
-            )
-        if "set_penguin_qmp_callback" not in cdef_source:
-            cdef_source += (
-                "\nvoid set_penguin_qmp_callback("
-                "penguin_qmp_cb_t cb, void *opaque);\n"
-            )
-        if "penguin_qmp_emit_event" not in cdef_source:
-            cdef_source += (
-                "\nvoid penguin_qmp_emit_event("
-                "const char *name, const char *data_json);\n"
-            )
-        if "char *strdup" not in cdef_source:
-            cdef_source += "\nchar *strdup(const char *s);\n"
-        self.ffi.cdef(cdef_source)
-
-        flags = getattr(os, "RTLD_GLOBAL", 0) | getattr(os, "RTLD_NOW", 0)
-        self.lib = self.ffi.dlopen(str(self.lib_path), flags=flags)
+        # The seam: pandare2's Panda() owns the engine's life (init, main loop, shutdown), and its
+        # bindings are ours: ffi and lib are panda.ffi and panda.libpanda, which declare the
+        # embedding API and CPUArchState. "c" drives the library directly, with our own cdefs.
+        self.seam = os.environ.get("PENGUIN_SEAM", "pandare2")
+        self.pandare2 = None
+        if self.seam == "pandare2":
+            from pandare2 import Panda
+            # The real path: its plugin interface is next to it in the engine package.
+            self.pandare2 = Panda(arch=_pandare2_arch(self.lib_path), libpanda_path=os.path.realpath(self.lib_path),
+                                  host_args=[], capabilities=[],
+                                  accel="kvm" if self.mode == "kvm" else None)
+            self._pd2_prefix = len(self.pandare2.panda_args)
+            self.ffi, self.lib = self.pandare2.ffi, self.pandare2.libpanda
+        else:
+            self._open_library()
         self.libpanda = KVMLibPandaMock(self.lib, self.ffi, self)
 
         # Typed CPUArchState access (full per-target env: coprocessor,
@@ -630,8 +578,9 @@ class QemuCompat:
         self._env_cdef_loaded = False
         self._env_ffi = None
         self._cpu_state_size = None
-        self._load_env_module()
-        self._load_env_cdef()
+        if self.pandare2 is None:
+            self._load_env_module()
+            self._load_env_cdef()
 
         self._callback = None
         self._after_guest_init_callback = None
@@ -659,6 +608,99 @@ class QemuCompat:
                 bind(self)
             else:
                 self.install_qmp_dispatch(qmp_plugin)
+
+    def _open_library(self):
+        """The C seam's own FFI: our declarations, and the engine library opened with them."""
+        self.ffi = cffi.FFI()
+        cdef_source = self.header_path.read_text() if self.header_path else MINIMAL_CDEF
+        # target_long/target_ulong must match the *guest* word size so that
+        # ffi.cast("target_long", x) sign-extends correctly (e.g. a 32-bit
+        # guest's 0xFFFFFFFF fd argument casts to -1). PANDA sized these per
+        # guest arch; hard-coding int64_t silently broke negative-value /
+        # `== -1` checks on 32-bit targets (see rv130 libc_addr regression).
+        target_long_t = "int64_t" if self.bits == 64 else "int32_t"
+        target_ulong_t = "uint64_t" if self.bits == 64 else "uint32_t"
+        for declaration in (
+            f"typedef {target_long_t} target_long;",
+            f"typedef {target_ulong_t} target_ulong;",
+            "int main(int argc, char **argv);",
+            "void bql_lock_impl(const char *file, int line);",
+            "bool bql_locked(void);",
+            "void replay_mutex_lock(void);",
+            "bool replay_mutex_locked(void);",
+            "void panda_register_guest_hypercall(uint64_t nr);",
+            "void panda_unregister_guest_hypercall(uint64_t nr);",
+            "void panda_clear_guest_hypercalls(void);",
+            "bool panda_guest_hypercall_registered(uint64_t nr);",
+            "bool panda_save_snapshot(const char *name);",
+            "bool panda_load_snapshot(const char *name);",
+            "void panda_schedule_snapshot(const char *name, bool load);",
+            "int panda_virtual_memory_read_external(CPUState *env, "
+            "target_ulong addr, char *buf, int len);",
+            "int panda_virtual_memory_write_external(CPUState *env, "
+            "target_ulong addr, char *buf, int len);",
+        ):
+            if declaration not in cdef_source:
+                cdef_source += f"\n{declaration}\n"
+        for symbol, declaration in (
+            (
+                "panda_read_guest_reg",
+                "int panda_read_guest_reg(CPUState *cs, int regnum, "
+                "uint8_t *buf, int buf_len);",
+            ),
+            (
+                "panda_write_guest_reg",
+                "int panda_write_guest_reg(CPUState *cs, int regnum, "
+                "const uint8_t *buf, int len);",
+            ),
+            (
+                "panda_cpu_env",
+                "void *panda_cpu_env(CPUState *cs);",
+            ),
+            (
+                "panda_sync_cpu_state",
+                "void panda_sync_cpu_state(CPUState *cs);",
+            ),
+        ):
+            if symbol not in cdef_source:
+                cdef_source += f"\n{declaration}\n"
+        if "panda_mmio_read_cb_t" not in cdef_source:
+            cdef_source += (
+                "\ntypedef uint64_t (*panda_mmio_read_cb_t)"
+                "(uint64_t addr, unsigned size, void *opaque);\n"
+            )
+        if "panda_mmio_write_cb_t" not in cdef_source:
+            cdef_source += (
+                "\ntypedef void (*panda_mmio_write_cb_t)"
+                "(uint64_t addr, uint64_t data, unsigned size, void *opaque);\n"
+            )
+        if "panda_add_mmio_region" not in cdef_source:
+            cdef_source += (
+                "\nint panda_add_mmio_region("
+                "uint64_t base, uint64_t size, const char *name, "
+                "panda_mmio_read_cb_t read_cb, "
+                "panda_mmio_write_cb_t write_cb, void *opaque);\n"
+            )
+        if "panda_qmp_cb_t" not in cdef_source:
+            cdef_source += (
+                "\ntypedef bool (*panda_qmp_cb_t)(const char *command, "
+                "const char *args, char **result, void *opaque);\n"
+            )
+        if "panda_set_qmp_callback" not in cdef_source:
+            cdef_source += (
+                "\nvoid panda_set_qmp_callback("
+                "panda_qmp_cb_t cb, void *opaque);\n"
+            )
+        if "panda_qmp_emit_event" not in cdef_source:
+            cdef_source += (
+                "\nvoid panda_qmp_emit_event("
+                "const char *name, const char *data_json);\n"
+            )
+        if "char *strdup" not in cdef_source:
+            cdef_source += "\nchar *strdup(const char *s);\n"
+        self.ffi.cdef(cdef_source)
+        flags = getattr(os, "RTLD_GLOBAL", 0) | getattr(os, "RTLD_NOW", 0)
+        self.lib = self.ffi.dlopen(str(self.lib_path), flags=flags)
 
     def _callback_state(self):
         state = self._thread_state
@@ -798,32 +840,48 @@ class QemuCompat:
             return None
 
     def register_guest_hypercall(self, nr: int) -> bool:
-        register = self._lib_symbol("penguin_register_guest_hypercall")
+        register = self._lib_symbol("panda_register_guest_hypercall")
         if register is None:
             return False
         register(int(nr) & 0xFFFFFFFFFFFFFFFF)
         return True
 
     def set_hypercall_callback(self, cb: Callable):
+        if self.pandare2 is not None:
+            # One engine callback for TCG and KVM (the registered numbers only)
+            self._callback = self.ffi.callback(
+                "panda_guest_hypercall_cb_t", cb, error=1,
+                onerror=lambda kind, exc, tb: self._record_callback_exception(exc.with_traceback(tb)))
+            self.lib.panda_set_guest_hypercall_callback(self._callback, self.ffi.NULL)
+            return
         if self.mode == "kvm":
             ctype = (
                 "int(CPUState *, uint64_t, uint64_t, uint64_t, uint64_t, "
                 "uint64_t, uint64_t, uint64_t, uint64_t *)"
             )
             self._callback = self.ffi.callback(ctype)(cb)
-            self.lib.set_kvm_penguin_hypercall_callback(self._callback)
+            self.lib.panda_set_kvm_hypercall_callback(self._callback)
         else:
             ctype = (
                 "int(CPUState *, uint64_t, uint64_t, uint64_t, uint64_t, "
                 "uint64_t, uint64_t, uint64_t, uint64_t *, void *)"
             )
             self._callback = self.ffi.callback(ctype)(cb)
-            self.lib.set_penguin_guest_hypercall_callback(self._callback, self.ffi.NULL)
+            self.lib.panda_set_guest_hypercall_callback(self._callback, self.ffi.NULL)
 
     def set_after_guest_init_callback(self, cb: Callable):
+        """
+        Call ``cb(machine, opaque)`` once, when the machine is built and before
+        the guest runs, with the BQL held (so it can add MMIO regions). A
+        nonzero result ends the run. pandare2 has no such hook of its own:
+        _run_pandare2 calls it from after_machine_init, with a NULL machine.
+        """
+        if self.pandare2 is not None:
+            self._after_guest_init_callback = cb
+            return
         ctype = "int(MachineState *, void *)"
         self._after_guest_init_callback = self.ffi.callback(ctype)(cb)
-        self.lib.set_kvm_penguin_after_guest_init_callback(
+        self.lib.panda_set_kvm_after_guest_init_callback(
             self._after_guest_init_callback, self.ffi.NULL
         )
 
@@ -910,15 +968,14 @@ class QemuCompat:
         """
         self._bound_qmp_plugin = plugin
 
-        setter = self._lib_symbol("set_penguin_qmp_callback")
+        setter = self._lib_symbol("panda_set_qmp_callback")
         if setter is None:
             logger.warning(
-                "QEMU library does not expose set_penguin_qmp_callback; "
-                "custom QMP commands require a rebuilt penguin-qemu")
+                "QEMU library does not expose panda_set_qmp_callback; "
+                "custom QMP commands need panda-ng's embedding API")
             return
         if self._qmp_callback is None:
-            ctype = "bool(const char *, const char *, char **, void *)"
-            self._qmp_callback = self.ffi.callback(ctype)(self._dispatch_qmp)
+            self._qmp_callback = self.ffi.callback("panda_qmp_cb_t")(self._dispatch_qmp)
             setter(self._qmp_callback, self.ffi.NULL)
 
     def _dispatch_qmp(self, command_ptr, args_ptr, result_ptr, opaque=None):
@@ -967,7 +1024,7 @@ class QemuCompat:
         spec defines the event ``data`` member as a JSON *object*, so it must
         be a dict (or None for no payload).
 
-        Safe to call from a vCPU thread: the fork defers the work to a
+        Safe to call from a vCPU thread: the engine defers the work to a
         main-loop bottom half, so this neither needs the BQL nor blocks on
         serialization or the monitor write.
         """
@@ -987,11 +1044,16 @@ class QemuCompat:
             payload = json.dumps(data).encode("utf-8")
 
         # ffi.new() copies into buffers kept alive for the duration of the
-        # call; the fork g_strdup()s both before returning, so it is safe for
+        # call; the engine g_strdup()s both before returning, so it is safe for
         # them to be GC'd afterwards.
         cname = self.ffi.new("char[]", str(name).encode("utf-8"))
         cdata = self.ffi.new("char[]", payload)
-        self.lib.penguin_qmp_emit_event(cname, cdata)
+        emit = self._lib_symbol("panda_qmp_emit_event")
+        if emit is None:
+            raise RuntimeError(
+                "QEMU library does not expose panda_qmp_emit_event; "
+                "QMP events need a newer panda-ng engine")
+        emit(cname, cdata)
 
     def _guest_addr(self, addr):
         mask = (1 << self.bits) - 1
@@ -1011,13 +1073,6 @@ class QemuCompat:
         finally:
             if locked_here:
                 bql_unlock()
-
-    def _cpu_memory_rw_debug(self, cpu, addr, ptr, length, is_write):
-        vaddr = self._guest_addr(addr)
-        size = self.ffi.cast("size_t", int(length))
-        return self._call_with_bql(
-            lambda: self.lib.cpu_memory_rw_debug(cpu, vaddr, ptr, size, bool(is_write))
-        )
 
     def _arch_alias_names(self) -> List[str]:
         return [self._requested_arch,
@@ -1096,7 +1151,7 @@ class QemuCompat:
 
     @property
     def env_supported(self) -> bool:
-        return self._env_ffi is not None or self._env_cdef_loaded
+        return self.pandare2 is not None or self._env_ffi is not None or self._env_cdef_loaded
 
     def sync_cpu_state(self, cpu):
         """
@@ -1104,7 +1159,7 @@ class QemuCompat:
         the vCPU dirty so env writes are pushed back). No-op under TCG or
         when the QEMU library lacks the export.
         """
-        sync = self._lib_symbol("penguin_sync_cpu_state")
+        sync = self._lib_symbol("panda_sync_cpu_state")
         if sync is not None and cpu is not None and cpu != self.ffi.NULL:
             sync(cpu)
 
@@ -1132,7 +1187,7 @@ class QemuCompat:
             sync = self.mode == "kvm"
         if sync:
             self.sync_cpu_state(cpu)
-        env_fn = self._lib_symbol("penguin_cpu_env")
+        env_fn = self._lib_symbol("panda_cpu_env")
         if env_fn is not None:
             raw = env_fn(cpu)
         elif self._cpu_state_size is not None:
@@ -1141,7 +1196,7 @@ class QemuCompat:
             raw = self.ffi.cast("char *", cpu) + self._cpu_state_size
         else:
             raise RuntimeError(
-                "QEMU library lacks penguin_cpu_env and the env header has "
+                "QEMU library lacks panda_cpu_env and the env header has "
                 "no PENGUIN_CPU_STATE_SIZE")
         if self._env_ffi is not None:
             # The compiled module owns the typed view; carry the pointer
@@ -1156,7 +1211,7 @@ class QemuCompat:
         the unsigned value, or None if the QEMU library lacks the export or
         the read fails.
         """
-        read_reg = self._lib_symbol("penguin_read_guest_reg")
+        read_reg = self._lib_symbol("panda_read_guest_reg")
         if read_reg is None or cpu is None or cpu == self.ffi.NULL:
             return None
         buf = self.ffi.new("uint8_t[16]")
@@ -1172,7 +1227,7 @@ class QemuCompat:
         True on success, False if the QEMU library lacks the export or the
         write fails.
         """
-        write_reg = self._lib_symbol("penguin_write_guest_reg")
+        write_reg = self._lib_symbol("panda_write_guest_reg")
         if write_reg is None or cpu is None or cpu == self.ffi.NULL:
             return False
         width = self.bits // 8
@@ -1242,7 +1297,7 @@ class QemuCompat:
     def save_snapshot(self, name: str) -> bool:
         """Save an internal VM snapshot named ``name`` (savevm).
 
-        Wraps the fork's penguin_save_snapshot(). The underlying
+        Wraps the engine's panda_save_snapshot(). The underlying
         save_snapshot() stops the VM, serialises device + RAM state into the
         active block device's internal-snapshot store, and resumes. Must be
         invoked from the main loop context (e.g. a readiness/event callback,
@@ -1250,10 +1305,10 @@ class QemuCompat:
         snapshot's own main-loop pumping; the BQL is taken here if needed.
         Returns True on success.
         """
-        fn = self._lib_symbol("penguin_save_snapshot")
+        fn = self._lib_symbol("panda_save_snapshot")
         if fn is None:
             logger.warning(
-                "QEMU library does not expose penguin_save_snapshot; "
+                "QEMU library does not expose panda_save_snapshot; "
                 "snapshot support requires a rebuilt pandare deb")
             return False
         cname = self.ffi.new("char[]", name.encode("utf-8"))
@@ -1265,14 +1320,14 @@ class QemuCompat:
     def load_snapshot(self, name: str) -> bool:
         """Restore an internal VM snapshot named ``name`` (loadvm).
 
-        Wraps the fork's penguin_load_snapshot(), which stops the VM, restores
+        Wraps the engine's panda_load_snapshot(), which stops the VM, restores
         device + RAM state, and restores the prior runstate. Same calling-context
         rules as :meth:`save_snapshot`. Returns True on success.
         """
-        fn = self._lib_symbol("penguin_load_snapshot")
+        fn = self._lib_symbol("panda_load_snapshot")
         if fn is None:
             logger.warning(
-                "QEMU library does not expose penguin_load_snapshot; "
+                "QEMU library does not expose panda_load_snapshot; "
                 "snapshot support requires a rebuilt pandare deb")
             return False
         cname = self.ffi.new("char[]", name.encode("utf-8"))
@@ -1291,10 +1346,10 @@ class QemuCompat:
         callbacks. Returns True if the request was successfully scheduled (not
         whether the snapshot itself succeeded — that is logged to QEMU stderr).
         """
-        fn = self._lib_symbol("penguin_schedule_snapshot")
+        fn = self._lib_symbol("panda_schedule_snapshot")
         if fn is None:
             logger.warning(
-                "QEMU library does not expose penguin_schedule_snapshot; "
+                "QEMU library does not expose panda_schedule_snapshot; "
                 "snapshot support requires a rebuilt pandare deb")
             return False
         cname = self.ffi.new("char[]", name.encode("utf-8"))
@@ -1302,12 +1357,44 @@ class QemuCompat:
         return True
 
     def end_analysis(self):
+        if self.pandare2 is not None:
+            self.pandare2.end_analysis()
+            return
         if hasattr(self.lib, "qemu_system_shutdown_request"):
             self.lib.qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT)
         else:
             logger.warning("QEMU library does not expose qemu_system_shutdown_request; end_analysis requested but cannot force shutdown")
 
+    def _run_pandare2(self):
+        p = self.pandare2
+        p.panda_args[self._pd2_prefix:] = self.panda_args[1:]
+        from penguin.common import EMULATION_STOP
+
+        @p.cb_after_machine_init
+        def _machine_up(cpu):
+            if self._after_guest_init_callback is not None:
+                ret = self._after_guest_init_callback(self.ffi.NULL, self.ffi.NULL)
+                if ret:
+                    raise RuntimeError(f"after-guest-init callback failed: {ret}")
+            EMULATION_STOP.machine_up(self.end_analysis)
+            if EMULATION_STOP.requested:
+                logger.info("Stop requested (%s) during startup; shutting down", EMULATION_STOP.reason)
+        try:
+            p.run()
+        finally:
+            if self._pre_shutdown_cb:
+                self._pre_shutdown_cb()
+        if self._pending_exception is not None:
+            exc = self._pending_exception
+            self._pending_exception = None
+            raise exc
+        return 0
+
     def run(self):
+        if self.pandare2 is not None:
+            logger.info("QEMU (pandare2) starting from %s", self.lib_path)
+            logger.debug("QEMU argv: %s", shlex.join(self.panda_args))
+            return self._run_pandare2()
         logger.info("QEMU starting main loop from %s", self.lib_path)
         logger.debug("QEMU argv: %s", shlex.join(self.panda_args))
 

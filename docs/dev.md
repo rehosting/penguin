@@ -51,7 +51,7 @@ python3 -m pytest tests/unit/ pengutils/    # host-side tests in seconds
 python3 -m penguin ...                       # host tooling against live sources
 ```
 
-This can't run emulation (PANDA-QEMU, `/igloo_static`, and the guest tools only
+This can't run emulation (the engine, `/igloo_static`, and the guest tools only
 exist inside the image) — use it for everything that doesn't need a guest boot.
 
 ### Plugin behavior in a running guest — `--dev` (no rebuild)
@@ -91,7 +91,7 @@ silently mounting empty directories.
   busybox/console/guesthopper/vpnguin, kernels, `igloo.ko`, libnvram sources,
   guest-utils): overlay a built fragment at run time, no image rebuild (next
   section).
-- **Not live — needs `--build`** — the qemu fork and the debug-tool closures.
+- **Not live — needs `--build`** — the engine and the debug-tool closures.
   For a local sibling-repo checkout, combine with `--override-input` (see below).
 
 ### Guest binaries in a running guest — `--dev-static` (no rebuild)
@@ -121,12 +121,12 @@ Notes:
   path, or do a real `--build` when adding a tool for keeps.
 - For kernels / the driver: unpack the built tarball so its contents sit under
   `kernels/` inside your fragment dir (mirroring `/igloo_static/kernels/`).
-- Doesn't cover the qemu fork (lives at `/usr/local`, not `/igloo_static`) —
-  use `--override-input penguin-qemu` with a rebuild for that.
+- Doesn't cover the engine (lives at `/usr/local`, not `/igloo_static`) —
+  use `--override-input panda-ng` with a rebuild for that.
 
 ## Dependency development
 
-Penguin's dependencies (the PANDA-QEMU fork, kernels, igloo-driver,
+Penguin's dependencies (the panda-ng engine, kernels, igloo-driver,
 penguin-tools, the firmware-extraction stack, …) are pinned as **Nix flake
 inputs** in `flake.nix`, not downloaded at build time. To prototype a change to
 one of them, point its input at your local checkout for a build:
@@ -135,7 +135,7 @@ one of them, point its input at your local checkout for a build:
 ./penguin --image penguin:dev --build ...   # uses flake.nix as-is
 # or build the image directly against a local sibling-repo checkout:
 nix build .#dockerImage \
-  --override-input penguin-qemu path:/abs/path/to/qemu \
+  --override-input panda-ng path:/abs/path/to/panda-ng \
   --accept-flake-config
 docker load < result
 ```
