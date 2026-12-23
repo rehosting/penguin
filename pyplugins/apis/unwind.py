@@ -12,6 +12,8 @@ Dependencies:
 """
 
 import bisect
+import io
+import struct
 from typing import Optional, List, Dict, Any, Generator, Tuple
 
 # External Libs
@@ -28,7 +30,8 @@ except ImportError:
     HAVE_CAPSTONE = False
 
 from elftools.elf.elffile import ELFFile
-from elftools.dwarf.callframe import FDE
+from elftools.dwarf.callframe import FDE, CallFrameInfo, RegisterRule
+from elftools.dwarf.structs import DWARFStructs
 from penguin import Plugin, plugins
 from wrappers.ptregs_wrap import PtRegsWrapper
 
@@ -54,6 +57,14 @@ PPC_MAP = {"sp_reg": 1, "ra_reg": 65, "fp_reg": 31}
 # x2=SP, x1=RA, x8=FP/s0
 RISCV_MAP = {"sp_reg": 2, "ra_reg": 1, "fp_reg": 8}
 
+# The registers by DWARF number, from 0, where the wrappers don't call them r0, r1, ...
+DWARF_REGS = {
+    "x86_64": ["rax", "rdx", "rcx", "rbx", "rsi", "rdi", "rbp", "rsp"] + [f"r{i}" for i in range(8, 16)],
+    "arm": [f"r{i}" for i in range(13)] + ["sp", "lr"],
+    "arm64": [f"x{i}" for i in range(31)] + ["sp"],
+    "riscv": [f"x{i}" for i in range(32)],
+}
+
 CONFIGS = {
     "x86_64":       ArchInfo("x86_64", 8, "little", X86_64_MAP, CS_ARCH_X86, CS_MODE_64, 5),
     "armel":        ArchInfo("arm",    4, "little", ARM_MAP,    CS_ARCH_ARM, CS_MODE_ARM, 4),
@@ -73,7 +84,8 @@ CONFIGS = {
 class StackUnwinder(Plugin):
     def __init__(self):
         self._elf_cache = {}
-        self._fde_cache = {}
+        self._fde_cache = {}     # path -> its unwind tables, sorted by address
+        self._dwarf_errors = set()
         self._arch_info = None
         self._reverse_sym_cache = {}
         self._md = None
@@ -192,16 +204,19 @@ class StackUnwinder(Plugin):
         current_dwarf_regs = {}
         if dwarf_map:
             current_dwarf_regs[dwarf_map["sp_reg"]] = current_sp
-            # Populate generics
-            for i in range(32):
-                val = regs.get_register(f"r{i}")
+            names = DWARF_REGS.get(arch.name) or [f"r{i}" for i in range(32)]
+            for i, name in enumerate(names):
+                val = regs.get_register(name)
                 if val is not None:
                     current_dwarf_regs[i] = val
+            if arch.name.startswith("ppc"):
+                current_dwarf_regs[dwarf_map["ra_reg"]] = regs.get_register("lr")
 
         raw_mappings = yield from plugins.osi.get_mappings()
         sorted_maps = self._normalize_mappings(raw_mappings)
 
         visited_sps = {current_sp}
+        guessed = False
 
         for depth in range(64):
             # --- Symbol Resolution ---
@@ -228,11 +243,13 @@ class StackUnwinder(Plugin):
             repr_str = f"{current_ip:#x}"
             if sym_name != "unknown":
                 repr_str = f"{module_name}!{sym_name}+{sym_diff:#x}"
+            if guessed:
+                repr_str += " (guessed)"
 
             frames.append({
                 "depth": depth, "ip": current_ip, "sp": current_sp,
                 "module": module_name, "symbol": sym_name, "repr": repr_str,
-                "offset": map_offset,
+                "offset": map_offset, "guessed": guessed,
             })
 
             # --- Next State Determination ---
@@ -257,15 +274,23 @@ class StackUnwinder(Plugin):
             if not next_state and dwarf_map:
                 try:
                     # Pass the dict, get back (ret_addr, new_reg_dict)
-                    dwarf_res = yield from self._unwind_frame_dwarf(current_ip, current_dwarf_regs, mapping, arch)
+                    dwarf_res = yield from self._unwind_frame_dwarf(
+                        current_ip - (1 if depth else 0), current_dwarf_regs, mapping, arch)
+                    # The return address of the outermost frame is 0
+                    if dwarf_res and dwarf_res[0] and not any(
+                            m.exec and m.base <= dwarf_res[0] < m.base + m.size for m in sorted_maps):
+                        dwarf_res = None
                     if dwarf_res:
                         d_ret, d_regs = dwarf_res
                         d_sp = d_regs.get(dwarf_map["sp_reg"], current_sp)
                         d_fp = d_regs.get(dwarf_map["fp_reg"], current_fp)
                         next_state = (d_ret, d_sp, d_fp, d_regs)
                         method = "dwarf"
-                except Exception:
-                    pass
+                except Exception as e:
+                    if module_name not in self._dwarf_errors:
+                        self._dwarf_errors.add(module_name)
+                        self.logger.warning(
+                            f"Could not use the unwind tables of {module_name}: {type(e).__name__}: {e}")
 
             # 2. Frame Pointer
             if not next_state and current_fp and current_fp > 0:
@@ -287,6 +312,8 @@ class StackUnwinder(Plugin):
                     # Heuristic doesn't recover FP or full regs
                     next_state = (h_ret, h_sp, current_fp, {})
                     method = "heuristic"
+                    # This frame, and all the frames found from it
+                    guessed = True
 
             if not next_state:
                 break
@@ -294,7 +321,8 @@ class StackUnwinder(Plugin):
             current_ip, current_sp, current_fp, current_dwarf_regs = next_state
             frames[-1]["method"] = method
 
-            if current_sp in visited_sps and method != "return_address":
+            # The probed function may have nothing on the stack
+            if current_sp in visited_sps and (depth or method not in ("return_address", "dwarf")):
                 self.logger.warning(f"  Loop detected at SP {current_sp:#x}")
                 break
             visited_sps.add(current_sp)
@@ -303,57 +331,106 @@ class StackUnwinder(Plugin):
 
         return frames
 
+    def _get_fdes(self, path: str) -> List[Tuple[int, int, FDE]]:
+        """The unwind tables of a file: (start, end, FDE), sorted by address."""
+        if path not in self._fde_cache:
+            self._fde_cache[path] = []   # also if it can't be read: try only once
+            elf = self._get_elf_for_mapping(path)
+            entries = []
+            if elf and (elf.has_section(".eh_frame") or elf.has_section(".debug_frame")):
+                dwarf = elf.get_dwarf_info(follow_links=False)
+                if dwarf.has_EH_CFI():
+                    entries += dwarf.EH_CFI_entries()
+                if dwarf.has_CFI():
+                    entries += dwarf.CFI_entries()
+            elif elf:
+                entries = self._eh_frame_without_sections(elf)
+            self._fde_cache[path] = sorted(
+                ((e.header.initial_location, e.header.initial_location + e.header.address_range, e)
+                 for e in entries if isinstance(e, FDE)), key=lambda e: e[:2])
+        return self._fde_cache[path]
+
+    @staticmethod
+    def _eh_frame_without_sections(elf: ELFFile) -> List[Any]:
+        """Find .eh_frame through its index, which has a program header."""
+        index = next((s for s in elf.iter_segments() if s['p_type'] == 'PT_GNU_EH_FRAME'), None)
+        if not index:
+            return []
+        data, order = index.data(), '<' if elf.little_endian else '>'
+        # The form that linkers write: a relative pointer to .eh_frame, the
+        # number of functions, and a sorted table of (function, its FDE), both
+        # relative to the index.
+        if len(data) < 12 or data[0] != 1 or data[1] != 0x1b or data[2:4] != b"\x03\x3b":
+            return []
+        start = index['p_vaddr'] + 4 + struct.unpack_from(order + 'i', data, 4)[0]
+        count = struct.unpack_from(order + 'I', data, 8)[0]
+        if not count:
+            return []
+        last = index['p_vaddr'] + max(struct.unpack_from(order + f'{2 * count}i', data, 12)[1::2])
+        for seg in elf.iter_segments():
+            if seg['p_type'] == 'PT_LOAD' and seg['p_vaddr'] <= start < seg['p_vaddr'] + seg['p_filesz']:
+                frames = seg.data()[start - seg['p_vaddr']:]
+                size = last - start + 4 + struct.unpack_from(order + 'I', frames, last - start)[0]
+                return CallFrameInfo(
+                    io.BytesIO(frames[:size]), size, start,
+                    DWARFStructs(elf.little_endian, 32, elf.elfclass // 8), for_eh_frame=True).get_entries()
+        return []
+
+    def _file_offset_to_address(self, path: str, offset: int) -> Optional[int]:
+        for seg in self._get_elf_for_mapping(path).iter_segments():
+            if seg['p_type'] == 'PT_LOAD' and seg['p_flags'] & 1 \
+                    and seg['p_offset'] <= offset < seg['p_offset'] + seg['p_filesz']:
+                return offset - seg['p_offset'] + seg['p_vaddr']
+        return None
+
     def _unwind_frame_dwarf(self, pc, regs_dict, mapping, arch):
-        if not mapping or not mapping.name or mapping.name.startswith("["):
+        """
+        One step with the file's own unwind tables (.eh_frame or .debug_frame).
+        Returns (ret_addr, caller's registers), or None if they don't cover pc.
+        ret_addr is 0 if the tables say that this is the outermost frame.
+        """
+        if not mapping or not mapping.inode or not mapping.name or mapping.name.startswith("["):
             return None
-        elf = self._get_elf_for_mapping(mapping.name)
-        if not elf or not elf.has_dwarf_info():
+        fdes = self._get_fdes(mapping.name)
+        if not fdes:
             return None
-        rel_pc = pc - mapping.base + mapping.offset
-
-        # Optimized lookup (cache)
-        cache_key = f"{mapping.name}_{rel_pc}"
-        fde = self._fde_cache.get(cache_key)
-        if not fde:
-            dwarf = elf.get_dwarf_info()
-            if not dwarf.has_CFI():
-                return None
-            # Still linear, but result is cached.
-            # Ideally use an IntervalTree here for O(log n)
-            for entry in dwarf.CFI_entries():
-                if isinstance(entry, FDE) and entry.header.initial_location <= rel_pc < entry.header.initial_location + entry.header.address_range:
-                    fde = entry
-                    break
-            if fde:
-                self._fde_cache[cache_key] = fde
-
-        if not fde:
+        # The tables have addresses, not file offsets
+        address = self._file_offset_to_address(mapping.name, pc - mapping.base + mapping.offset)
+        if address is None:
+            return None
+        idx = bisect.bisect_right(fdes, address, key=lambda e: e[0])
+        if idx == 0 or address >= fdes[idx - 1][1]:
+            return None
+        row = next((r for r in reversed(fdes[idx - 1][2].get_decoded().table) if r['pc'] <= address), None)
+        if not row or row['cfa'].expr is not None or regs_dict.get(row['cfa'].reg) is None:
             return None
 
-        decoded = fde.get_decoded()
-        rule_row = next((r for r in reversed(decoded) if r.pc <= rel_pc), None)
-        if not rule_row:
-            return None
+        mask = (1 << (arch.ptr_size * 8)) - 1
+        cfa = (regs_dict[row['cfa'].reg] + row['cfa'].offset) & mask
+        new_regs = {**regs_dict, arch.dwarf_map["sp_reg"]: cfa}
+        for reg, rule in row.items():
+            if not isinstance(rule, RegisterRule) or rule.type == RegisterRule.SAME_VALUE:
+                continue
+            value = None
+            if rule.type == RegisterRule.OFFSET:
+                data = yield from plugins.mem.read_bytes((cfa + rule.arg) & mask, arch.ptr_size)
+                if data:
+                    value = int.from_bytes(data, byteorder=arch.endian)
+            elif rule.type == RegisterRule.VAL_OFFSET:
+                value = (cfa + rule.arg) & mask
+            elif rule.type == RegisterRule.REGISTER:
+                value = regs_dict.get(rule.arg)
+            new_regs[reg] = value   # None: not known in the caller
 
-        # Calculate CFA
-        cfa = regs_dict.get(rule_row.cfa.reg, 0) + rule_row.cfa.offset
-        new_regs = regs_dict.copy()
-        new_regs[arch.dwarf_map["sp_reg"]] = cfa
-
-        # Calculate Return Address
-        ret_addr = 0
         ra_reg = arch.dwarf_map["ra_reg"]
-        ra_rule = rule_row.regs.get(ra_reg)
-
-        if not ra_rule:
-            ret_addr = regs_dict.get(ra_reg, 0)
-        elif ra_rule[0] == 'OFFSET':
-            data = yield from plugins.mem.read_bytes(cfa + ra_rule[1], arch.ptr_size)
-            if data:
-                ret_addr = int.from_bytes(data, byteorder=arch.endian)
-
-        if ret_addr == 0:
+        ra_rule = row.get(ra_reg)
+        if ra_rule and ra_rule.type == RegisterRule.UNDEFINED:
+            return 0, new_regs
+        ret_addr = new_regs.get(ra_reg)
+        if not ret_addr:
             return None
+        if arch.name == "arm":
+            ret_addr &= ~1  # Thumb caller
         return ret_addr, new_regs
 
     def _unwind_frame_fp(self, fp, mappings, arch):
