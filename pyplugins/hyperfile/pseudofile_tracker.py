@@ -291,6 +291,7 @@ class PseudofileTracker(Plugin):
 
         self.ENOENT = 2
         self.file_failures = {}
+        self._entry_text = {}  # path -> (repr of its entry, that entry as YAML)
         self.start_time = time.time()
         self.default_answers = {}  # (path, op, cmd or None) -> record
         self._next_defaults_dump = 0.0
@@ -613,11 +614,32 @@ class PseudofileTracker(Plugin):
             )
         )
 
+    def _failures_yaml(self, failures):
+        """
+        What yaml.dump(failures, sort_keys=False) returns, but only entries that
+        changed since the last call are dumped again.
+
+        We write the file for every new failure, with the guest stopped, and
+        dumping all of it each time took most of the CPU time of a boot that
+        tries a few hundred paths. (PyYAML's C dumper is not an option: it
+        formats some unusual names differently, and fails on undecodable ones.)
+        """
+        if not failures:
+            return yaml.dump(failures)
+        parts = []
+        for path, entry in failures.items():
+            state = repr(entry)
+            known = self._entry_text.get(path)
+            if known is None or known[0] != state:
+                known = self._entry_text[path] = (state, yaml.dump({path: entry}, sort_keys=False))
+            parts.append(known[1])
+        return "".join(parts)
+
     def dump_results(self):
         """Flushes the impact-ranked failures telemetry to disk."""
         if not self.outdir:
             return
-        text = yaml.dump(self._render_failures(), sort_keys=False)
+        text = self._failures_yaml(self._render_failures())
         # PyYAML can't emit comments, so annotate the suggest keys post-hoc.
         text = re.sub(
             r"^(\s+suggest:)$",

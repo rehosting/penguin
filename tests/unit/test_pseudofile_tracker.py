@@ -532,3 +532,69 @@ def test_default_answers_file_is_whole_if_a_write_is_cut_short(tmp_path, igloo_k
     with pytest.raises(KeyboardInterrupt):
         lp.plugin.dump_default_answers()
     assert list(_defaults(tmp_path)) == ["/dev/a"]
+
+
+# --- writing only what changed ------------------------------------------------ #
+
+# (path, event kind, caller) in the order a guest might cause them. Names come
+# from the guest, so some are awkward for YAML.
+_AWKWARD_STEPS = [
+    ("/dev/a", "open", ("cat", 1)),
+    ("/proc/sys/net.ipv4", "open", ("sysctl", 2)),
+    ("/dev/a", "open", ("sh", 3)),                       # changed, and moves up
+    ("/dev/a", "ioctl", ("sh", 3)),
+    ("/dev/watchdog", "default", None),
+    ("/dev/" + "x" * 300, "open", ("cat", 1)),           # too long for a simple key
+    ("/dev/a b" * 20, "open", ("cat", 1)),               # folded when a value
+    ("/dev/tab\there", "open", ("tab\t", 4)),
+    ("/dev/cr\r", "open", ("cat", 1)),
+    ("/dev/undecodable\udc80", "open", ("\udc80", 5)),
+    ("/dev/\u6f22: #x", "open", ("- '\"", 6)),
+    ("/dev/watchdog", "ioctl", ("wd", 7)),
+    ("/proc/sys/net.ipv4", "open", ("sysctl", 8)),
+]
+
+
+def _step(plugin, path, kind, caller):
+    if kind == "ioctl":
+        plugin.log_ioctl_failure(path, 0x1234, caller=caller)
+    elif kind == "default":
+        plugin.centralized_log(path, "default_ioctl", event_details={"cmd": 0x80045700})
+    else:
+        plugin.centralized_log(path, "open", caller=caller, intents={"read"})
+
+
+def test_file_is_the_same_as_dumping_everything(tmp_path, igloo_ko_isf):
+    """After every step the file is, byte for byte, one dump of all entries."""
+    p = _load(tmp_path, igloo_ko_isf).plugin
+    header = (tmp_path / FAILURES).read_bytes()
+    assert header.endswith(b"{}\n")
+    header = header[:-len(b"{}\n")]
+    for n, step in enumerate(_AWKWARD_STEPS):
+        _step(p, *step)
+        if n == 7:      # a crash reported later changes entries without a new access
+            (tmp_path / "crashes.yaml").write_text(
+                yaml.safe_dump([{"proc": "cat", "pid": 1, "signal": 11}]))
+            assert b"crashing_callers: 1" not in (tmp_path / FAILURES).read_bytes()
+        p.dump_results()
+        assert (b"crashing_callers: 1" in (tmp_path / FAILURES).read_bytes()) == (n >= 7)
+        whole = yaml.dump(p._render_failures(), sort_keys=False)
+        whole = whole.replace(
+            "suggest:\n", "suggest:  # TODO: heuristic starting point -- verify before relying on it\n")
+        assert (tmp_path / FAILURES).read_bytes() == header + whole.encode(), step
+
+
+def test_a_new_path_does_not_dump_the_others_again(tmp_path, igloo_ko_isf, monkeypatch):
+    p = _load(tmp_path, igloo_ko_isf).plugin
+    module_yaml = type(p).dump_results.__globals__["yaml"]
+    real, dumped = module_yaml.dump, []
+
+    def dump(data, *a, **kw):
+        dumped.append(list(data))
+        return real(data, *a, **kw)
+    monkeypatch.setattr(module_yaml, "dump", dump)
+    for i in range(50):
+        p.centralized_log(f"/dev/d{i}", "open", caller=("cat", 1))
+    assert dumped == [[f"/dev/d{i}"] for i in range(50)]
+    # ...and the file is written at once each time, so a killed run keeps it.
+    assert list(_failures(SimpleNamespace(plugin=p))[1]) == [f"/dev/d{i}" for i in range(50)]
