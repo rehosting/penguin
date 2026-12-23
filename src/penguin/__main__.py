@@ -3,6 +3,7 @@
 import click
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -920,12 +921,22 @@ def shell(ctx):
 
 @cli.command()
 @click.option("--filename", type=str, default=None, help="Documentation file to render. If unset, filenames are printed.")
+@click.option("--section", type=str, default=None,
+              help="Print only the section with this heading or config key, e.g. 'MTD flash devices' or "
+                   "core.mem. Part of a heading is enough. Searches every page unless --filename is given.")
 @verbose_option
 @click.pass_context
-def docs(ctx, filename):
-    """Show documentation"""
+def docs(ctx, filename, section):
+    """Show documentation
+
+    Written to a file or a pipe, pages are plain Markdown.
+    """
     _startup_checks(ctx.obj['VERBOSE'])
     docs_path = "/docs"
+
+    if section is not None:
+        _show_doc_section(docs_path, filename, section)
+        return
 
     if filename:
         fn = filename
@@ -943,8 +954,15 @@ def docs(ctx, filename):
             for name in doc_files:
                 click.echo(f"  {name}")
             click.echo("\nRender one with: penguin docs --filename <page>")
+            click.echo("Print one section of any page with: penguin docs --section <heading or config key>")
             return
 
+    # _render_markdown_file counts the lines itself when it needs them.
+    _render_markdown_file(_doc_page(docs_path, fn))
+
+
+def _doc_page(docs_path, fn):
+    """The path of a documentation page, with or without its .md."""
     if not fn.endswith(".md"):
         fn += ".md"
 
@@ -957,8 +975,84 @@ def docs(ctx, filename):
         # --filename typo.md` looked like success to a script.
         logger.error(f"Documentation file not found: {fn}")
         sys.exit(1)
-    # _render_markdown_file counts the lines itself when it needs them.
-    _render_markdown_file(full_path)
+    return full_path
+
+
+def _doc_sections(text):
+    """(heading, section text) for each heading of a Markdown page. A section
+    runs to the next heading of the same or a higher level."""
+    lines = text.splitlines(keepends=True)
+    heads = []  # (line index, level, title)
+    fence = None
+    for i, line in enumerate(lines):
+        mark = re.match(r" {0,3}(`{3,}|~{3,})", line)
+        if fence:
+            if mark and mark[1].startswith(fence) and not line.strip(" `~\n"):
+                fence = None
+        elif mark:
+            fence = mark[1]
+        elif m := re.match(r"(#{1,6})\s+(.*?)\s*#*\s*$", line):
+            heads.append((i, len(m[1]), m[2]))
+    out = []
+    for n, (start, level, title) in enumerate(heads):
+        end = next((i for i, lv, _ in heads[n + 1:] if lv <= level), len(lines))
+        out.append((title, "".join(lines[start:end])))
+    return out
+
+
+def _find_doc_sections(pages, wanted):
+    """
+    The sections whose heading is ``wanted``, or failing that contains it, as
+    (page, heading, text). schema_doc.md headings start with the config key in
+    backticks; the key alone counts as the whole heading. ``pages`` maps page
+    names to their text.
+    """
+    def norm(title):
+        return " ".join(title.replace("`", "").split()).lower()
+
+    want = norm(wanted)
+    exact, partial = [], []
+    for page, text in pages.items():
+        for title, body in _doc_sections(text):
+            key = re.match(r"`([^`]+)`", title)
+            hit = (page, title, body)
+            if want in (norm(title), norm(key[1]) if key else None):
+                exact.append(hit)
+            elif want in norm(title):
+                partial.append(hit)
+    return exact or partial
+
+
+def _show_doc_section(docs_path, filename, section):
+    """Print the one section that matches, or list the ones that do."""
+    if not section.strip():
+        logger.error("--section needs a heading or a config key")
+        sys.exit(1)
+    if filename:
+        paths = [_doc_page(docs_path, filename)]
+    else:
+        paths = [join(docs_path, p) for p in
+                 sorted(glob.glob("**/*.md", root_dir=docs_path, recursive=True))]
+    pages = {}
+    for path in paths:
+        with open(path) as f:
+            pages[os.path.relpath(path, docs_path)] = f.read()
+    hits = _find_doc_sections(pages, section)
+    if len(hits) == 1:
+        _render_markdown(hits[0][2])
+        return
+    if not hits:
+        logger.error(f"No section matches {section!r} in {filename or 'the documentation'}")
+        if "." in section:
+            logger.error(f"For a config key, try: penguin schema {section}")
+    else:
+        click.echo(f"{len(hits)} sections match {section!r}. Name one of them, "
+                   "with --filename if several pages have it:", err=True)
+        for page, title, _ in hits[:20]:
+            click.echo(f"  {page}: {title}", err=True)
+        if len(hits) > 20:
+            click.echo(f"  ... and {len(hits) - 20} more", err=True)
+    sys.exit(1)
 
 
 def _choose_doc(doc_files):
@@ -989,8 +1083,11 @@ def _choose_doc(doc_files):
 
 
 def _render_markdown_file(path, num_lines=None):
-    """Render a markdown file to the terminal via glow, with a pager for long files."""
-    if not shutil.which("glow"):
+    """Render a markdown file to the terminal via glow, with a pager for long files.
+
+    Anything but a terminal gets the file as it is: glow pads every line to the
+    terminal width, which more than triples the size of schema_doc.md."""
+    if not sys.stdout.isatty() or not shutil.which("glow"):
         with open(path, "r") as f:
             click.echo(f.read())
         return
@@ -999,11 +1096,9 @@ def _render_markdown_file(path, num_lines=None):
             num_lines = len(f.readlines())
     # os.get_terminal_size() returns (columns, lines) -- taking the first
     # field as `rows` compared a line count against the terminal width.
-    rows = None
-    if sys.stdout.isatty():
-        rows = shutil.get_terminal_size(fallback=(80, 24)).lines
+    rows = shutil.get_terminal_size(fallback=(80, 24)).lines
     glow_args = ["glow", path]
-    if rows and num_lines > rows:
+    if num_lines > rows:
         subprocess.run(glow_args + ["--pager"])
     else:
         subprocess.run(glow_args)

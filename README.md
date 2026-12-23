@@ -132,6 +132,14 @@ the `--filename` flag. The `README.md` file contains an overview of the project 
 penguin docs --filename schema_doc.md
 ```
 
+To print only one section, give its heading or a config key. Output to a file or a
+pipe is plain Markdown:
+
+```
+penguin docs --section core.mem
+penguin docs --section "MTD flash devices" > mtd.md
+```
+
 For additional help, you can run any of the `penguin` subcommands with a `--help` flag.
 
 
