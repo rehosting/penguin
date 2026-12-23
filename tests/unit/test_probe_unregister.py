@@ -34,6 +34,7 @@ def probes(request, tmp_path):
     setattr(p, f"_pending_{kind}", queue)
     p.portal = SimpleNamespace(queue_interrupt=lambda name: None)
     p._hooks, p._hook_info = {}, {}
+    p._registering = []  # uprobes only
     p._handle_to_probe_ids = defaultdict(list)
     p._func_to_probe_ids = defaultdict(list)
     p._name_to_probe_ids = defaultdict(list)
