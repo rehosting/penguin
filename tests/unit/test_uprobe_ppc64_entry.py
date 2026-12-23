@@ -81,13 +81,14 @@ def test_other_architectures_are_unchanged(symbols, machine):
 
 
 def test_offset_from_the_static_analysis(symbols):
-    # LibrarySymbols stores the address. It stays the symbol's own.
+    # LibrarySymbols stores the address.
     symbols.files["/lib/a.so"] = elf([("work", CODE_ADDR, 3 << 5)])
     symbols._symbols_cache["/lib/a.so"] = {"work": CODE_ADDR}
+    symbols._stored_paths = {"/lib/a.so"}
     for _ in range(2):
         path, offset = symbols.lookup("/lib/a.so", "work")
         assert symbols.probe_offset(path, "work", offset) == CODE + 8
-    assert symbols._symbols_cache["/lib/a.so"] == {"work": CODE_ADDR}
+        assert offset == CODE
 
 
 def test_same_name_twice(symbols):
@@ -98,12 +99,11 @@ def test_same_name_twice(symbols):
 
 
 @pytest.mark.parametrize("flags", [0, 1])
-@pytest.mark.parametrize("stored", [DATA + 24, DATA_ADDR + 24])
-def test_elfv1_descriptor(symbols, flags, stored):
+def test_elfv1_descriptor(symbols, flags):
     symbols.files["/lib/a.so"] = elf(
         [("work", DATA_ADDR + 24, 0), ("code", CODE_ADDR + 4, 0), ("table", DATA_ADDR, 0, OBJECT)],
         flags=flags, data=(1, 2, 3, CODE_ADDR + 0x40))
-    assert symbols.probe_offset("/lib/a.so", "work", stored) == CODE + 0x40
+    assert symbols.probe_offset("/lib/a.so", "work", DATA + 24) == CODE + 0x40
     assert symbols.probe_offset("/lib/a.so", "code", CODE + 4) == CODE + 4
     assert symbols.probe_offset("/lib/a.so", "table", DATA) == DATA
 

@@ -88,7 +88,10 @@ class Symbols(Plugin):
             self.logger.warning(
                 "Host 'nm' utility not found. Symbol lookup will be slower.")
 
+        # File offsets by name, for each file. For a file in _stored_paths,
+        # still the addresses from the static analysis.
         self._symbols_cache: Optional[Dict[str, Any]] = None
+        self._stored_paths = set()
         self._symbols_loaded = False
         self._ppc64_functions_cache: Dict[str, List[tuple]] = {}
 
@@ -103,9 +106,9 @@ class Symbols(Plugin):
             resolved_path = self._resolve_staticfs_symlink(path)
 
         # 2. Check if already cached
-        db = self._load_symbols_db()
-        if db and resolved_path in db:
-            return db[resolved_path]
+        symbols = self._file_symbols(resolved_path)
+        if symbols is not None:
+            return symbols
 
         # 3. Trigger a dummy lookup to force population
         # We pass a dummy symbol that likely doesn't exist to trigger the full scan logic
@@ -113,8 +116,7 @@ class Symbols(Plugin):
         self.lookup(path, "__FORCE_LOAD_TRIGGER__")
 
         # 4. Return the now-populated cache
-        db = self._load_symbols_db()
-        return db.get(resolved_path, {})
+        return self._file_symbols(resolved_path) or {}
 
     def resolve_offset(self, path: str, offset: int) -> Optional[Tuple[str, int]]:
         """
@@ -278,7 +280,7 @@ class Symbols(Plugin):
 
         # 2. Check JSON/Runtime Database for this very file (Fastest)
         for candidate in dict.fromkeys((resolved_path, path)):
-            offset = self._lookup_in_db(candidate, symbol)
+            offset = self._lookup_in_db(candidate, symbol, self._demangled(symbol))
             if offset is not None:
                 return candidate, offset
 
@@ -325,9 +327,8 @@ class Symbols(Plugin):
 
         demangled_target = self._demangled(symbol)
         results = []
-        for lib_path, lib_symbols in db.items():
-            offset = self._resolve_symbol_in_dict(
-                lib_symbols, symbol, demangled_target)
+        for lib_path in list(db):
+            offset = self._lookup_in_db(lib_path, symbol, demangled_target)
             if offset is not None:
                 results.append((lib_path, offset))
 
@@ -366,11 +367,10 @@ class Symbols(Plugin):
             return offset
 
         demangled_target = self._demangled(symbol)
-        for name, addresses, code in functions:
-            # The static analysis stores addresses, the lookups at run time
-            # file offsets. The address also picks the right one of several
-            # functions with the same name.
-            if offset in addresses and self._resolve_symbol_in_dict(
+        for name, symbol_offset, code in functions:
+            # The offset also picks the right one of several functions with
+            # the same name.
+            if offset == symbol_offset and self._resolve_symbol_in_dict(
                     {name: 0}, symbol, demangled_target) is not None:
                 return code
         return offset
@@ -379,11 +379,11 @@ class Symbols(Plugin):
     # Internal Logic
     # -------------------------------------------------------------------------
 
-    def _ppc64_functions(self, path: str) -> List[Tuple[str, Tuple[int, Optional[int]], Optional[int]]]:
+    def _ppc64_functions(self, path: str) -> List[Tuple[str, int, Optional[int]]]:
         """
         For a PowerPC64 file, each function whose code to probe is not at its
-        symbol: its name, its symbol's address and file offset, and the file
-        offset of the code. Empty for a file of any other architecture.
+        symbol: its name, and the file offsets of its symbol and of the code.
+        Empty for a file of any other architecture.
         """
         path = self._resolve_staticfs_symlink(path)
         if path not in self._ppc64_functions_cache:
@@ -401,7 +401,7 @@ class Symbols(Plugin):
         return self._ppc64_functions_cache[path]
 
     @staticmethod
-    def _read_ppc64_functions(f) -> List[Tuple[str, Tuple[int, Optional[int]], Optional[int]]]:
+    def _read_ppc64_functions(f) -> List[Tuple[str, int, Optional[int]]]:
         # Other architectures use st_other for something else.
         ident = f.read(20)
         order = {1: '<', 2: '>'}.get(ident[5] if len(ident) == 20 else None)
@@ -426,8 +426,7 @@ class Symbols(Plugin):
             for sym in table.iter_symbols():
                 if sym['st_info']['type'] not in ('STT_FUNC', 'STT_GNU_IFUNC') or sym['st_shndx'] == 'SHN_UNDEF':
                     continue
-                vaddr = sym['st_value']
-                offset, executable = locate(vaddr)
+                offset, executable = locate(sym['st_value'])
                 if elfv2:
                     local = sym['st_other']['local']
                     # 2 to 6: the distance is 4 to 64 bytes. 0 and 1: there is
@@ -442,7 +441,7 @@ class Symbols(Plugin):
                         code = None
                 else:
                     continue
-                functions.append((sym.name, (vaddr, offset), code))
+                functions.append((sym.name, offset, code))
         return functions
 
     def _load_symbols_db(self) -> Dict[str, Any]:
@@ -458,11 +457,45 @@ class Symbols(Plugin):
                     import ujson as json
                     data = json.load(f)
                     self._symbols_cache = data.get("symbols", {})
+                    self._stored_paths = set(self._symbols_cache)
                 self.logger.info(
                     f"Loaded symbols DB from {self.libsymbols_path}")
             except Exception as e:
                 self.logger.warning(f"Failed to load symbols DB: {e}")
         return self._symbols_cache
+
+    def _file_symbols(self, path: str) -> Optional[Dict[str, int]]:
+        """
+        The file offset of each known symbol in exactly ``path``, or None if
+        the file is not in the database. Read the database's numbers only
+        through this: the static analysis stores addresses, which in some
+        files (from lld, for example) are not the file offsets.
+        """
+        db = self._load_symbols_db() or {}
+        if path in self._stored_paths:
+            # Convert once: from here on the entry is like one made at run time.
+            self._stored_paths.discard(path)
+            db[path] = self._addresses_to_offsets(path, db[path])
+        return db.get(path)
+
+    def _addresses_to_offsets(self, path: str, addresses: Dict[str, int]) -> Dict[str, int]:
+        try:
+            f = plugins.static_fs.open(path)
+            if not f:
+                # Not in the guest, so there is nothing to probe either.
+                return addresses
+            with f:
+                segments = [
+                    {'vaddr': seg['p_vaddr'], 'memsz': seg['p_memsz'], 'offset': seg['p_offset']}
+                    for seg in ELFFile(f).iter_segments() if seg['p_type'] == 'PT_LOAD']
+        except Exception as e:
+            self.logger.warning(
+                f"Could not read the load addresses of {path}: {e}. "
+                "Not using the symbols that the static analysis found in it.")
+            return {}
+        offsets = {name: self._vaddr_to_file_offset_optimized(segments, address)
+                   for name, address in addresses.items()}
+        return {name: offset for name, offset in offsets.items() if offset is not None}
 
     def _update_cache(self, path: str, new_symbols: Dict[str, int]):
         """Adds newly discovered symbols for a path to the runtime cache."""
@@ -472,6 +505,7 @@ class Symbols(Plugin):
                 self.logger.debug(
                     f"[Cache] Updating cache for {path} with {len(new_symbols)} symbols")
             db[path] = new_symbols
+            self._stored_paths.discard(path)
 
     @staticmethod
     def _demangled(symbol: str) -> Optional[str]:
@@ -482,12 +516,14 @@ class Symbols(Plugin):
                 pass
         return None
 
-    def _lookup_in_db(self, path: str, symbol: str) -> Optional[int]:
-        """Offset of ``symbol`` in the database entry for exactly ``path``."""
-        symbols = (self._load_symbols_db() or {}).get(path)
-        if not symbols:
+    def _lookup_in_db(self, path: str, symbol: str, demangled_target: Optional[str]) -> Optional[int]:
+        """File offset of ``symbol`` in the database entry for exactly ``path``."""
+        # Look for the name first: most files don't have it, and need no reading.
+        stored = (self._load_symbols_db() or {}).get(path) or {}
+        if self._resolve_symbol_in_dict(stored, symbol, demangled_target) is None:
             return None
-        return self._resolve_symbol_in_dict(symbols, symbol, self._demangled(symbol))
+        return self._resolve_symbol_in_dict(
+            self._file_symbols(path), symbol, demangled_target)
 
     def _distinct_files(self, matches: List[Tuple[str, int]]) -> List[Tuple[str, int]]:
         """Drop matches that are another name (symlink) of an earlier one."""
@@ -526,8 +562,7 @@ class Symbols(Plugin):
         demangled_target = self._demangled(symbol)
         matches = []
         for lib_path in names:
-            offset = self._resolve_symbol_in_dict(
-                db[lib_path], symbol, demangled_target)
+            offset = self._lookup_in_db(lib_path, symbol, demangled_target)
             if offset is not None:
                 matches.append((lib_path, offset))
 
