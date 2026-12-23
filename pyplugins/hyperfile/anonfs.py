@@ -34,11 +34,18 @@ class AnonFS(Plugin):
         # We use igloo_dev_ops as our generic VFS struct transporter
         ops_type = kffi.ffi.get_type("igloo_dev_ops")
 
+        # Leverage BaseFile's native overridden detection
+        is_overridden = getattr(vfs_file, "_is_overridden", lambda x: False)
+        methods = {name: getattr(vfs_file, name) for name in method_names if is_overridden(name)}
+        # On a 64-bit kernel, ioctl() from a 32-bit program goes to compat_ioctl.
+        # Without one of its own, the model's ioctl answers (as in devfs and procfs).
+        if self.panda.bits == 64 and "ioctl" in methods:
+            methods.setdefault("compat_ioctl", methods["ioctl"])
+
         init_data = {}
         for name in method_names:
-            # Leverage BaseFile's native overridden detection
-            if getattr(vfs_file, "_is_overridden", lambda x: False)(name):
-                fn = getattr(vfs_file, name)
+            if name in methods:
+                fn = methods[name]
                 op_signature = None
                 if ops_type and name in ops_type.members:
                     member_type = ops_type.members[name].type_info

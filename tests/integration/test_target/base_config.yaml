@@ -103,6 +103,7 @@ patches:
   - ./patches/tests/sysctl_test.yaml
   - ./patches/tests/mtd_test.yaml
   - ./patches/tests/anonfs.yaml
+  - ./patches/tests/anonfs_compat_ioctl.yaml
   - ./patches/tests/pseudofiles_comprehensive.yaml
   - ./patches/tests/pseudofile_ext_ops.yaml
   - ./patches/tests/signal_interception.yaml
