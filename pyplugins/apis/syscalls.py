@@ -1445,6 +1445,13 @@ class Syscalls(Plugin):
 
         return decorator
 
+    def placement(self, handle: Callable) -> str:
+        """
+        "placed" once the hook of a handle returned by :meth:`syscall` is in the
+        guest, else "pending". A name that no system call has is placed too.
+        """
+        return "placed" if self._handle_to_hook_ptr.get(handle) else "pending"
+
     def _queue_unregister(self, hook_ptr: int):
         """Helper to queue unregister command"""
         self._pending_hooks.append(('unregister', hook_ptr))

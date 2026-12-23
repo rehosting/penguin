@@ -74,12 +74,28 @@ class HookLogger(Plugin):
                 "action": data.get('raw_action', '?'),
                 "logfile": data.get('logfile', None)
             }
-            if 'target_desc' in data:
-                info['target'] = data['target_desc']
+            if (target := data.get('target_desc') or data.get('name')):
+                info['target'] = target
             if 'filters' in data:
                 info['filters'] = data['filters']
+            info.update(self._placement(data['handles']))
             hook_list.append(info)
         return hook_list
+
+    @staticmethod
+    def _placement(handles):
+        """Whether a hook's probes are in the guest yet (``state``), and for
+        uprobes at which file offsets."""
+        states, offsets = set(), []
+        for kind, handle in handles:
+            if kind == 'uprobe':
+                placed = uprobes.placement(handle)
+                states.add(placed["state"])
+                offsets += placed["offsets"]
+            else:
+                states.add(syscalls.placement(handle))
+        state = next((s for s in ("failed", "pending") if s in states), "placed" if states else "pending")
+        return {"state": state, **({"offsets": offsets} if offsets else {})}
 
     def disable_hook(self, hook_id):
         if hook_id not in self.hooks_by_id:
