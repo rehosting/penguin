@@ -1599,8 +1599,9 @@ Origin tag. Set 'default' for a synthesized stub (it reports its hits into pseud
 
 |||
 |-|-|
-|__Type__|string|
+|__Type__|string or list of integer|
 
+A string is written as UTF-8, so a byte above 0x7f needs the other form: a list of byte values.
 
 ###### `pseudofiles.<string>.ioctl.<model=write_data>.val` Value to return from ioctl()
 

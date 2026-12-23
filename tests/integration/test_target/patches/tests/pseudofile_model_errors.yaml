@@ -31,6 +31,8 @@ pseudofiles:
   /dev/merr_struct:
     ioctl:
       0x1234: {model: write_data, data: "\x01\x80\xff\x02", val: 0}
+      # The same bytes as a list, which the guest gets as they are.
+      0x1235: {model: write_data, data: [0x01, 0x80, 0xff, 0x02], val: 0}
   # Two classes in one file share its module-level state.
   /dev/merr_set: {plugin: "model_errors_test:Setter"}
   /dev/merr_get: {plugin: "model_errors_test:Getter"}
@@ -85,7 +87,10 @@ static_files:
       buf = array.array("B", [0xAA] * 16)
       fd = os.open("/dev/merr_struct", os.O_RDONLY)
       fcntl.ioctl(fd, 0x1234, buf, True)
+      whole = array.array("B", [0xAA] * 6)
+      fcntl.ioctl(fd, 0x1235, whole, True)
       os.close(fd)
+      check("bytes given as a list", whole.tolist(), [0x01, 0x80, 0xff, 0x02, 0xAA, 0xAA])
       check("bytes after the ioctl's struct", buf.tolist()[4:], [0xAA] * 12)
 
       fd = os.open("/dev/merr_set", os.O_WRONLY)

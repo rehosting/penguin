@@ -992,7 +992,17 @@ IoctlCommand = _union(
                 "shape of an ioctl that fills a struct), then return 'val'."
             ),
             fields=(
-                ("data", str, Field(title="Bytes to write to *arg")),
+                (
+                    "data",
+                    Union[str, list[Annotated[int, Field(ge=0, le=255)]]],
+                    Field(
+                        title="Bytes to write to *arg",
+                        description=(
+                            "A string is written as UTF-8, so a byte above 0x7f needs the "
+                            "other form: a list of byte values."
+                        ),
+                    ),
+                ),
                 ("val", int, Field(0, title="Value to return from ioctl()")),
             ),
         ),

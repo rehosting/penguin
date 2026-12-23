@@ -81,6 +81,13 @@ def test_write_data_arg_skips_null_pointer(env):
     assert rv == 0 and writes == []  # NULL arg -> nothing written
 
 
+@pytest.mark.parametrize("data, written", [("A\x01", b"A\x01"), ([0xaa, 0, 0xff], b"\xaa\x00\xff")])
+def test_write_data_handler_takes_text_or_byte_values(env, data, written):
+    mod, _ = env
+    disp = mod.IoctlDispatcher(ioctl_handlers={5: mod.IoctlWriteData(data, 7)})
+    assert _ioctl(env, disp, cmd=5, arg=0x3000) == (7, [(0x3000, written)])
+
+
 def test_dispatcher_exact_match(env):
     mod, _ = env
     disp = mod.IoctlDispatcher(ioctl_handlers={5: mod.IoctlReturnConst(99)})

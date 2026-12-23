@@ -13,6 +13,7 @@ These cover the schema reshape work:
 Everything here runs without a rootfs, kernel, or container.
 """
 
+import logging
 import os
 import tarfile
 import tempfile
@@ -22,7 +23,7 @@ from pathlib import Path
 import pytest
 
 import penguin.penguin_config as pc
-from penguin import arch_registry
+from penguin import arch_registry, common
 from penguin.penguin_config import structure
 from penguin.penguin_config import gen_docs, templating
 from penguin.penguin_config.errors import format_validation_error
@@ -1038,6 +1039,24 @@ def test_ioctl_write_data_validates_in_command_map():
                                          "data": "\x01\x00\x00\x00", "val": 0}}}})
     h = m["pseudofiles"]["/dev/a"]["ioctl"][4660]
     assert h["data"] == "\x01\x00\x00\x00" and h["val"] == 0
+
+
+def test_ioctl_write_data_takes_byte_values():
+    def data(v):
+        m = _pf({"/dev/a": {"ioctl": {1: {"model": "write_data", "data": v}}}})
+        return m["pseudofiles"]["/dev/a"]["ioctl"][1]["data"]
+    assert data([0xaa, 0]) == [0xaa, 0]
+    with pytest.raises(Exception):
+        data([256])
+
+
+@pytest.mark.parametrize("later", [[3, 4], "\x03\x04"])
+def test_patch_replaces_write_data_byte_values(later):
+    """Other lists are appended to, which would write past the guest's struct."""
+    layers = [structure.Patch(pseudofiles={"/dev/a": {"ioctl": {1: {"model": "write_data", "data": d}}}})
+              for d in ([1, 2], later)]
+    merged = common.patch_config(logging.getLogger("test"), *layers, "patch.yaml")
+    assert merged.model_dump()["pseudofiles"]["/dev/a"]["ioctl"][1]["data"] == later
 
 
 def test_ioctl_unhandled_validates_wildcard():
