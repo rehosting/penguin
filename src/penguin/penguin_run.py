@@ -98,12 +98,23 @@ def timing_cmdline_args(archend: str) -> str:
     the guest's clocksource watchdog can decide mid-run that the TSC is
     unstable and switch clocksource, which makes ``local_clock()`` jump
     backwards. Marking the TSC unstable from boot avoids that switch.
+
+    32-bit MIPS keeps its own clocksource, the CP0 counter. The scheduler's clock is
+    that 32-bit counter too, extended by a kernel timer every 13.4 s; it wraps
+    after 26.8 s. With ``clocksource=jiffies`` the kernel's time stands still
+    for every tick the guest misses, so on a slow host that timer came too
+    late and the scheduler's clock fell back by 26.8 s. Until it caught up, a
+    process that never sleeps was not preempted. 64-bit MIPS has the same
+    fault, but the vDSO of the 4.10 kernel gives 64-bit programs a wrong
+    CLOCK_MONOTONIC with that clocksource, so sleeps never end.
     """
-    args = " clocksource=jiffies nohz_full nohz=off no_timer_check"  # Improve determinism?
     try:
         canonical = arch_registry.spec(archend).canonical
     except KeyError:
         canonical = None
+    args = " nohz_full nohz=off no_timer_check"  # Improve determinism?
+    if canonical not in ("mipsel", "mipseb"):
+        args = " clocksource=jiffies" + args
     if canonical == "x86_64":
         args += " tsc=unstable"
     return args
