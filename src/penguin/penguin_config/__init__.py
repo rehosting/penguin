@@ -586,6 +586,12 @@ def _patch_hint(option, base_value, patch_rel, config_name, proj_dir):
     return hint
 
 
+def _short(value, limit=200):
+    """repr of a config value, cut off if it is long (a model's buffer)."""
+    text = repr(value)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
 def _warn_base_override(path, proj_dir, prov, option, base_value, new_value, patch_name):
     """
     Warn that a patch replaces a value written in the main config file. A
@@ -614,8 +620,8 @@ def _warn_base_override(path, proj_dir, prov, option, base_value, new_value, pat
     _warned_overrides.add(key)
     config_name = os.path.basename(path)
     logger.warning(
-        f"{option}: {config_name} sets {base_plain!r}, but patch {patch_rel} "
-        f"overrides it with {new_plain!r}. Patches are applied on top of "
+        f"{option}: {config_name} sets {_short(base_plain)}, but patch {patch_rel} "
+        f"overrides it with {_short(new_plain)}. Patches are applied on top of "
         f"{config_name}, so the value in {config_name} has no effect. "
         + _patch_hint(option, base_plain, patch_rel, config_name, proj_dir)
         + f" `penguin validate {proj_dir} --explain {option}` lists every "

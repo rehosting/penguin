@@ -95,6 +95,39 @@ def test_core_arch_warning_points_at_refresh(tmp_path, warnings):
     assert "penguin refresh" in msg and "base.yaml.new" in msg
 
 
+def _pseudofile_project(tmp_path, model, layers):
+    """config.yaml models /dev/adc with ``model``; each patch file in
+    ``layers`` models it too."""
+    patches = {rel: {"pseudofiles": {"/dev/adc": m}} for rel, m in layers.items()}
+    return _project(tmp_path, {"pseudofiles": {"/dev/adc": model}},
+                    {"static_patches/base.yaml": BASE, **patches})
+
+
+def test_patch_replacing_a_whole_model_warns(tmp_path, warnings):
+    # The two read models have different fields, so the patch's model replaces
+    # config.yaml's instead of merging into it.
+    proj = _pseudofile_project(
+        tmp_path, {"read": {"model": "cycle", "val": "AB" * 500}},
+        {"patches/adc.yaml": {"read": {"model": "zero"}}})
+    assert _load(proj)["pseudofiles"]["/dev/adc"]["read"]["model"] == "zero"
+    (msg,) = warnings
+    assert msg.startswith("pseudofiles./dev/adc.read: config.yaml sets {'model': 'cycle'")
+    assert "patches/adc.yaml" in msg and "{'model': 'zero'}" in msg
+    assert "--explain pseudofiles./dev/adc.read" in msg
+    assert len(msg) < 1000
+
+
+def test_model_replaced_twice_warns_once(tmp_path, warnings):
+    # The second patch replaces the first one's model, not config.yaml's.
+    proj = _pseudofile_project(
+        tmp_path, {"read": {"model": "cycle", "val": "AB"}},
+        {"patches/a.yaml": {"read": {"model": "zero"}},
+         "patches/b.yaml": {"read": {"model": "empty"}}})
+    assert _load(proj)["pseudofiles"]["/dev/adc"]["read"]["model"] == "empty"
+    (msg,) = warnings
+    assert "patches/a.yaml" in msg
+
+
 def test_same_value_does_not_warn(tmp_path, warnings):
     proj = _project(tmp_path, {"core": {"arch": "armel"}},
                     {"static_patches/base.yaml": BASE})

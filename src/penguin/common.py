@@ -139,8 +139,8 @@ def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None
     replace), so callers can explain where a value came from.
 
     ``on_base_override(path, base_value, new_value, patch_name)``, if given, is
-    called when the patch replaces a scalar that the base config itself set
-    with a different value.
+    called when the patch replaces a value that the base config itself set
+    with a different one: a scalar, or a whole pseudofile model.
     """
     # Initialize origin map if it wasn't passed in
     if origin_map is None:
@@ -204,6 +204,12 @@ def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None
             # /dev/gpio, /dev/nvram and friends as read:zero), which is the
             # normal shape of a delta-only config.
             if type(base) is not type(new):
+                replaced = [p for p in origin_map if p.startswith(f"{config_option}.")]
+                if on_base_override is not None \
+                        and any(origin_map[p] == "base_config" for p in replaced):
+                    on_base_override(config_option, base, new, patch_name)
+                for p in replaced:
+                    del origin_map[p]
                 _note(config_option, patch_name, new, "replace")
                 _record_origins(new, config_option, patch_name)
                 return new
