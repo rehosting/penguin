@@ -128,6 +128,15 @@ def test_integer_widths(hl):
     assert drive(hl._format_value("%lu", hl.ptr_mask)) == str(hl.ptr_mask)
 
 
+def test_a_string_can_not_look_like_another_call(hl):
+    hl.register_uprobe("/bin/a", "check", "print %s, %d", logfile="log")
+    Mem.strings = {0x100: 'x", 7)\na:check("admin', 0x200: "caf\u00e9 \\n\x1b[2J\u2028"}
+    drive(hl.up.handler(Regs((0x100, 1)), is_enter=True, tgid_pid=1))
+    drive(hl.up.handler(Regs((0x200, 2)), is_enter=True, tgid_pid=1))
+    assert hl.log() == [r'a:check("x\", 7)\na:check(\"admin", 1)',
+                        'a:check("caf\u00e9 ' + r'\\n\x1b[2J\u2028", 2)']
+
+
 def test_nested_calls_with_missing_returns(hl):
     # The kernel reports the returns of at most 64 nested calls, so the ones
     # below that have an entry and no return.

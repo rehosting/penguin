@@ -54,6 +54,9 @@ entry but the memory read at exit. Append `:out` to defer it:
 - `%s:out` — capture the `char *` at entry, read the string at exit.
 - `%x64:out` — capture the pointer at entry, read 64 bits at exit.
 
+Strings are printed as in C: a quote, a backslash or a character that can't be
+printed is escaped (`\"`, `\\`, `\n`, `\x1b`), so one call is always one line.
+
 The string is read up to its NUL, so it can run past the bytes that the call
 wrote.
 

@@ -428,7 +428,7 @@ class HookLogger(Plugin):
             if fmt == '%proc':
                 try:
                     pname = yield from osi.get_proc_name()
-                    out.append(pname)
+                    out.append(self._escape(pname))
                 except Exception:
                     out.append("?")
             else:
@@ -480,6 +480,16 @@ class HookLogger(Plugin):
         else:
             self.logger.info(msg)
 
+    @staticmethod
+    def _escape(text):
+        """Text from the guest on one line, as in a C string. Otherwise a string
+        with a newline or a quote could look like the end of its own line and
+        the calls after it."""
+        return "".join("\\" + c if c in '"\\' else
+                       c if c.isprintable() else
+                       c.encode("unicode_escape").decode()
+                       for c in str(text))
+
     def _to_signed(self, val, bits=None):
         bits = bits or self.arch_bits
         if val & (1 << (bits - 1)):
@@ -516,13 +526,13 @@ class HookLogger(Plugin):
             val = self._to_signed(val & 0xffffffff, 32)
             try:
                 name = yield from osi.get_fd_name(val)
-                return f"{val}({name or '?'})"
+                return f"{val}({self._escape(name) if name else '?'})"
             except Exception:
                 return f"{val}(?)"
 
         if fmt == '%s':
             try:
-                return f'"{yield from mem.read_str(val)}"'
+                return f'"{self._escape((yield from mem.read_str(val)))}"'
             except Exception:
                 return f"<bad-str:{val:x}>"
 
