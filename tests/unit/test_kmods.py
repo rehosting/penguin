@@ -7,7 +7,10 @@ logic they lean on — name extraction, allow/deny classification, and the
 modules.log writer — is plain host logic and is what we drive here.
 """
 import logging
+import struct
 from pathlib import Path
+
+import pytest
 
 from penguin.testing import load_pyplugin
 
@@ -199,3 +202,102 @@ def test_repeated_blocked_load_warns(tmp_path):
     finally:
         lp.plugin.logger.removeHandler(handler)
     assert len(records) == 1 and "faked 10 times" in records[0].getMessage()
+
+
+# --- modprobe: the arguments don't say which module this is -------------------
+
+
+def _module(name, bits=32, order="<", modinfo=True):
+    """A minimal module file with its name in .modinfo or in struct module."""
+    cls, word, header = (2, "Q", 64) if bits == 64 else (1, "I", 52)
+    names = b"\0.shstrtab\0.modinfo\0.gnu.linkonce.this_module\0"
+    info = b"license=GPL\0" + (b"name=" + name.encode() + b"\0" if modinfo else b"")
+    this = b"\0" * (24 if bits == 64 else 12) + name.encode().ljust(56, b"\0")
+    body, sections = b"", [(0, 0, 0)]
+    for label, data in ((b".shstrtab", names), (b".modinfo", info),
+                        (b".gnu.linkonce.this_module", this)):
+        sections.append((names.index(label), header + len(body), len(data)))
+        body += data
+    table = b""
+    for label, offset, length in sections:
+        if bits == 64:
+            table += struct.pack(order + "IIQQQQIIQQ", label, 1, 0, 0, offset, length, 0, 0, 1, 0)
+        else:
+            table += struct.pack(order + "10I", label, 1, 0, 0, offset, length, 0, 0, 1, 0)
+    ident = bytes([0x7f, *b"ELF", cls, 2 if order == ">" else 1, 1]).ljust(16, b"\0")
+    head = ident + struct.pack(order + f"HHI{word}{word}{word}IHHHHHH", 1, 0, 1, 0, 0, header + len(body),
+                               0, header, 0, 0, len(table) // 4, 4, 1)
+    return head + body + table
+
+
+class _Mem:
+    def __init__(self, image=b""):
+        self.image = image
+
+    def read_bytes(self, addr, size, required=False):
+        yield from ()
+        data = self.image[addr - 0x1000:addr - 0x1000 + size]
+        return data if len(data) == size else None
+
+
+def _modprobe(tmp_path, args, image=b"", **conf):
+    lp = load_pyplugin(str(KMODS), outdir=tmp_path, args={"denylist": ["evil_mod"], **conf},
+                       doubles={"osi": _OSI(args=args), "mem": _Mem(image)})
+    sc = _Sys()
+    lp.dispatch_syscall("init_module", None, None, sc, 0x1000, len(image), 0, on_return=False)
+    return sc
+
+
+@pytest.mark.parametrize("args", [
+    ["modprobe", "evil_mod"], ["/sbin/modprobe", "-q", "--", "evil-mod"],
+    ["busybox", "modprobe", "-d", "/other", "evil_mod", "param=1"]])
+def test_modprobe_of_a_denied_module_is_blocked(tmp_path, args):
+    sc = _modprobe(tmp_path, args, denied_result="EPERM")
+    assert sc.skip_syscall is True and sc.retval == -1
+    assert [r[1:] for r in _kmods_rows(tmp_path)] == [["denied", "-1", "1"]]
+
+
+@pytest.mark.parametrize("bits,order", [(32, "<"), (32, ">"), (64, "<"), (64, ">")])
+@pytest.mark.parametrize("modinfo", [True, False])
+def test_modprobe_dependency_is_known_by_its_own_name(tmp_path, bits, order, modinfo):
+    sc = _modprobe(tmp_path, ["modprobe", "harmless"], _module("evil_mod", bits, order, modinfo))
+    assert sc.skip_syscall is True
+    assert _kmods_rows(tmp_path) == [["evil_mod", "denied", "0", "1"]]
+
+
+def test_modprobe_loads_what_a_denied_module_depends_on(tmp_path):
+    sc = _modprobe(tmp_path, ["modprobe", "evil_mod"], _module("harmless"))
+    assert sc.skip_syscall is False
+    assert _kmods_rows(tmp_path) == [["harmless", "allowed", "", "1"]]
+
+
+@pytest.mark.parametrize("args,name", [
+    (["modprobe", "other"], "other"), (["modprobe"], ""), (["modprobe", "-C"], "")])
+def test_modprobe_of_an_unlisted_module_still_loads(tmp_path, args, name):
+    sc = _modprobe(tmp_path, args)
+    assert sc.skip_syscall is False
+    assert _kmods_rows(tmp_path) == [[name, "allowed", "", "1"]]
+
+
+def test_a_damaged_image_falls_back_to_the_argument(tmp_path):
+    good = _module("other")
+    for i, image in enumerate((b"\x7fELF", good[:-30], good[:32] + b"\xff" * 20 + good[52:],
+                               b"\x7fELF" + b"\xff" * 200)):
+        out = tmp_path / str(i)
+        out.mkdir()
+        assert _modprobe(out, ["modprobe", "evil_mod"], image).skip_syscall is True
+
+
+def test_finit_module_without_a_file_name_uses_the_arguments(tmp_path):
+    osi = _OSI(args=["insmod", "/lib/evil.ko"])
+    lp = load_pyplugin(str(KMODS), outdir=tmp_path, args={"denylist": ["evil"]}, doubles={"osi": osi})
+    assert _finit(lp, osi, None).skip_syscall is True
+    osi._args = ["modprobe", "other"]
+    assert _finit(lp, osi, None).skip_syscall is False
+    assert _kmods_rows(tmp_path) == [["/lib/evil.ko", "denied", "0", "1"], ["other", "allowed", "", "1"]]
+
+
+def test_dash_and_underscore_are_the_same(tmp_path):
+    lp = load_pyplugin(str(KMODS), outdir=tmp_path,
+                       args={"allowlist": ["nf-nat"], "denylist": ["my_mod"]})
+    assert lp.plugin.is_denied("/lib/my-mod.ko") and lp.plugin.is_allowed("/lib/nf_nat.ko")
