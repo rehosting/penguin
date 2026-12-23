@@ -83,6 +83,7 @@ patches:
   - ./patches/tests/live_image.yaml
   - ./patches/tests/syscalls_logger.yaml
   - ./patches/tests/syscall_strfilter.yaml
+  - ./patches/tests/copy_buf_guest.yaml
   - ./patches/tests/lifeguard.yaml
   - ./patches/tests/lifeguard_pgkill.yaml
   - ./patches/tests/nvram.yaml

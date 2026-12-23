@@ -411,8 +411,9 @@ class Portal(Plugin):
     # Requests the guest answered with WOULDBLOCK, all callers.
     wouldblock_refusals = 0
 
-    # Set in __init__; a default for instances built without it (unit tests).
+    # Set in __init__; defaults for instances built without it (unit tests).
     _op_write_last = None
+    _op_copy_buf_guest = None
 
     def __init__(self) -> None:
         """
@@ -457,6 +458,7 @@ class Portal(Plugin):
             self._op_write_last = hop.HYPER_OP_WRITE_LAST
         except (AttributeError, KeyError):
             self._op_write_last = None  # older driver
+        self._op_copy_buf_guest = hop.HYPER_OP_COPY_BUF_GUEST
         # HYPER_RESP_WOULDBLOCK: the guest did not run an op because the call
         # came from a probe handler (kprobe, kretprobe, ...), where the op
         # could sleep. A driver that has it in its ISF also accepts
@@ -793,9 +795,13 @@ class Portal(Plugin):
         **Returns:** None
         """
         cpu, cpu_memregion = cpum
-        if size > self.regions_size and not (data is None and op == self._op_write_last):
-            # (A WRITE_LAST with no data hands over the bounce buffer, whose
-            # payload can be larger than a region; see _claim_bounce.)
+        # Two ops have a size that is not the length of the data in the region:
+        # COPY_BUF_GUEST allocates that much and gets the rest of the data in
+        # later writes, and a WRITE_LAST with no data hands over the bounce
+        # buffer (see _claim_bounce).
+        whole = op == self._op_copy_buf_guest or (
+            data is None and op == self._op_write_last)
+        if size > self.regions_size and not whole:
             self.logger.error(
                 f"Size {size} exceeds chunk size {self.regions_size}")
             size = self.regions_size
