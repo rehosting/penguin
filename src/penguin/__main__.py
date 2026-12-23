@@ -254,6 +254,24 @@ def _ensure_parent_dir(path):
         os.makedirs(parent, exist_ok=True)
 
 
+def _add_vendor_kernel(vendor_kernel, rootfs, output):
+    """Keep the kernel the user named, or the one next to the root filesystem.
+    Only a named one that cannot be used is an error."""
+    from penguin import vendor_kernel as vk
+    source = vendor_kernel or vk.find_next_to(rootfs)
+    if source is None:
+        return
+    try:
+        index = vk.add_to_project(source, output)
+    except vk.VendorKernelError as e:
+        if vendor_kernel:
+            logger.error(f"{e}. The project at {output} was made without it.")
+            sys.exit(1)
+        logger.warning(e)
+        return
+    logger.info(f"Kept the vendor kernel from {source}: {vk.describe(index)}")
+
+
 def _startup_checks(verbose):
     """Performs hash checks and logging that should only run during execution, not help."""
     if verbose:
@@ -410,6 +428,11 @@ def _do_package(project_dir, output_path, with_snapshots=()):
     core = config.get("core", {})
     _add_file(core.get("fs"))
     _add_file(core.get("kernel"))
+
+    # Nothing in the config names the vendor kernel.
+    from penguin.vendor_kernel import KERNEL_DIR
+    if os.path.isdir(os.path.join(project_dir_abs, KERNEL_DIR)):
+        _add_file(KERNEL_DIR)
 
     static_files = config.get("static_files", {})
     if isinstance(static_files, dict):
@@ -638,9 +661,16 @@ def cli(ctx, verbose, wrapper_help):
 @click.option("--arch", type=str, default=None,
               help="Guest architecture to use instead of detecting it (e.g. armel, mipsel, aarch64). "
                    "Recorded as core.arch in config.yaml.")
+@click.option("--vendor-kernel", type=str, default=None,
+              help="Kernel that came with the firmware, to keep in the project for analyses. "
+                   "It is never booted. An archive from 'fw2tar --kernel', or a file to look for a kernel in. "
+                   "Default: <name>.kernel.tar.gz next to <name>.rootfs.tar.gz, if both are from the same firmware.")
+@click.option("--no-vendor-kernel", is_flag=True, default=False,
+              help="Do not use a kernel archive that is next to the root filesystem")
 @verbose_option
 @click.pass_context
-def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable, disable, arch):
+def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable, disable, arch,
+         vendor_kernel, no_vendor_kernel):
     """
     Create project from firmware root filesystem archive.
 
@@ -668,6 +698,12 @@ def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable
                 param_hint="--arch",
             )
         arch = arch_registry.normalize_arch(arch)
+
+    if vendor_kernel is not None:
+        if no_vendor_kernel:
+            raise click.UsageError("--vendor-kernel and --no-vendor-kernel exclude each other")
+        if not os.path.isfile(vendor_kernel):
+            raise ValueError(f"Vendor kernel file not found: {vendor_kernel}")
 
     if "/host_" in rootfs or (output and output.startswith("/host_")):
         logger.info(
@@ -722,6 +758,9 @@ def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable
             f"Failed to generate config for {rootfs}. See {output}/result for details."
         )
         exit(1)
+
+    if not no_vendor_kernel:
+        _add_vendor_kernel(vendor_kernel, rootfs, output)
 
 
 @cli.command()
