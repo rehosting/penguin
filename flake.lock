@@ -419,16 +419,16 @@
     "vhost-device": {
       "flake": false,
       "locked": {
-        "lastModified": 1721731830,
-        "narHash": "sha256-78ApeHdPSLA46JP9xg6LUvTTpJmpn5LjdcsrZmX9Lgk=",
+        "lastModified": 1797498870,
+        "narHash": "sha256-uui25PAESDg1rYyBe5BK6isxWCoZ+U9IUefAg/7G3/8=",
         "owner": "rust-vmm",
         "repo": "vhost-device",
-        "rev": "1e6667fbba428f3bfc6c3980596dd03e4894b068",
+        "rev": "11301ebd7b98e3b73d4bef070afb91db39a84d1b",
         "type": "github"
       },
       "original": {
         "owner": "rust-vmm",
-        "ref": "vhost-device-vsock-v0.2.0",
+        "ref": "vhost-device-vsock-v0.4.0",
         "repo": "vhost-device",
         "type": "github"
       }

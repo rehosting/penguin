@@ -186,7 +186,7 @@
   # vhost-device: the host-side vsock device backend penguin runs alongside qemu
   # (Dockerfile rust_builder builds --bin vhost-device-vsock, static).
   inputs.vhost-device = {
-    url = "github:rust-vmm/vhost-device/vhost-device-vsock-v0.2.0";
+    url = "github:rust-vmm/vhost-device/vhost-device-vsock-v0.4.0";
     flake = false;
   };
   # fw2tar (already nixified): penguin co-locates the firmware-extraction stack

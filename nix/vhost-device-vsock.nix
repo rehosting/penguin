@@ -9,7 +9,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "vhost-device-vsock";
-  version = "0.2.0";
+  version = "0.4.0";
   inherit src;
 
   cargoLock = {
@@ -17,12 +17,11 @@ rustPlatform.buildRustPackage {
   };
 
   patches = [
-    # Upstream e0863e0 (rust-vmm/vhost-device#838), first released in 0.3.0:
-    # guest data was corrupted when it wrapped around a connection's buffer.
-    ./patches/vhost-device-vsock-txbuf-wrap.patch
-    # From rust-vmm/vhost-device#1007 (not merged): the helper panicked when the
-    # host side closed before the guest answered the connect.
+    # Both cover host clients that leave early, and are parts of
+    # rust-vmm/vhost-device#1007 (not merged). Drop them with a release that
+    # has it.
     ./patches/vhost-device-vsock-early-close.patch
+    ./patches/vhost-device-vsock-handshake-cleanup.patch
   ];
 
   # Workspace repo -- build only the vsock backend binary.
