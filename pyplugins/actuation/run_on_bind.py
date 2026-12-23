@@ -30,15 +30,18 @@ Arguments
 
     Supports three formats:
 
-    1. Single string (runs in guest mode by default):
+    1. Single string (runs in guest mode by default)::
+
         commands: python3 example.py
 
-    2. List of strings (runs in guest mode by default):
+    2. List of strings (runs in guest mode by default)::
+
         commands:
             - python3 analyze.py
             - python3 report.py
 
-    3. Structured format with explicit mode specification:
+    3. Structured format with explicit mode specification::
+
         commands:
             - mode: host
               run:
@@ -67,7 +70,8 @@ Arguments
     reaches the service. Guest commands run inside the guest and talk to the guest port
     directly, so they are left verbatim.
 
-        Example:
+    Example::
+
             commands:
                 - mode: host
                   run:
@@ -78,7 +82,8 @@ Arguments
     formatted as `guest_ip:guest_port`. Either component may be `*` to match anything.
     If omitted, any bind event passing the protocol/port filters may trigger.
 
-        Example:
+    Example::
+
             endpoints:
                 - "0.0.0.0:80"
                 - "*:8080"

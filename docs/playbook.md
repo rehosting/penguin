@@ -119,7 +119,7 @@ In this file, you'll see keys of device paths with a list of interactions that
 were modeled on that device. You'll see details for `read`s, `write`s, and `ioctl`s.
 
 Each of these three behaviors can be modeled in various ways. By default, the `default`
-model is used. The [docs/schema_doc.md](docs/schema_doc.md) contains auto-generated 
+model is used. The [docs/schema_doc.md](schema_doc.md) contains auto-generated 
 documentation for these fields which will always be the most up to date. However, the
 following descriptions may be of value.
 
