@@ -505,6 +505,7 @@ class RunOnBind(Plugin):
                 cmd_list,
                 capture_output=True,
                 text=True,
+                errors="replace",  # output need not be text
                 check=False,
                 cwd=cwd,
                 env=env,
@@ -569,8 +570,10 @@ class RunOnBind(Plugin):
         try:
             result = subprocess.run(
                 full_cmd,
+                stdin=subprocess.DEVNULL,  # the run's own input is not for the guest
                 capture_output=True,
                 text=True,
+                errors="replace",  # output need not be text
                 check=False,
                 timeout=self.timeout,
             )
