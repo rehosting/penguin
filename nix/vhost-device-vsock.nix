@@ -34,6 +34,13 @@ rustPlatform.buildRustPackage {
 
   # Only this crate's own tests run (buildAndTestSubdir).
   doCheck = true;
+  # These two connect to VMADDR_CID_LOCAL, which needs the vsock_loopback module
+  # in the build host's kernel. CI runners do not load it. They cover forwarding
+  # to a host vsock (--forward-cid), which penguin does not use.
+  checkFlags = [
+    "--skip=thread_backend::tests::test_vsock_thread_backend_vsock"
+    "--skip=vhu_vsock_thread::tests::test_vsock_thread_vsock_backend"
+  ];
 
   meta = {
     description = "vhost-user vsock device backend";
