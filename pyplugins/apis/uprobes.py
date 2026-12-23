@@ -493,18 +493,17 @@ class Uprobes(Plugin):
         """
         probe_ids = []
 
-        # 1. Try by handle (wrapper)
-        if target in self._handle_to_probe_ids:
-            probe_ids.extend(self._handle_to_probe_ids[target])
+        # 1. A handle (wrapper, maybe bound to its plugin): only its own probes,
+        # not the others placed on the same function.
+        if hasattr(target, '_original_func'):
+            handle = getattr(target, '__func__', target)
+            probe_ids.extend(self._handle_to_probe_ids.get(handle, ()))
 
         # 2. Try by original function
-        func = getattr(target, '_original_func', target)
-        if func in self._func_to_probe_ids:
-            for pid in self._func_to_probe_ids[func]:
-                if pid not in probe_ids:
-                    probe_ids.append(pid)
+        elif target in self._func_to_probe_ids:
+            probe_ids.extend(self._func_to_probe_ids[target])
         # Check if target is a bound method, if so, check its __func__
-        if hasattr(target, '__func__') and target.__func__ in self._func_to_probe_ids:
+        elif hasattr(target, '__func__') and target.__func__ in self._func_to_probe_ids:
             for pid in self._func_to_probe_ids[target.__func__]:
                 if pid not in probe_ids:
                     probe_ids.append(pid)
