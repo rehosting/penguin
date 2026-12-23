@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>One click, everything it caused</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #f6f6f5; --card: #ffffff; --ink: #191919; --soft: #5c5c5c; --line: #dededc; --wash: #f0f0ee;
+  --cause: #257de0; --file: #f47230; --kernel: #00b894; --track: #c9c9c6;
+  --add: #e2f4e4; --del: #fbe6e6; --pick: #e6f0fc; --warn: #7a5200; --warnbg: #fdf1d6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #111111; --card: #191919; --ink: #efefef; --soft: #a6a6a6; --line: #333333; --wash: #232323;
+    --cause: #338ced; --file: #e76624; --kernel: #00a888; --track: #4c4c4c;
+    --add: #17361c; --del: #431f20; --pick: #1c2e44; --warn: #f0c56a; --warnbg: #3a2d10;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+main { max-width: 1280px; margin: 0 auto; padding: 32px 24px 80px; }
+h1 { font-size: 30px; line-height: 1.2; margin: 0 0 8px; }
+h2 { font-size: 19px; margin: 40px 0 4px; }
+h3 { font-size: 13px; margin: 18px 0 4px; }
+p { margin: 0 0 10px; max-width: 80ch; }
+.soft { color: var(--soft); }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.88em; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+:focus-visible { outline: 2px solid var(--cause); outline-offset: 1px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 22px 0 18px; align-items: center; }
+.tabs button { padding: 8px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+.tabs button[aria-pressed=true] { border-color: var(--cause); box-shadow: inset 0 0 0 1px var(--cause); font-weight: 600; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+.path { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px 0; margin: 12px 0 0; padding: 0; list-style: none; }
+.path li { display: flex; min-width: 0; }
+.hop { width: 26px; flex: none; position: relative; }
+.hop.none { width: 0; }
+.hop:not(.none)::before { content: ""; position: absolute; left: 2px; right: 5px; top: 22px; border-top: 2px solid var(--soft); }
+.hop.guess::before { border-top-style: dashed; }
+.hop:not(.none)::after { content: ""; position: absolute; right: 2px; top: 18px; border: 5px solid transparent; border-left-color: var(--soft); border-right: 0; }
+.step { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; background: var(--card); overflow-wrap: anywhere; font-size: 14px; }
+button.step:hover, button.step.on { background: var(--pick); }
+.step .when { color: var(--soft); font-size: 12.5px; }
+.step .line { margin-top: 3px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin: 16px 0 0; }
+.tile b { display: block; font-size: 25px; line-height: 1.25; font-weight: 600; }
+.tile span { color: var(--soft); font-size: 13.5px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--soft); margin: 8px 0 10px; align-items: center; }
+.legend i { display: inline-block; margin-right: 7px; vertical-align: middle; }
+.k-bar { width: 22px; height: 8px; border-radius: 3px; background: var(--cause); }
+.k-track { width: 22px; height: 2px; background: var(--track); }
+.k-file, .m-file { width: 9px; height: 9px; background: var(--file); }
+.k-kern, .m-kern { width: 9px; height: 9px; background: var(--kernel); transform: rotate(45deg); }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) 390px; gap: 16px; align-items: start; }
+.tree { padding: 8px 0; overflow: hidden; }
+.axis, .row { display: grid; grid-template-columns: minmax(200px, 42%) minmax(0, 1fr); align-items: center; }
+.axis { font-size: 12px; color: var(--soft); height: 22px; }
+.axis div, .lane { position: relative; height: 100%; margin-right: 26px; }
+.axis span.tick { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.row { height: 26px; cursor: pointer; }
+.row:hover { background: var(--wash); }
+.row.on { background: var(--pick); }
+.name { display: flex; align-items: center; gap: 6px; padding-right: 12px; font-size: 13px; min-width: 0; }
+.name .who { flex: none; }
+.name .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fold { flex: none; font-size: 11.5px; color: var(--soft); border: 1px solid var(--line); border-radius: 9px; padding: 0 6px; background: var(--card); }
+button.fold:hover { border-color: var(--cause); color: var(--ink); }
+.lane i { position: absolute; }
+.lane .track { left: 0; right: 0; top: 12px; height: 2px; background: var(--track); }
+.lane .bar { top: 8px; height: 10px; border-radius: 3px; background: var(--cause); min-width: 3px; }
+.lane .grid { top: 0; bottom: 0; width: 1px; background: var(--line); }
+.lane .m-file, .lane .m-kern { top: 8px; margin-left: -5px; width: 10px; height: 10px; box-shadow: 0 0 0 2px var(--card); }
+.detail { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; font-size: 14px; }
+.detail h2 { margin: 0 0 6px; font-size: 16px; overflow-wrap: anywhere; }
+ul.plain { margin: 0; padding: 0; list-style: none; }
+.plain li { overflow-wrap: anywhere; padding: 2px 0; }
+.badge { flex: none; display: inline-block; font-size: 11.5px; line-height: 17px; font-weight: 400; border-radius: 4px; padding: 0 6px; background: var(--wash); }
+.badge.guess { color: var(--warn); background: var(--warnbg); }
+.diff { margin: 6px 0 0; border: 1px solid var(--line); border-radius: 6px; overflow: auto; max-height: 340px; background: var(--card); }
+.diff div { white-space: pre; padding: 0 10px; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; width: max-content; min-width: 100%; tab-size: 4; }
+.diff .a { background: var(--add); } .diff .d { background: var(--del); } .diff .s { color: var(--soft); }
+details { border-top: 1px solid var(--line); padding: 8px 0; }
+summary { cursor: pointer; overflow-wrap: anywhere; }
+table { border-collapse: collapse; font-size: 14px; margin-top: 6px; }
+td, th { text-align: left; padding: 3px 28px 3px 0; border-bottom: 1px solid var(--line); font-weight: 400; }
+th { color: var(--soft); font-size: 13px; } td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+.scroll { overflow-x: auto; }
+@media (max-width: 1000px) { .split { grid-template-columns: minmax(0, 1fr); } .detail { position: static; max-height: none; } }
+@media (max-width: 700px) { main { padding: 20px 14px 60px; } .name .role { display: none; } .path { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+<h1>One click, everything it caused</h1>
+<p>A router&rsquo;s firmware ran in an emulator, and its settings page got one request: the kind a browser sends
+when you press &ldquo;Save &amp; Apply&rdquo;. Below is everything inside the router that we could trace to that one
+click: programs, files, messages and kernel changes.</p>
+<p class="soft">The emulator is Penguin, a tool for running a device&rsquo;s firmware without the device. It records
+every system call (every request a program makes to the kernel) from underneath. So this needed no source code, no
+debug build and no tracing program inside the router. The firmware is OpenWrt 24.10, as anyone can download it. On the
+real router you would only see the page&rsquo;s answer.</p>
+<div class="tabs" id="tabs" role="group" aria-label="What was clicked"><span class="soft">The click:</span></div>
+<div id="view"></div>
+<noscript>This page needs JavaScript. It loads nothing from the network.</noscript>
+</main>
+<script>
+"use strict";
+const DATA = /*DATA*/null;
+// Text from the firmware only ever becomes text nodes, never markup.
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k === "style") Object.assign(e.style, v);
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids.flat(9)) if (c !== null && c !== undefined && c !== false) e.append(c);
+  return e;
+}
+const mono = s => el("code", {}, s);
+const num = n => n.toLocaleString("en");
+const secs = t => t < 1 ? Math.round(t * 1000) + " ms" : t.toFixed(t < 10 ? 2 : 1) + " s";
+const count = (n, one, many) => num(n) + " " + (n === 1 ? one : many || one + "s");
+const join = a => a.length < 2 ? a.join("") : a.slice(0, -1).join(", ") + " and " + a[a.length - 1];
+const uniq = a => [...new Set(a)];
+const LIB = /^\/(usr\/)?lib\/.*\.so|^\/etc\/ld-musl|^\/proc\/(self|\d+)\b/;
+const SCRATCH = /^\/var\/run\/rpcd\//;
+// What the long-running programs are for.
+const ROLE = {uhttpd: "the web server", rpcd: "carries out what the settings page asks for", ubusd: "passes messages between programs",
+  procd: "starts and reloads services", netifd: "manages the network interfaces", logd: "keeps the system log",
+  dnsmasq: "DNS and DHCP server", odhcpd: "IPv6 address server"};
+
+let S, P, picked, open;
+
+const changedBy = p => S.files.filter(f => f.by.includes(p.pid));
+function label(p) {
+  if (!p.born) return p.name;
+  if (!p.argv.length) return p.name + " (a copy of its parent)";     // forked, ran no program of its own
+  const a = p.argv[p.argv.length - 1];
+  if (a[0] === "ubus" && a[1] === "call" && a.length === 5) {        // the part of the message that tells calls apart
+    try { const m = JSON.parse(a[4]); return a.slice(0, 4).join(" ") + " … " + (m.name || m.data.package); } catch (e) { /* cut */ }
+  }
+  return p.title;
+}
+const kernelText = k => k.text + (k.error ? ` (the kernel refused: error ${k.error})` : "");
+
+const asked = p => p.messages.filter(m => m.kind === "invoke" && m.text !== "session access");
+// What a process did, in a few plain lines.
+function facts(p) {
+  const out = [];
+  if (p.why.kind === "request") out.push(`Receives the request: ${S.method} ${S.path}`);
+  const files = changedBy(p).map(f => f.path).filter(f => !SCRATCH.test(f) && !f.startsWith("/proc/"));
+  if (files.length) out.push("Changes " + join(files));
+  const calls = asked(p);
+  const asks = uniq(calls.filter(m => m.text !== "service event").map(m => m.text));
+  if (asks.length) out.push(`Sends ${asks.length > 1 ? "messages" : "the message"} ${join(asks.slice(0, 3).map(a => `“${a}”`))}`);
+  const event = calls.find(m => m.text === "service event");
+  if (event && event.args.data) out.push(`Announces that the ${event.args.data.package} configuration changed`);
+  if (p.rules) {
+    const add = p.rules.diff.filter(d => d[0] === "+"), del = p.rules.diff.filter(d => d[0] === "-");
+    out.push(`Loads the firewall into the kernel. New since the last load: ${count(add.length, "rule")}` + (del.length ? `; gone: ${del.length}` : ""));
+    if (add.length) out.push(mono(add[0][1].trim()));
+  } else if (p.kernel.length) out.push("Kernel: " + kernelText(p.kernel[0]));
+  const kids = S.procs.filter(q => q.up === p.pid && q.born);
+  if (kids.length && out.length < 2) out.push(p.name === "procd" ? `Reloads every service that asked to be told: ${count(kids.length, "job")}, one after another`
+    : `Starts ${count(kids.length, "process", "processes")}`);
+  const src = p.why.kind === "message" && P.get(p.why.src);
+  if (!out.length && src && asked(src).length) out.push(`Answers the message “${asked(src)[0].text}”`);
+  return out;
+}
+function why(p) {
+  const w = p.why, src = P.get(w.src), from = src ? `${src.name} (process ${src.pid})` : "another process";
+  if (w.kind === "request") return "It read the web request from the network.";
+  if (w.kind === "message") return `It read a message written by ${from}` + (w.via ? ", passed on by ubusd, OpenWrt’s message bus." : ".");
+  if (w.kind === "signal") return `${from} sent it a signal.`;
+  if (w.kind === "ended") return `Its child ${from} finished.`;
+  return `${from} started it.` + (w.proven ? "" : ` That is recorded. Why ${src ? src.name : "it"} did so at that moment is inferred.`);
+}
+function evidence(p) {
+  const w = p.why;
+  if (w.proven) return null;
+  const r = w.rule, src = P.get(w.src);
+  return el("p", {class: "soft"}, r
+    ? ["The evidence: at boot, a service asked ", src.name, " to run exactly this command when the ", mono(r.package),
+       " configuration changes", r.delay ? `, after waiting ${secs(r.delay / 1000)}` : "", `. That change was announced ${secs(w.t - r.asked)} before this process started. `,
+       "The waiting happens on a timer inside the program, which no system call shows."]
+    : `The evidence: ${src.name} did this ${secs(Number(w.note))} after its last related work, and did nothing like it while the router was idle.`);
+}
+function diffView(lines) {
+  return el("div", {class: "diff", tabindex: "0"}, lines.map(([k, t]) =>
+    el("div", {class: k === "+" ? "a" : k === "-" ? "d" : k === "@" ? "s" : ""}, k === "" ? t : k === "@" ? t || "…" : k + " " + t)));
+}
+function fileView(f, shown) {
+  const by = uniq(f.by.map(pid => P.get(pid)).filter(Boolean).map(p => p.name));
+  return el("details", {open: shown}, el("summary", {}, mono(f.path), el("span", {class: "soft"},
+      (f.new ? " created" : f.gone ? " deleted" : " changed") + (by.length ? " by " + join(by) : ""))),
+    f.settings.length ? [diffView(f.settings),
+      el("p", {class: "soft", style: {margin: "6px 0"}}, "Only the settings that differ. The router also rewrote the whole file, which changed comments, quotes and spacing."),
+      el("details", {}, el("summary", {class: "soft"}, "Every changed line"), diffView(f.diff))]
+      : f.diff.length ? diffView(f.diff) : el("p", {class: "soft"}, "Empty file."));
+}
+const list = items => el("ul", {class: "plain"}, items.map(i => el("li", {}, i)));
+const section = (title, items) => items.length ? [el("h3", {}, title), list(items)] : null;
+
+function detail(p) {
+  const changed = changedBy(p).filter(f => !f.path.startsWith("/proc/")), done = new Set(changed.map(f => f.path));
+  const wrote = p.files.filter(f => f.how.some(h => h !== "read") && !done.has(f.path));
+  const read = p.files.filter(f => f.how.length === 1 && f.how[0] === "read");
+  const own = read.filter(f => !LIB.test(f.path)), libs = read.length - own.length;
+  const kids = S.procs.filter(q => q.up === p.pid);
+  return el("aside", {class: "card detail", "aria-live": "polite"},
+    el("h2", {}, label(p)),
+    el("p", {class: "soft"}, `Process ${p.pid}` + (p.born ? `. Ran for ${secs(Math.max(0, p.end - p.start))}, starting ${secs(p.start)} after the click`
+      + (p.exit === null ? "." : `; exit code ${p.exit}.`) : (ROLE[p.name] ? ", " + ROLE[p.name] : "") + ". Already running before the click.")),
+    el("h3", {}, "Why it is here ", el("span", {class: "badge" + (p.why.proven ? "" : " guess")}, p.why.proven ? "recorded" : "partly inferred")),
+    el("p", {}, why(p)), evidence(p),
+    section("Kernel changes", p.kernel.map(k => [el("span", {class: "soft"}, secs(k.t) + "  "), kernelText(k)])),
+    p.rules ? [el("h3", {}, "Firewall rules, compared with the previous load"), diffView(p.rules.diff)] : null,
+    changed.length ? [el("h3", {}, "Files it changed"), changed.map(f => fileView(f, changed.length === 1))] : null,
+    section("Messages it sent", p.messages.filter(m => m.args).map(m =>
+      [el("span", {class: "soft"}, secs(m.t) + "  "), mono(m.text + " " + JSON.stringify(m.args))])),
+    section("Signals it sent", p.kills.map(k => `signal ${k.signal} to ${k.name} (process ${k.pid})`)),
+    section("Log lines it wrote", p.syslog.map(m => m.text)),
+    p.reply ? [el("h3", {}, "Its reply to the browser"), diffView(p.reply.split(/\r?\n/).slice(0, 60).map(l => ["", l]))] : null,
+    section("Also wrote or removed", wrote.map(f => [mono(f.path), el("span", {class: "soft"}, " " + f.how.filter(h => h !== "read").join(", "))])),
+    read.length ? el("details", {open: own.length > 0 && own.length <= 6}, el("summary", {}, "Read " + join([own.length && count(own.length, "file"), libs && count(libs, "library", "libraries")].filter(Boolean))),
+      list(own.map(f => mono(f.path)))) : null,
+    kids.length ? el("details", {}, el("summary", {}, `Led to ${count(kids.length, "process", "processes")}`), list(kids.map(k =>
+      el("button", {onclick: () => pick(k.pid)}, mono(label(k)))))) : null,
+    p.argv.length > 1 ? section("Programs it ran, in order", p.argv.map(a => mono(a.join(" ")))) : null,
+    el("p", {class: "soft", style: {marginTop: "14px"}}, `${count(p.calls, "system call")} because of the click` +
+      (p.all > p.calls ? `; ${num(p.all - p.calls)} more in this period were its normal work.` : ".")));
+}
+
+function pick(pid) {
+  picked = pid;
+  for (let q = P.get(pid); q && q.up !== null; q = P.get(q.up)) if (!q.big) open.add(q.up);
+  drawTree();
+}
+function ticks(end) {
+  const step = [0.1, 0.2, 0.5, 1, 2, 5, 10].find(s => end / s <= 8) || 10, out = [];
+  for (let t = 0; t <= end; t += step) out.push(+t.toFixed(3));
+  return out;
+}
+function drawTree() {
+  const end = S.end, pc = t => 100 * Math.max(0, Math.min(1, t / end)) + "%", grid = ticks(end), rows = [], hidden = new Set();
+  const bar = (a, b) => el("i", {class: "bar", style: {left: pc(a), width: 100 * Math.max(0, Math.min(b, end) - Math.max(a, 0)) / end + "%"}});
+  for (const p of S.procs) {
+    if (hidden.has(p.up) || !p.big && !open.has(p.up)) { hidden.add(p.pid); continue; }
+    const small = S.procs.filter(q => q.up === p.pid && !q.big).length, active = p.active.filter(a => a[0] <= end);
+    const files = changedBy(p).some(f => !f.path.startsWith("/proc/")), done = p.born ? p.end : active.length ? active[active.length - 1][1] : 0;
+    rows.push(el("div", {class: "row" + (p.pid === picked ? " on" : ""), role: "button", tabindex: "0", title: label(p), "data-pid": p.pid,
+        onclick: () => pick(p.pid),
+        onkeydown: e => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); pick(p.pid); } }},
+      el("div", {class: "name", style: {paddingLeft: 12 + Math.min(p.depth, 8) * 14 + "px"}},
+        el("span", {class: p.born ? "t" : "who"}, label(p)),
+        !p.born && ROLE[p.name] ? el("span", {class: "t role soft"}, ROLE[p.name]) : null,
+        p.why.proven ? null : el("span", {class: "badge guess"}, "inferred"),
+        small ? el("button", {class: "fold", "aria-expanded": String(open.has(p.pid)), title: "Short helper processes that changed nothing",
+          onclick: e => { e.stopPropagation(); open.has(p.pid) ? open.delete(p.pid) : open.add(p.pid); drawTree(); }},
+          (open.has(p.pid) ? "−" : "+") + small) : null),
+      el("div", {class: "lane"}, grid.map(t => el("i", {class: "grid", style: {left: pc(t)}})),
+        p.born ? bar(p.start, p.end) : [el("i", {class: "track"}), active.map(a => bar(a[0], a[1]))],
+        files ? el("i", {class: "m-file", style: {left: pc(done)}}) : null,
+        p.kernel.length ? el("i", {class: "m-kern", style: {left: pc(p.kernel[0].t)}}) : null)));
+  }
+  const focus = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.pid : null;
+  const box = document.getElementById("tree"), y = window.scrollY;
+  box.replaceChildren(el("div", {class: "card tree"},
+    el("div", {class: "axis"}, el("span", {style: {paddingLeft: "12px"}}, "Process"),
+      el("div", {}, grid.map(t => el("span", {class: "tick", style: {left: pc(t)}}, t === 0 ? "click" : t + " s")))), rows),
+    detail(P.get(picked)));
+  window.scrollTo(0, y);
+  if (focus) { const f = box.querySelector(`.row[data-pid="${Number(focus)}"]`); if (f) f.focus({preventScroll: true}); }
+  document.querySelectorAll("button.step").forEach(b => b.classList.toggle("on", Number(b.dataset.pid) === picked));
+}
+
+// The process that made the change a person would look for.
+function target() {
+  const has = f => S.procs.find(f);
+  return has(p => p.rules) || has(p => p.kernel.some(k => k.kind === "sysctl") && changedBy(p).length)
+    || has(p => changedBy(p).some(f => f.path.startsWith("/etc/"))) || has(p => p.why.via) || S.procs[S.procs.length - 1];
+}
+function request() {
+  try {
+    return JSON.parse(S.body).map(c => `${c.params[1]} ${c.params[2]} ${JSON.stringify(c.params[3].values || c.params[3])}`).join("\n");
+  } catch (e) { return S.body || ""; }
+}
+
+function show(id) {
+  S = DATA.scenarios.find(s => s.id === id);
+  P = new Map(S.procs.map(p => [p.pid, p]));
+  open = new Set();
+  const born = S.procs.filter(p => p.born), last = Math.max(0, ...born.map(p => p.end));
+  S.end = 1.04 * Math.min(S.seconds, Math.max(last, ...S.procs.flatMap(p => p.kernel.map(k => k.t)), 0.2));
+  document.querySelectorAll("#tabs button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.id === id)));
+  const goal = target(), path = [];
+  for (let p = goal; p; p = P.get(p.up)) path.unshift(p);
+  picked = goal.pid;
+  const services = uniq(born.filter(p => p.argv[0] && /^\/etc\/init\.d\//.test(p.argv[0][0]) && p.argv[0][1] === "reload")
+    .map(p => p.argv[0][0].split("/").pop()));
+  const kernel = S.procs.filter(p => p.kernel.length);
+  const files = S.files.filter(f => !SCRATCH.test(f.path) && !f.path.startsWith("/proc/")), scratch = S.files.filter(f => SCRATCH.test(f.path));
+  const names = uniq([...S.background, ...DATA.control.background].map(b => b[0]));
+  const calls = (s, n) => (s.background.find(b => b[0] === n) || [0, 0])[1];
+  const step = (hop, tag, attrs, ...kids) => el("li", {}, el("div", {class: "hop" + hop}), el(tag, {class: "step", ...attrs}, kids));
+  const nothing = !files.length && !kernel.length;
+  document.getElementById("view").replaceChildren(...[
+    el("h2", {style: {marginTop: 0}}, "The short version"),
+    el("ol", {class: "path"},
+      step(" none", "div", {}, el("b", {}, "The click"), el("span", {class: "when"}, "the browser sends one request"),
+        el("span", {class: "line mono", style: {whiteSpace: "pre-wrap"}}, request().slice(0, 260))),
+      path.map(p => step(p.why.proven ? "" : " guess", "button", {"data-pid": p.pid, onclick: () => pick(p.pid)},
+        el("b", {}, label(p)),
+        el("span", {class: "when"}, (ROLE[p.name] && !p.born ? ROLE[p.name] + ", " : "") + "after " + secs(Math.max(0, p.born ? p.start : p.why.t))),
+        p.why.proven ? null : el("span", {class: "badge guess"}, "link partly inferred"),
+        facts(p).slice(0, 3).map(f => el("span", {class: "line"}, f)))),
+      nothing ? step("", "div", {}, el("b", {}, "Nothing changed"), el("span", {class: "when"}, `the browser gets “${S.status}”`),
+        el("span", {class: "line"}, "No file or kernel setting is different afterwards.")) : null),
+    el("div", {class: "tiles"}, [
+      [S.started, (S.started === 1 ? "process" : "processes") + " started" + (last ? `; ${S.started === 1 ? "it" : "the last one"} ended ${secs(last)} after the click` : "")],
+      services.length ? [services.length, (services.length === 1 ? "service" : "services") + " reloaded: " + join(services)] : null,
+      [files.length, (files.length === 1 ? "file" : "files") + " changed" + (scratch.length ? `, not counting ${scratch.length} scratch files` : "")],
+      [DATA.control.started, `processes started in ${Math.round(DATA.control.seconds)} s when nobody clicked, for comparison`],
+    ].filter(Boolean).map(([n, t]) => el("div", {class: "card tile"}, el("b", {}, num(n)), el("span", {}, t)))),
+    el("h2", {}, "Every process, over time"),
+    el("p", {class: "soft"}, "An indented row was started by, or got a message or signal from, the row it is indented under. Select a row to see what that process read, wrote and sent."),
+    el("div", {class: "legend"},
+      el("span", {}, el("i", {class: "k-bar"}), "working because of the click"), el("span", {}, el("i", {class: "k-track"}), "was running before it"),
+      el("span", {}, el("i", {class: "k-file"}), "changed a file"), el("span", {}, el("i", {class: "k-kern"}), "changed the kernel"),
+      el("span", {}, el("span", {class: "fold"}, "+12"), " short helpers that changed nothing; select to show them"),
+      el("span", {}, el("span", {class: "badge guess"}, "inferred"), " link not fully recorded, see below")),
+    el("div", {class: "split", id: "tree"}),
+    el("h2", {}, "What is different afterwards"),
+    nothing ? el("p", {}, "Nothing: no file and no kernel setting changed.") : el("div", {class: "card"},
+      kernel.length ? [el("h3", {style: {marginTop: 0}}, "In the kernel"), list(kernel.map(p => [
+        p.rules ? ["The firewall rules, loaded by ", el("button", {onclick: () => pick(p.pid)}, mono(label(p))), ". Compared with the previous load:", diffView(p.rules.diff),
+          S.readBack && S.readBack.length ? [el("p", {style: {margin: "10px 0 0"}}, "To check, we asked the kernel for its rules before and after the click. The difference:"), diffView(S.readBack)] : null]
+          : [el("button", {onclick: () => pick(p.pid)}, mono(label(p))), ": " + join(p.kernel.map(kernelText))]]))] : null,
+      files.length ? [el("h3", {}, "Files"), files.map((f, i) => fileView(f, i === 0))] : null,
+      scratch.length ? el("details", {}, el("summary", {class: "soft"}, count(scratch.length, "scratch file") + " of rpcd, the settings page’s backend"), scratch.map(f => fileView(f))) : null),
+    S.otherFiles.length ? el("p", {class: "soft"}, "Changed in the same period by something else: " + join(S.otherFiles.map(f => f.path)) + ".") : null,
+    el("h2", {}, "Left out: what the router was doing anyway"),
+    el("p", {}, `In the same ${Math.round(S.seconds)} seconds the router’s other work made ${num(S.backgroundCalls)} system calls`
+      + (S.otherStarted ? ` and started ${count(S.otherStarted, "process", "processes")}` : " and started no process")
+      + `. None of it traces back to the click, so none of it is shown above. With nobody clicking, ${Math.round(DATA.control.seconds)} seconds had ${num(DATA.control.backgroundCalls)} system calls and ${DATA.control.started || "no"} new processes.`),
+    el("details", {}, el("summary", {}, "By program"), el("div", {class: "scroll"}, el("table", {},
+      el("tr", {}, el("th", {}, "Program"), el("th", {class: "n"}, "System calls left out"), el("th", {class: "n"}, "System calls with no click")),
+      names.map(n => el("tr", {}, el("td", {}, n === "tokio-runtime-w" ? "Penguin’s network helper" : n),
+        el("td", {class: "n"}, num(calls(S, n))), el("td", {class: "n"}, num(calls(DATA.control, n)))))))),
+    el("h2", {}, "How each link is known"),
+    el("p", {}, el("b", {}, "Recorded. "), "One process started another; or read the very bytes the other had written to a pipe or socket; or received its signal; or was told that it had ended. A program that was already running counts only from the moment it takes in something the click caused until it goes back to waiting. If it resumes that work from a timer, that counts as recorded only when what it sends next contains the request’s own session key."),
+    el("p", {}, el("b", {}, "Inferred. "), "procd, which starts and reloads services, waits on a timer of its own before each job, and no system call says what a timer was for. Those rows are marked. Their details show the evidence: what the service asked for at boot, and when the change was announced. Everything below such a row depends on that one step."),
+    el("p", {}, el("b", {}, "Not followed. "), "A cause that passes through a file one program writes and another reads later, or through a notice from the kernel. A program that acted only for such a reason would be missing above."),
+    el("p", {class: "soft"}, "Times are the emulated router’s own clock while everything is being recorded; a real router is faster. Penguin runs the firmware on its own kernel, whose driver does the recording, adds a separate /igloo directory with its helpers, and replaces a few commands (insmod, reboot, halt). The request came from inside Penguin’s container and holds in one message what the real page would spread over a few."),
+  ].filter(Boolean));
+  drawTree();
+}
+document.getElementById("tabs").append(...DATA.scenarios.map(s =>
+  el("button", {"data-id": s.id, onclick: () => { show(s.id); history.replaceState(null, "", "#" + s.id); }}, s.title)));
+show((DATA.scenarios.find(s => "#" + s.id === location.hash) || DATA.scenarios[0]).id);
+</script>
+</body>
+</html>

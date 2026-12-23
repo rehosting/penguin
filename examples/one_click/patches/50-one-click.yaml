@@ -1,0 +1,11 @@
+# Everything this demo changes in the project that `penguin init` generates.
+core:
+  root_shell: false     # no way in: the demo only watches
+  guest_cmd: false
+  force_www: false      # OpenWrt starts its own web server
+lib_inject:
+  enabled: false        # no preloaded library in the firmware's processes
+plugins:
+  db: {}                # results/<n>/plugins.db
+  syscalls_logger: {}   # every system call of every process
+  processes: {}         # process starts and exits, with the parent of each
