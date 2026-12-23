@@ -14,6 +14,8 @@ with a sentinel that ``resolve_kernel_version`` substitutes once it is known.
 Configs that contain no ``{{ }}``/``{% %}`` are returned untouched.
 """
 
+import re
+
 import jinja2
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -22,6 +24,14 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 # LaTeX/PDF docs build (autodoc renders this value and pdflatex rejects control
 # chars), while this token is still effectively un-typeable in real configs.
 KERNEL_VERSION_SENTINEL = "__IGLOO_KERNEL_VERSION_SENTINEL_b3f0c1__"
+
+
+class Template(str):
+    """
+    A string an init plugin means as a template, e.g.
+    ``Template("/libs/{{ arch_dir }}/*")``. In generated files every other
+    string is literal text (see :func:`escape_literals`).
+    """
 
 
 class TemplateError(Exception):
@@ -46,6 +56,27 @@ def _env():
 
 def _looks_templated(s):
     return "{{" in s or "{%" in s
+
+
+def escape_literals(obj):
+    """
+    Return a copy of ``obj`` (dicts, lists, scalars) whose strings, dict keys
+    included, render back to exactly themselves. :class:`Template` strings are
+    kept as templates. The result holds only plain ``str`` strings.
+    """
+    if isinstance(obj, Template):
+        return str(obj)
+    if isinstance(obj, str):
+        if not _looks_templated(obj):
+            return str(obj)
+        # Break up each delimiter by printing its "{" from an expression.
+        # Jinja also turns "\r" in template text into "\n", so print that too.
+        return re.sub(r"\{(?=[{%\r])|\r", lambda m: "{{ %r }}" % m.group(), obj)
+    if isinstance(obj, dict):
+        return {escape_literals(k): escape_literals(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [escape_literals(v) for v in obj]
+    return obj
 
 
 def _render_str(s, ctx, env, where):

@@ -43,6 +43,7 @@ import yaml
 from penguin import getColoredLogger
 
 from .init_plugin import InitContext, InitPlugin
+from .penguin_config.templating import escape_literals
 
 logger = getColoredLogger("penguin.init_runner")
 
@@ -356,6 +357,10 @@ class InitPluginRunner:
         generated it is treated as user-edited: it is preserved and the new
         content is written next to it as ``<name>.yaml.new``.
 
+        The loader renders these files as templates, but their strings come
+        largely from the firmware. They are therefore escaped so that they
+        load back unchanged, except those a plugin marked as a ``Template``.
+
         Returns ``{"written": [...], "preserved": [...]}`` patch names.
         """
         prev_hashes = {}
@@ -369,6 +374,13 @@ class InitPluginRunner:
             plain = _to_plain(data)
             if _is_empty_patch(plain):
                 continue
+            escaped = escape_literals(plain)
+            if escaped != plain:
+                logger.warning(
+                    f"{name}: '{{{{' or '{{%' in a generated value is kept as "
+                    "literal text (an init plugin that means a template must "
+                    "use penguin.init_plugin.Template)"
+                )
             fname = f"{name}.yaml"
             target = self.ctx.patch_dir / fname
             if previous_manifest is not None and target.exists():
@@ -387,7 +399,7 @@ class InitPluginRunner:
                         "project?); overwriting"
                     )
             with open(target, "w") as f:
-                yaml.dump(plain, f, default_flow_style=False)
+                yaml.dump(escaped, f, default_flow_style=False)
             if target.name == fname:
                 outcome["written"].append(name)
             # Record ownership so future refreshes can detect user edits

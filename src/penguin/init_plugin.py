@@ -31,6 +31,7 @@ import threading
 from pathlib import Path
 from typing import Any, ClassVar, Dict, NamedTuple, Optional
 
+from .penguin_config.templating import Template  # noqa: F401 - for init plugins
 from .plugin_manager import Plugin
 
 # Default patch-render position for plugins that don't set one. Built-in

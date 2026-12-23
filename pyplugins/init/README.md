@@ -51,6 +51,17 @@ Key attributes (all optional):
 `self.ctx` (an `InitContext`) provides `extracted_fs`, `fs_archive`,
 `archive_files` (parsed tar members, read once), `proj_dir`, and `options`.
 
+Strings in a patch are written as literal text: a `{{` or `{%` found in the
+firmware loads back unchanged. To emit a
+[config template](../../docs/pyplugin_architecture.md#meta-variable-templating),
+mark the string, and don't build it from firmware text:
+
+```python
+from penguin.init_plugin import Template
+...
+"host_path": Template("/my/libs/{{ arch_dir }}/*")
+```
+
 Dependencies between plugins are implicit: accessing another plugin's
 `@cached_analysis` attribute computes it on first use and reuses it afterward
 (concurrent accessors block; circular accesses raise instead of deadlocking).
