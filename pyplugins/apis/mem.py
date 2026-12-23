@@ -1350,10 +1350,9 @@ class Mem(Plugin):
             end = buf.find(b'\0', offset)
             if end == -1:
                 break
-            s = buf[offset:end].decode('latin-1', errors='replace')
-            if s == '':
-                break
-            result.append(s)
+            # An empty string is an element like any other: the buffer holds
+            # nothing after the last one.
+            result.append(buf[offset:end].decode('latin-1'))
             offset = end + 1
         return result
 
