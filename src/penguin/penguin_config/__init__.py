@@ -208,6 +208,20 @@ def _reserved_sections():
     return set(structure.Main.model_fields.keys())
 
 
+def _canonical_plugin_names(raw, proj_dir, plugin_path):
+    """
+    Rename the keys of ``raw["plugins"]`` to the plugins' canonical names, in
+    place. Done for each file before merging, so that ``VPN:`` in a patch and
+    ``vpn:`` in the config are the same section.
+    """
+    from penguin.plugin_manager import canonical_plugin_sections, find_plugin_by_name
+
+    if isinstance(raw, dict) and isinstance(raw.get("plugins"), dict):
+        raw["plugins"] = canonical_plugin_sections(
+            raw["plugins"], lambda name: find_plugin_by_name(name, proj_dir, plugin_path))
+    return raw
+
+
 def _promote_first_class_plugins(raw, proj_dir, plugin_path):
     """
     Move first-class top-level plugin entries (``pluginname: {...}``) into
@@ -695,6 +709,7 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
     # both the main config and every patch layer.
     plugin_path = _default_plugin_path(config)
     config = _promote_first_class_plugins(config, proj_dir, plugin_path)
+    config = _canonical_plugin_names(config, proj_dir, plugin_path)
     config = structure.Patch(**config)
 
     # 1. Initialize the empty map to track our provenance
@@ -734,6 +749,7 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
                 except templating.TemplateError as e:
                     _template_error(e)
                 patch_data = _promote_first_class_plugins(patch_data, proj_dir, plugin_path)
+                patch_data = _canonical_plugin_names(patch_data, proj_dir, plugin_path)
                 patch_data = structure.Patch(**patch_data)
 
                 # 2. Pass the origin map and the patch name down into the merger
@@ -971,6 +987,8 @@ def load_config(proj_dir, path, validate=True, resolved_kernel=None, verbose=Fal
                         f"using empty args for plugin {plugin_name}"
                     )
             if plugin_name in config["plugins"]:
+                if not os.path.isfile(sidecar):
+                    continue  # nothing to override the configured settings with
                 logger.warning(
                     f"drop-in plugin {host_path} is overriding existing plugins entry "
                     f"'{plugin_name}' (previously set by a patch or base config)"

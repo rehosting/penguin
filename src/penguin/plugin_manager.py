@@ -541,10 +541,25 @@ def _find_file(g: List[str]) -> Optional[str]:
     return None
 
 
+class AmbiguousPluginName(ValueError):
+    """A plugin name that fits more than one plugin file."""
+
+
+def _other_spellings(plugin_name: str) -> List[str]:
+    """The file names a plugin name can stand for, besides itself."""
+    names = [plugin_name.lower(), camel_to_snake(plugin_name)]
+    if '_' in plugin_name:
+        names.append(snake_to_camel(plugin_name))
+    return [n for n in dict.fromkeys(names) if n != plugin_name]
+
+
 def find_plugin_by_name(plugin_name: str, proj_dir: str,
                         plugin_path: str) -> Tuple[str, bool]:
     """
     Find a plugin file by name, trying various naming conventions.
+
+    A file with exactly this name wins. Otherwise the other spellings
+    (``FetchWeb`` for ``fetch_web.py``) must lead to one file.
 
     :param plugin_name: The name of the plugin to find
     :type plugin_name: str
@@ -556,19 +571,65 @@ def find_plugin_by_name(plugin_name: str, proj_dir: str,
     :return: Tuple of (file_path, is_local_plugin)
     :rtype: Tuple[str, bool]
 
+    :raises AmbiguousPluginName: If the name fits several files
     :raises ValueError: If the plugin cannot be found
     """
-    plugin_name_possibilities = [plugin_name,
-                                 plugin_name.lower(),
-                                 camel_to_snake(plugin_name)]
-    if '_' in plugin_name:
-        plugin_name_possibilities.append(snake_to_camel(plugin_name))
-    for pn in plugin_name_possibilities:
-        if o := _find_file(gen_search_locations(pn, proj_dir, plugin_path)):
-            return o, o.startswith(proj_dir)
+    found = _find_file(gen_search_locations(plugin_name, proj_dir, plugin_path))
+    if not found:
+        paths = {_find_file(gen_search_locations(pn, proj_dir, plugin_path))
+                 for pn in _other_spellings(plugin_name)} - {None}
+        if len(paths) > 1:
+            raise AmbiguousPluginName(
+                f"Plugin name '{plugin_name}' fits more than one file: {', '.join(sorted(paths))}. "
+                "Use the file's name without .py.")
+        found = next(iter(paths), None)
+    if found:
+        return found, found.startswith(proj_dir)
     raise ValueError(
         f"Plugin not found: with name={plugin_name} and plugin_path={plugin_path}"
     )
+
+
+def canonical_plugin_name(plugin_name: str, find: Callable[[str], Tuple[str, bool]]) -> str:
+    """
+    The one name that stands for every spelling of a plugin: its file's name
+    without ``.py``. ``VPN``, ``vpn`` and ``actuation/vpn`` are all ``vpn``.
+
+    A name that has no file is returned as it is, and so is a path that is the
+    only way to name its file, because another file has the same name.
+
+    :param find: Gives a name's file, see :func:`find_plugin_by_name`.
+    :raises AmbiguousPluginName: If the name fits several files
+    """
+    try:
+        path = find(plugin_name)[0]
+    except AmbiguousPluginName:
+        raise
+    except ValueError:
+        return plugin_name
+    name = splitext(basename(path))[0]
+    try:
+        return name if find(name)[0] == path else plugin_name
+    except ValueError:
+        return plugin_name
+
+
+def canonical_plugin_sections(sections: Dict[str, Any],
+                              find: Callable[[str], Tuple[str, bool]]) -> Dict[str, Any]:
+    """
+    A config's ``plugins:`` section with each plugin under its canonical name.
+
+    :raises ValueError: If two names stand for one plugin, with different settings
+    """
+    out, written = {}, {}
+    for key, section in sections.items():
+        name = canonical_plugin_name(key, find)
+        if name in out and (out[name] or {}) != (section or {}):
+            raise ValueError(
+                f"Plugin '{name}' is configured twice, as '{written[name]}' and as '{key}'. "
+                "Use one section for it.")
+        out[name], written[name] = section, key
+    return out
 
 
 def find_local_plugins(plugin_names: List[str], proj_dir: str) -> List[str]:
@@ -585,13 +646,7 @@ def find_local_plugins(plugin_names: List[str], proj_dir: str) -> List[str]:
     """
     local_paths = []
     for plugin_name in plugin_names:
-        plugin_name_possibilities = [plugin_name,
-                                     plugin_name.lower(),
-                                     camel_to_snake(plugin_name)]
-        if '_' in plugin_name:
-            plugin_name_possibilities.append(snake_to_camel(plugin_name))
-
-        for pn in plugin_name_possibilities:
+        for pn in [plugin_name] + _other_spellings(plugin_name):
             search_locations = [
                 join(proj_dir, pn),
                 join(proj_dir, pn + ".py"),
@@ -1087,6 +1142,9 @@ class IGLOOPluginManager:
         self.aliases: Dict[str, str] = {}
         self.plugins: Dict[str, Plugin] = {}
         self._plugin_name_map: Dict[str, Plugin] = {}  # Lowercase name -> instance
+        self._found: Dict[str, Tuple[str, bool]] = {}  # Name -> find_plugin_by_name()
+        self._loaded_files: Dict[str, List[str]] = {}  # File -> names of its plugins
+        self._told_disabled: set = set()  # (file that asked, plugin) already reported
         self._work_lock = threading.Lock()
         # Guards the once-only uninit in unload().
         self._uninit_lock = threading.Lock()
@@ -1161,11 +1219,27 @@ class IGLOOPluginManager:
             if not hasattr(self, name.lower()):
                 setattr(self, name.lower(), self.plugins[name])
 
+    def _find(self, plugin_name: str) -> Tuple[str, bool]:
+        """find_plugin_by_name() for this run. Remembers what it found."""
+        if plugin_name not in self._found:
+            self._found[plugin_name] = find_plugin_by_name(
+                plugin_name, self.args["proj_dir"], self.args["plugin_path"])
+        return self._found[plugin_name]
+
+    def _resolve(self, plugin_name: str) -> Tuple[str, Dict[str, Any]]:
+        """
+        A plugin's canonical name and its config section, for any spelling.
+        Every lookup by name goes through here or :meth:`get_plugin_by_name`.
+        """
+        name = canonical_plugin_name(plugin_name, self._find)
+        sections = canonical_plugin_sections(self.args["plugins"], self._find)
+        return name, sections.get(name) or {}
+
     def load_plugin(self, plugin_name: str, extra_args: Dict[str, Any] = None) -> None:
         """
-        Load a plugin by name.
+        Load a plugin by name, unless it is loaded or the config disables it.
 
-        :param plugin_name: Name of the plugin to load.
+        :param plugin_name: Name of the plugin to load, in any spelling.
         :type plugin_name: str
 
         :raises ValueError: If plugin loading fails.
@@ -1173,17 +1247,17 @@ class IGLOOPluginManager:
         if self.get_plugin_by_name(plugin_name):
             return
 
-        # Check if the plugin is disabled explicitly before loading
-        details = self.args["plugins"]
-        plugin_args = details.get(plugin_name, {})
-
+        plugin_name, plugin_args = self._resolve(plugin_name)
         if plugin_args.get("enabled", True) is False:
             self.logger.debug(f"Plugin {plugin_name} is disabled")
             return
 
+        path, local_plugin = self._find(plugin_name)
+        if path in self._loaded_files:
+            return  # several plugins, none with the name of the file
         self.logger.debug(f"Loading plugin: {plugin_name}")
-        path, local_plugin = find_plugin_by_name(
-            plugin_name, self.args["proj_dir"], self.args["plugin_path"])
+        if not local_plugin:
+            self._warn_shadowed(path)
 
         args = dict(self.args)
         supplied = []
@@ -1220,6 +1294,7 @@ class IGLOOPluginManager:
             with open(join(self.args["outdir"], "plugin_errors.txt"), "a") as f:
                 f.write(f"Failed to load plugin: {plugin_name}")
             raise ValueError(f"Failed to load plugin: {plugin_name}")
+        self._loaded_files[path] = plugins_loaded
         self._warn_unused_args(plugin_name, path, supplied, args, plugins_loaded)
         if len(plugins_loaded) == 1:
             # If the plugin name is different from the file name, add an alias
@@ -1268,19 +1343,43 @@ class IGLOOPluginManager:
             f"Plugin '{plugin_name}' does not use argument(s): {', '.join(unused)}. "
             f"They have no effect. Arguments it reads: {reads}.")
 
+    def _warn_shadowed(self, path: str) -> None:
+        """Warn about a project plugin that a built-in one of the same name hides."""
+        name = splitext(basename(path))[0]
+        own = _find_file([p for p in gen_search_locations(name, self.args["proj_dir"], "")
+                          if p.startswith(join(self.args["proj_dir"], "")) and p.endswith(".py")])
+        if own:
+            self.logger.warning(f"Using the built-in plugin '{name}', not {own}. "
+                                "If that file is a plugin, rename it.")
+
     def load_plugins(self, conf_plugins: List[str]) -> None:
         """
-        Load multiple plugins from a list of names.
+        Load the plugins named in the config.
 
         :param conf_plugins: List of plugin names to load.
         :type conf_plugins: List[str]
         """
         for plugin in conf_plugins:
-            self.load_plugin(plugin)
+            loaded = self.get_plugin_by_name(plugin)
+            if loaded is None:
+                self.load_plugin(plugin)
+                continue
+            # A plugin's class can have another name than its file. An entry
+            # under the class name, or for another file, is not its section.
+            section = self._resolve(plugin)[1]
+            try:
+                entry_path = self._find(plugin)[0]
+            except ValueError:
+                entry_path = None
+            for path, classes in self._loaded_files.items():
+                if type(loaded).__name__ in classes and path != entry_path and (section or entry_path):
+                    self.logger.warning(
+                        f"'{plugin}' in the config has no effect: a plugin with that name is already "
+                        f"loaded from {path}. It is configured as '{splitext(basename(path))[0]}'.")
 
     def get_plugin_by_name(self, plugin_name: str) -> Union[Plugin, None]:
         """
-        Retrieve a loaded plugin by name.
+        Retrieve a loaded plugin by name, in any spelling.
 
         :param plugin_name: Name of the plugin.
         :type plugin_name: str
@@ -1292,7 +1391,41 @@ class IGLOOPluginManager:
         if plugin_name in self.aliases:
             plugin_name = self.aliases[plugin_name]
         # Fast lookup using lowercased name
-        return self._plugin_name_map.get(plugin_name.lower(), None)
+        plugin = self._plugin_name_map.get(plugin_name.lower(), None)
+        if plugin is not None or not self._loaded_files:
+            return plugin
+        # Another spelling, or a file with several plugins
+        try:
+            path = self._find(plugin_name)[0]
+        except ValueError:
+            return None
+        classes = self._loaded_files.get(path, [])
+        if len(classes) > 1:
+            own = splitext(basename(path))[0].replace("_", "").lower()
+            classes = [c for c in classes if c.replace("_", "").lower() == own]
+        return self._plugin_name_map.get(classes[0].lower()) if classes else None
+
+    def _report_missing(self, plugin_name: str) -> None:
+        """Say why a plugin that another one asked for is None."""
+        name, section = self._resolve(plugin_name)
+        path = None if section.get("enabled", True) is False else self._find(name)[0]
+        if path in self._loaded_files:
+            raise AmbiguousPluginName(
+                f"{path} has several plugins: {', '.join(self._loaded_files[path])}. "
+                f"Use one of these names instead of '{plugin_name}'.")
+        # Who asked: the innermost plugin file on the stack
+        roots = tuple(join(d, "") for d in (self.args["plugin_path"], self.args["proj_dir"]) if d)
+        frame, asker = sys._getframe(1), "Penguin"
+        while frame:
+            if frame.f_code.co_filename.startswith(roots):
+                asker = basename(frame.f_code.co_filename)
+                break
+            frame = frame.f_back
+        if (asker, name) not in self._told_disabled:
+            self._told_disabled.add((asker, name))
+            self.logger.warning(
+                f"{asker} asks for plugin '{name}', which the config disables, so it runs without it. "
+                f"If that fails, enable '{name}' or disable what uses it too.")
 
     def __contains__(self, plugin: str) -> bool:
         """
@@ -1310,15 +1443,18 @@ class IGLOOPluginManager:
         """
         Get a plugin by name, loading it if necessary.
 
-        :param plugin: Plugin name.
+        :param plugin: Plugin name, in any spelling.
         :type plugin: str
 
-        :return: The plugin instance.
-        :rtype: Plugin
+        :return: The plugin instance, or None if the config disables it.
+        :rtype: Plugin or None
         """
         if not self.get_plugin_by_name(plugin):
             self.load_plugin(plugin)
-        return self.get_plugin_by_name(plugin)
+        found = self.get_plugin_by_name(plugin)
+        if found is None:
+            self._report_missing(plugin)
+        return found
 
     def __getattr__(self, plugin: str) -> Plugin:
         """
