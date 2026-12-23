@@ -61,6 +61,7 @@ from typing import Optional, Union, List
 
 from pydantic import Field
 from penguin import Plugin, plugins, yaml, PluginArgs
+from penguin.utils import get_penguin_kernel_version
 from apis.syscalls import ValueFilter
 
 outfile_missing = "pseudofiles_failures.yaml"
@@ -471,8 +472,24 @@ class PseudofileTracker(Plugin):
         return ([ValueFilter.string_startswith(p) for p in KERNEL_PATH_PREFIXES]
                 + [ValueFilter.string_not_startswith("/")])
 
+    def _nested_syscalls(self) -> frozenset:
+        """
+        The path syscalls whose failure another hook here reports as well.
+        Before 4.17 the kernel's sys_access() was a call to sys_faccessat(), and
+        so on: one access() reached both hooks and was counted twice. The inner
+        one also runs for the newer syscall, so it is the one to keep.
+        """
+        try:
+            version = get_penguin_kernel_version(self.config or {"core": {}})
+        except ValueError:
+            return frozenset()  # unknown: rather twice than not at all
+        if version and version < (4, 17):
+            return frozenset({"sys_access", "sys_readlink", "sys_creat"})
+        return frozenset()
+
     def _register_syscall_handlers(self):
         path_filters = self._path_filters()
+        nested = self._nested_syscalls()
 
         # ---------------------------------------------------------
         # 1. Path at Arg 0 (e.g. sys_open, sys_stat)
@@ -483,6 +500,8 @@ class PseudofileTracker(Plugin):
             "sys_readlink", "sys_old_stat", "sys_old_lstat", "sys_creat"
         ]
         for sc in arg0_syscalls:
+            if sc in nested:
+                continue
             for path_filter in path_filters:
                 syscalls.syscall(
                     sc, on_return=True,

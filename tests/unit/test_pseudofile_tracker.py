@@ -57,7 +57,7 @@ class _Osi:
 def _load(tmp_path, isf, mem=None, osi=None, args=None, arch=None):
     args = dict(args or {})
     if arch:
-        args["conf"] = {"core": {"arch": arch}}
+        args["conf"] = {"core": {"arch": arch, **args.get("conf", {}).get("core", {})}}
     lp = load_pyplugin(
         TRACKER, outdir=tmp_path, real_isf=isf, args=args,
         doubles={"mem": mem or _Mem(), "osi": osi or _Osi()},
@@ -450,6 +450,26 @@ def test_termios2_ioctls_are_terminal_ioctls(tmp_path, igloo_ko_isf, arch, tty, 
         assert _kernel_dispatch(lp, "sys_ioctl", -25, 4, cmd, 0) == 1, hex(cmd)
     lp.finalize()
     assert set(_failures(lp)[1]["/dev/x"]["events"]["ioctl"]) == set(other + TYPE_T_NOT_TTY)
+
+
+# --- syscalls the kernel implements with another one -------------------------- #
+
+@pytest.mark.parametrize("kernel, nested", [("4.10", True), ("6.13", False)])
+@pytest.mark.parametrize("outer, inner", [
+    (("sys_access", 0xBEEF, 0), ("sys_faccessat", -100, 0xBEEF, 0)),
+    (("sys_readlink", 0xBEEF, 0, 0), ("sys_readlinkat", -100, 0xBEEF, 0, 0)),
+    (("sys_creat", 0xBEEF, 0o644), ("sys_open", 0xBEEF, 0o1101, 0o644)),
+])
+def test_nested_syscall_counts_once(tmp_path, igloo_ko_isf, kernel, nested, outer, inner):
+    """In 4.10 sys_access() calls sys_faccessat(), and both reach the hooks."""
+    lp = _load(tmp_path, igloo_ko_isf, mem=_Mem("/dev/gone"), arch="armel",
+               args={"conf": {"core": {"kernel": f"/igloo_static/kernels/{kernel}/zImage.armel"}}})
+    for name, *args in ([inner, outer] if nested else [outer]):
+        _kernel_dispatch(lp, name, -2, *args, string="/dev/gone")
+    lp.finalize()
+    entry = _failures(lp)[1]["/dev/gone"]
+    assert entry["impact"]["hits"] == 1
+    assert ("write" in entry["suggest"]) == (outer[0] == "sys_creat")
 
 
 # --- failures with no useful model ------------------------------------------- #
