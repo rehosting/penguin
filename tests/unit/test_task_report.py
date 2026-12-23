@@ -335,6 +335,41 @@ def test_cpu_time_between_the_samples(guest):
     assert report["timer_ticks"] == 50 and report["sample_seconds"] is not None
 
 
+def test_nothing_slow_runs_between_the_samples(guest):
+    """The symbol index holds up the guest's calls into Python."""
+    g = guest()
+    g.k.build([[dict(name="a", pid=1, state=1, regs=user_regs("x86_64", 0))]])
+    lookup, pauses_at_lookup = g.plugin.kffi.ffi.get_symbols_by_address, []
+
+    def count(addr):
+        pauses_at_lookup.append(g.panda.pauses)
+        return lookup(addr)
+    g.plugin.kffi.ffi.get_symbols_by_address = count
+    g.report()
+    assert pauses_at_lookup[0] == 0 and 1 not in pauses_at_lookup
+
+
+@pytest.mark.parametrize("ticks,on_cpu,other_ns,stood_still", [
+    (50, 1, 0, True), (0, 1, 0, False), (50, 0, 0, False), (50, 1, 2_000_000, False)])
+def test_a_kernel_that_counts_no_cpu_time(guest, ticks, on_cpu, other_ns, stood_still):
+    g = guest()
+    spin, other = g.k.build([[dict(name="spin", pid=5, cpu_ns=1_000_000, on_cpu=on_cpu)],
+                             [dict(name="other", pid=6, state=1)]])
+    run_paused = g.panda.run_paused
+
+    def between(fn):
+        if g.panda.pauses:
+            g.k.write(g.k.symbols["jiffies_64"], struct.pack("<Q", ticks))
+            # The task that was on the CPU at the first sample need not be at the second.
+            g.k.set(spin, "task_struct", on_cpu=0)
+            g.k.set(other + g.k.at("task_struct", "se"), "sched_entity", sum_exec_runtime=other_ns)
+        return run_paused(fn)
+    g.panda.run_paused = between
+    report = g.report()
+    assert [t["cpu_ms"] for t in report["tasks"]] == ([None, None] if stood_still else [0.0, other_ns / 1e6])
+    assert ("cpu_ms" in report["missing"]) == stood_still
+
+
 def test_a_stopped_guest_is_read_once(guest):
     g = guest()
     g.k.build([[dict(name="init", pid=1, state=1)]])

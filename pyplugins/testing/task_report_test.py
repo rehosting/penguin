@@ -45,6 +45,11 @@ class TaskReportTest(Plugin):
                             "clock_nanosleep_time32"), "")}
         if report["incomplete"]:
             yield f"incomplete: {report['incomplete']}"
+        # 64-bit MIPS 6.13 kernels can stop counting CPU time (see task_report.yaml).
+        # The report must say so then, and give no times.
+        counted = "cpu_ms" not in report["missing"]
+        if not counted and not report["arch"].startswith("mips64"):
+            yield f"no CPU times: {report['missing']['cpu_ms']}"
         for pid in (reader, listener, sleeper, spinner):
             task = by_pid.get(pid)
             if task is None:
@@ -53,8 +58,10 @@ class TaskReportTest(Plugin):
             state = "running" if pid == spinner else "sleeping"
             if (task["state"], task["parent"], task["tgid"]) != (state, parent, pid):
                 yield f"expected {state}, parent {parent}: {task}"
-            busy = task["cpu_ms"] > 100
-            if busy != (pid == spinner):
+            if not counted:
+                if task["cpu_ms"] is not None:
+                    yield f"a CPU time although none was counted: {task}"
+            elif (task["cpu_ms"] > 100) != (pid == spinner):
                 yield f"unexpected CPU time: {task}"
             if pid == spinner and "syscall" in task:
                 yield f"a task interrupted in user mode has a call: {task}"

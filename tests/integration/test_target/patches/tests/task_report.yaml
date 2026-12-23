@@ -39,8 +39,14 @@ static_files:
       listener=$!
       $B sleep 1000 &
       sleeper=$!
+      $B sleep 1    # let them get to their waits before the busy loop starts
+      # Real-time priority for this script, not for the busy loop: on 64-bit
+      # MIPS 6.13 kernels the scheduler clock can stand still, and then a busy
+      # process keeps all others of its priority off the CPU. Kernels with
+      # CONFIG_RT_GROUP_SCHED may refuse; they are not affected.
+      $B chrt -f -p 1 $$ || echo "no real-time priority"
       # not a shell loop: Penguin's shell makes system calls to trace each line
-      $B awk 'BEGIN { while (1) ; }' &
+      $B chrt -o 0 $B awk 'BEGIN { while (1) ; }' &
       spinner=$!
       $B sleep 2
       $H task_report_check $$ $reader $listener $sleeper $spinner
@@ -50,5 +56,6 @@ static_files:
         [ $? -eq 1 ] && break
         $B sleep 1; n=$((n+1))
       done
-      kill $writer $reader $listener $sleeper $spinner
+      # Not SIGTERM: lifeguard.yaml, in the same suite, blocks it for everyone.
+      kill -9 $writer $reader $listener $sleeper $spinner
       exit 0

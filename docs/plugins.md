@@ -248,7 +248,11 @@ tasks:
   `stopped`, `traced`, `idle`, `zombie` or `dead`.
 - `cpu_ms` is the CPU time used between the two samples: a busy loop shows
   here. `cpu_total_ms` is the time since the task started. The kernel updates
-  both on timer ticks and task switches.
+  both on timer ticks and task switches. `cpu_ms` is null, with the reason
+  under `missing`, when the guest stopped before the second sample or its
+  kernel did not count CPU time. The latter happens on 64-bit MIPS 6.13
+  kernels, whose scheduler clock can stand still from 27 seconds into a run;
+  `cpu_total_ms` is then too low.
 - `on_cpu: true` marks a task that was on a CPU. Only a `timer_ticks` of 0 says
   something (reading the report can delay the guest's timer): if it is 0 and a
   task is on a CPU, the kernel has halted, or is stuck in that task with

@@ -108,23 +108,19 @@ class TaskReport(Plugin):
             if time.monotonic() < deadline:
                 # The first of two samples is only for the CPU times.
                 calls = self._layout_known() and (last or not was_running)
-                if calls:
-                    self._index_symbols()
                 with self._kernel_mode():
                     samples.append(self._sample(calls))
             return was_running
 
+        if self._layout_known():
+            # The first lookup of a symbol by address builds an index, which
+            # takes up to a second and keeps every other Python thread
+            # waiting. Not between the samples: a guest that calls into
+            # Python then stands still, and a busy loop looks idle.
+            self.kffi.ffi.get_symbols_by_address(0)
         if self.panda.run_paused(sample):
-            resumed = time.monotonic()
-            if self._layout_known():
-                self._index_symbols()
-            time.sleep(max(0, INTERVAL - (time.monotonic() - resumed)))
+            time.sleep(INTERVAL)
             self.panda.run_paused(lambda running: sample(running, last=True))
-
-    def _index_symbols(self) -> None:
-        """The first lookup by address takes up to a second: not one to do
-        with the guest paused."""
-        self.kffi.ffi.get_symbols_by_address(0)
 
     def _report(self, samples, problem) -> dict:
         missing = {}
@@ -143,6 +139,7 @@ class TaskReport(Plugin):
                 missing["cpu_ms"] = "only one sample" + ("" if problem else ": the guest was already stopped")
             if found and not any("on_cpu" in t for t in found.values()):
                 missing["on_cpu"] = "not recorded by this single-CPU kernel"
+            was_on_cpu = any(t.get("on_cpu") for t in before.values())
             for addr, task in found.items():
                 old = before.get(addr)
                 if old and old["pid"] == task["pid"]:
@@ -152,6 +149,14 @@ class TaskReport(Plugin):
                 if not task.get("on_cpu"):
                     task.pop("on_cpu", None)
                 tasks.append(task)
+            if ticks and ticks > 1 and was_on_cpu and all(t["cpu_ms"] == 0 for t in tasks):
+                # The task that was on the CPU ran on, and the kernel charges
+                # it at the next tick or switch, unless its scheduler clock
+                # stands still (64-bit MIPS 6.13 kernels do this after their
+                # 32-bit counter wraps, 27 s into the run).
+                missing["cpu_ms"] = "the kernel's scheduler clock stood still, so it counted no CPU time"
+                for task in tasks:
+                    task["cpu_ms"] = None
             tasks.sort(key=lambda t: "kernel" in t)     # stable: firmware first
         return {
             "schema_version": 1,
