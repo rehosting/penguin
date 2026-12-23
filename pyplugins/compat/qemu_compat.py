@@ -656,6 +656,8 @@ class QemuCompat:
         self.arch = QemuArch(self)
         self._thread_state = threading.local()
         self._pre_shutdown_cb = None
+        #: Called once, when QEMU is up and has loaded a snapshot given with -loadvm
+        self.on_machine_up = None
         self._stopped_work = None
         self._stopped_lock = threading.Lock()
         self._stopped_bh = None
@@ -1397,6 +1399,8 @@ class QemuCompat:
         argv[len(argv_storage)] = self.ffi.NULL
 
         self.lib.qemu_init(len(self.panda_args), argv)
+        if self.on_machine_up:
+            self.on_machine_up()
         # QEMU is up. A stop asked for while plugins were loading ends the run
         # now; later ones end it at once (see penguin.common.EmulationStop).
         # qemu_init also installed QEMU's own SIGTERM/SIGINT/SIGHUP handler,

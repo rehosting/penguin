@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import os
-import json
 import shutil
 import shlex
 import signal
@@ -16,13 +15,13 @@ from penguin import getColoredLogger, plugins
 
 from .common import (yaml, style_config_for_dump, get_inits_from_proj, ignoring_graceful_stop,
                      EMULATION_STOP)
-from yamlcore import CoreDumper, CoreLoader
+from yamlcore import CoreDumper
 from .defaults import default_plugin_path, vnc_password
 from . import snapshots
 from penguin.penguin_config import _vpn_enabled, load_config
 from .guest_nics import plan_nics
 from .plugin_manager import ArgsBox
-from .utils import hash_image_inputs, get_penguin_kernel_version, boot_fingerprint
+from .utils import hash_image_inputs, get_file_hash, get_penguin_kernel_version, boot_fingerprint
 from .q_config import load_q_config, ROOTFS
 from .boot_env import partition_boot_env
 from . import arch_registry
@@ -749,14 +748,14 @@ def run_config(
         # The file that holds the tag. Usually named after it, but further tags
         # saved in one run share the first one's file. Raises if there is none.
         snap_file = snapshots.find(qcow_dir, boot_from)
+        snapshots.check_base(qcow_dir, snap_file)
         snap_cfg["tag"] = snap_file
     if boot_from and not ignore_saved:
         saved_cfg_path = snapshots.snapshot_path(qcow_dir, snap_file, ".config.yaml")
         if os.path.isfile(saved_cfg_path):
-            with open(saved_cfg_path) as f:
-                saved_conf = yaml.load(f, Loader=CoreLoader)
+            saved_conf = snapshots.load_config(saved_cfg_path)
             # Carry the restore intent onto the saved config.
-            saved_conf.setdefault("core", {}).setdefault("snapshot", {})
+            saved_conf["core"].setdefault("snapshot", {})
             saved_conf["core"]["snapshot"]["boot_from"] = boot_from
             saved_conf["core"]["snapshot"]["tag"] = snap_file
             conf = saved_conf
@@ -947,13 +946,12 @@ def run_config(
         # A snapshot freezes guest state produced by the boot-frozen inputs; a
         # restore is only coherent if those inputs still match.
         fingerprint = boot_fingerprint(proj_dir, conf)
+        # Not in the fingerprint, so that older snapshots still restore
+        kernel_hash = get_file_hash(conf["core"]["kernel"])
         if snapshot_boot_from:
             snapshot_disk = snapshots.SnapshotDisk.open(qcow_dir, snap_file)
-            meta_path = snapshots.snapshot_path(qcow_dir, snap_file, ".meta.json")
-            saved_fp = None
-            if os.path.isfile(meta_path):
-                with open(meta_path) as f:
-                    saved_fp = json.load(f).get("fingerprint")
+            meta = snapshots.read_meta(qcow_dir, snap_file)
+            saved_fp = meta.get("fingerprint")
             if saved_fp is None:
                 logger.warning(
                     "Snapshot '%s' has no fingerprint metadata; cannot verify "
@@ -962,10 +960,16 @@ def run_config(
                 raise ValueError(
                     f"snapshot.boot_from='{snapshot_boot_from}': the boot-frozen "
                     f"config (kernel, env/append, arch, machine, nvram, netdevs, NICs, "
-                    f"pseudofile set) changed since this snapshot was saved, so "
-                    f"the restored guest state would be incoherent. Re-create the "
-                    f"snapshot (snapshot.save_at) or revert the config. "
+                    f"pseudofile set), the firmware's filesystem or Penguin's own guest "
+                    f"files (they change with its version) changed since this snapshot was "
+                    f"saved, so the restored guest state would be incoherent. Re-create the "
+                    f"snapshot (snapshot.save_at), or go back to what it was saved with. "
                     f"(saved {saved_fp[:12]} != current {fingerprint[:12]})")
+            if meta.get("kernel", kernel_hash) != kernel_hash:
+                raise snapshots.SnapshotError(
+                    f"{conf['core']['kernel']} is another build than the one snapshot "
+                    f"'{snapshot_boot_from}' was saved with. Save the snapshot again, or use the "
+                    "Penguin version that saved it")
             logger.info("Booting from snapshot '%s' in %s",
                         snapshot_boot_from, snapshot_disk.path)
         else:
@@ -981,7 +985,9 @@ def run_config(
             snap_tag = snap_cfg.get("tag", "boot")
             snapshots.check_tag(snap_tag)
             snapshot_disk = snapshots.SnapshotDisk.create(
-                qcow_dir, config_image, {"tag": snap_tag, "fingerprint": fingerprint},
+                qcow_dir, config_image,
+                {"tag": snap_tag, "fingerprint": fingerprint, "kernel": kernel_hash,
+                 "base": snapshots.image_id(config_image)},
                 yaml.dump(style_config_for_dump(conf), sort_keys=False,
                           default_flow_style=False, width=None, Dumper=CoreDumper))
             logger.info("This run can save snapshots; its disk is %s over %s (fingerprint %s)",
@@ -1410,6 +1416,15 @@ def run_config(
         if readiness is not None:
             readiness.telnet_up = telnet_gateway_proc is not None
             readiness.ssh_up = ssh_gateway_proc is not None
+
+    if snapshot_boot_from:
+        # QEMU exits by itself if it can't load the snapshot, so say it beforehand.
+        load_failed = os.path.join(out_dir, snapshots.FAILED_FILE)
+        with open(load_failed, "w") as f:
+            f.write(f"QEMU could not load snapshot '{snapshot_boot_from}' (its message is in the log "
+                    "above, or in qemu_stderr.txt). The snapshot is damaged, or was saved by a "
+                    "Penguin version with another QEMU. Save it again\n")
+        panda.on_machine_up = lambda: os.unlink(load_failed)
 
     logger.info("Launching rehosting")
 

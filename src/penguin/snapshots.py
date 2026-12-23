@@ -22,6 +22,7 @@ first one's file. So look a tag up with :func:`find`, never by file name.
 import errno
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -30,6 +31,7 @@ import tempfile
 from os.path import basename, isfile, join
 
 from penguin import getColoredLogger
+from penguin.common import CoreLoader, yaml
 
 logger = getColoredLogger("penguin.snapshots")
 
@@ -44,7 +46,8 @@ _UNSAVED = "unsaved_"
 RESERVE = 32 << 20
 
 #: In the results directory when a run that was to save a snapshot and stop
-#: (stop_after_save) has none: what went wrong. ``penguin run`` then fails.
+#: (stop_after_save) has none, or when QEMU could not load the one to restore:
+#: what went wrong. ``penguin run`` then fails.
 FAILED_FILE = ".snapshot_failed"
 
 
@@ -94,6 +97,57 @@ def snapshot_files(qcow_dir: str) -> dict[str, list[str]]:
     return found
 
 
+def image_id(path: str) -> str:
+    """Identifies a disk image made by gen_image. Its start is enough, and
+    quick: it holds the filesystem's UUID, which is new for every image."""
+    with open(path, "rb") as f:
+        head = hashlib.sha256(f.read(4 << 20))
+    head.update(str(os.path.getsize(path)).encode())
+    return head.hexdigest()
+
+
+def read_meta(qcow_dir: str, name: str) -> dict:
+    """The .meta.json of a snapshot file; empty if it has none."""
+    path = snapshot_path(qcow_dir, name, ".meta.json")
+    if not isfile(path):
+        return {}
+    try:
+        with open(path) as f:
+            return dict(json.load(f))
+    except (ValueError, TypeError) as e:
+        raise SnapshotError(f"{path} is damaged ({e}), so the snapshot can't be checked") from e
+
+
+def load_config(path: str) -> dict:
+    """The .config.yaml of a snapshot file."""
+    try:
+        with open(path) as f:
+            conf = yaml.load(f, Loader=CoreLoader)
+        if not isinstance(conf, dict) or not isinstance(conf.get("core"), dict):
+            raise ValueError("there is no config in it")
+    except (yaml.YAMLError, ValueError) as e:
+        raise SnapshotError(f"{path} is damaged: {e}. If the project's config is still the one the "
+                            "snapshot was made with, --ignore-saved-config restores with it") from e
+    return conf
+
+
+def check_base(qcow_dir: str, name: str) -> None:
+    """Raise SnapshotError if the image under a snapshot's disk is gone or not
+    the one it was made over. An image made again from the same files is not:
+    its filesystem has another UUID and layout, which the snapshot's disk and
+    the guest's memory don't fit."""
+    overlay = snapshot_path(qcow_dir, name)
+    base = image_info(overlay).get("backing-filename") or ""
+    path = join(qcow_dir, base)    # it can be absolute
+    if not isfile(path):
+        raise SnapshotError(f"{overlay} needs the disk image {path}, which is gone. "
+                            "Put it back, or save the snapshot again")
+    saved = read_meta(qcow_dir, name).get("base")
+    if saved is not None and saved != image_id(path):
+        raise SnapshotError(f"The disk image {path} is not the one that {overlay} was saved with: it "
+                            "was made again or changed since. Save the snapshot again")
+
+
 def find(qcow_dir: str, tag: str) -> str:
     """Name of the snapshot file that holds ``tag``. Raises SnapshotError,
     listing the tags that do exist, if there is none."""
@@ -103,11 +157,21 @@ def find(qcow_dir: str, tag: str) -> str:
     for name, tags in files.items():
         if tag in tags:
             return name
-    have = sorted({t for tags in files.values() for t in tags})
-    raise SnapshotError(
-        f"There is no snapshot '{tag}' in {qcow_dir}. "
-        + (f"Available: {', '.join(have)}" if have else
-           "It has no snapshots at all; set core.snapshot.save_at and run to make one"))
+    if isfile(own := snapshot_path(qcow_dir, tag)):
+        raise SnapshotError(f"{own} is damaged: there is no snapshot '{tag}' in it. "
+                            "Save the snapshot again")
+    have = sorted({t for tags in files.values() for t in tags if t})
+    # A file can hold more tags than the one in its name, so it may have been in one of these.
+    damaged = [path for path in sorted(glob.glob(snapshot_path(glob.escape(qcow_dir), "*")))
+               if not any(files.get(basename(path)[len("snapshot_"):-len(_OVERLAY)], ()))]
+    message = f"There is no snapshot '{tag}' in {qcow_dir}. "
+    if have:
+        message += f"Available: {', '.join(have)}. "
+    if damaged:
+        message += f"Damaged, with no snapshots left in it: {', '.join(damaged)}"
+    elif not have:
+        message += "It has no snapshots at all; set core.snapshot.save_at and run to make one"
+    raise SnapshotError(message.rstrip(". "))
 
 
 class SnapshotDisk:

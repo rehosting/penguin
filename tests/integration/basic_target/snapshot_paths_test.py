@@ -516,6 +516,13 @@ def _ticks(project, more_than=0, wait=40):
         time.sleep(1)
 
 
+def _overwrite_middle(path):
+    """Damage the guest state, but not the list of snapshots at the end."""
+    with open(path, "r+b") as f:
+        f.seek(2 << 20)
+        f.write(b"\xa5" * (path.stat().st_size - (4 << 20)))
+
+
 def run_safety(image, arch, kernel):
     slug = f"{arch}_{kernel}_safety"
     cname = f"{slug}_s"
@@ -610,6 +617,21 @@ def run_safety(image, arch, kernel):
         _expect("without losing the other", _tags(image, project) == both)
     finally:
         _kill_bg(cname, proc)
+
+    logger.info(f"[{slug}] snapshots that can't be used")
+    qcows = project / "qcows"
+    [base] = qcows.glob("image_*.qcow2")
+    for name, path, damage, message in (
+            ("cut", qcows / "snapshot_warm.qcow2", lambda p: os.truncate(p, p.stat().st_size // 2), "Damaged, "),
+            ("nobase", base, Path.unlink, "which is gone"),
+            ("ram", qcows / "snapshot_warm.qcow2", _overwrite_middle, "QEMU could not load snapshot 'warm2'")):
+        shutil.copy2(path, project / "good")
+        damage(path)
+        rc = penguin(image, "run", cfg, "--from-snapshot", "warm2", log=f"snappaths_{slug}_{name}.txt",
+                     name=cname, check=False)
+        shutil.move(project / "good", path)
+        _expect(f"{name}: refused with a reason", message in text(name) and "READY guest=" not in text(name))
+        logger.info(f"exit status {rc}")
 
     logger.info(f"[{slug}] pack a second tag")
     work = str(proj_dir / "projects")
