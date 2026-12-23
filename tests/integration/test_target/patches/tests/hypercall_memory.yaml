@@ -1,0 +1,28 @@
+# The host reads a send_hypercall request through the CPU's address translation.
+# On MIPS that is only the TLB, so a request can be mapped and still unreadable
+# for the host; it must then be asked for again, and never be run with missing
+# arguments, be run twice, or end the run. Memory that is really not mapped must
+# give the guest a failure.
+plugins:
+  hypercall_memory_test: {}
+  verifier:
+    conditions:
+      hypercall_memory:
+        type: file_contains
+        file: console.log
+        string: "/tests/hypercall_memory.sh PASS"
+      hypercall_memory_host:
+        type: file_contains
+        file: hypercall_memory_test.txt
+        string: "passed: 200 requests"
+
+static_files:
+  /tests/hypercall_memory.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      rc=0
+      /igloo/utils/test_hypercall_memory evicted 200 || rc=1
+      /igloo/utils/test_hypercall_memory unmapped || rc=1
+      exit $rc
+    mode: 73

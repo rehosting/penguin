@@ -13,6 +13,19 @@ Features
 - Handles architecture-specific pointer sizes and endianness.
 - Provides error handling and logging for robust operation.
 
+Unreadable guest memory
+-----------------------
+
+The guest passes user addresses, and the host reads them through the CPU's
+current address translation. On MIPS that is only the TLB, which the guest
+kernel fills in software: if another process runs between the helper touching
+its buffers and the hypercall, their entries can be gone and the host cannot
+read memory that is mapped and valid. The host cannot fault it back in, so it
+returns ``RETRY`` without running the handler, and the guest helper touches the
+memory and issues the hypercall again (see ``hc()`` in
+``guest-utils/native/hypercall.h``). After ``MAX_TRIES`` the call is given up:
+an error is logged and the helper exits with status 255.
+
 Example Usage
 -------------
 
@@ -45,6 +58,19 @@ from penguin import Plugin, plugins
 from penguin.plugin_manager import resolve_bound_method_from_class
 from typing import Callable, Union, Tuple, Dict, Any
 
+# Return value that makes the guest's hc() touch its memory and call again.
+# Must match guest-utils/native/hypercall.h.
+RETRY = 0xDEADBEEF
+# Return value for a call that was given up: the helper exits with status 255.
+FAILED = -1
+# Tries per call. A try only fails if the guest was interrupted within a few
+# instructions, so a second one nearly always works. The bound is for memory
+# that is really not there. Keep it small: helpers built before every page was
+# touched read 4 bytes further into each argument on each try.
+MAX_TRIES = 8
+# Size of the helper's output buffer.
+OUTPUT_SIZE = 0x1000
+
 
 class SendHypercall(Plugin):
     """
@@ -72,6 +98,8 @@ class SendHypercall(Plugin):
         self.registered_events: Dict[str, Callable[...,
                                                    Tuple[int, Union[str, bytes]]]] = {}
         self._unhandled_warned: set = set()
+        # (buf_addr, buf_num_ptrs) -> tries that found unreadable memory
+        self._failed_tries: Dict[Tuple[int, int], int] = {}
         plugins.subscribe(
             plugins.Events, "igloo_send_hypercall", self.on_send_hypercall)
 
@@ -114,6 +142,30 @@ class SendHypercall(Plugin):
             raise ValueError(f"Already subscribed to event {event}")
         self.registered_events[event] = callback
 
+    def _ask_again(self, cpu: Any, call: Tuple[int, int]) -> bool:
+        """
+        Make the guest touch its memory and repeat ``call``.
+
+        Returns
+        -------
+        bool
+            False if the call has used up its tries.
+        """
+        tries = self._failed_tries.pop(call, 0) + 1
+        if tries >= MAX_TRIES:
+            return False
+        self._failed_tries[call] = tries
+        self.panda.arch.set_retval(cpu, RETRY)
+        return True
+
+    def _output_mapped(self, cpu: Any, out_addr: int) -> bool:
+        """Whether the host can reach the guest's whole output buffer."""
+        try:
+            plugins.mem.read_bytes_panda(cpu, out_addr, OUTPUT_SIZE)
+        except ValueError:
+            return False
+        return True
+
     def on_send_hypercall(self, cpu: Any, buf_addr: int,
                           buf_num_ptrs: int) -> None:
         """
@@ -136,23 +188,35 @@ class SendHypercall(Plugin):
         """
         arch_bytes = self.panda.bits // 8
 
-        # Read list of pointers
-        buf_size = buf_num_ptrs * arch_bytes
-        buf = plugins.mem.read_bytes_panda(cpu, buf_addr, buf_size)
-
-        # Unpack list of pointers
+        call = (buf_addr, buf_num_ptrs)
         word_char = "I" if arch_bytes == 4 else "Q"
         endianness = ">" if getattr(self.panda, "endianness", "little") == "big" else "<"
-        ptrs = struct.unpack_from(
-            f"{endianness}{buf_num_ptrs}{word_char}", buf)
-        str_ptrs, out_addr = ptrs[:-1], ptrs[-1]
 
-        # Read command and arg strings
         try:
-            strs = [plugins.mem.read_str_panda(cpu, ptr) for ptr in str_ptrs]
-        except ValueError:
-            self.logger.error("Failed to read guest memory. Skipping")
+            # Read list of pointers
+            buf = plugins.mem.read_bytes_panda(
+                cpu, buf_addr, buf_num_ptrs * arch_bytes)
+            ptrs = struct.unpack_from(
+                f"{endianness}{buf_num_ptrs}{word_char}", buf)
+            str_ptrs, out_addr = ptrs[:-1], ptrs[-1]
+
+            # Read command and arg strings
+            strs = [plugins.mem.read_str_panda(cpu, ptr, required=True)
+                    for ptr in str_ptrs]
+        except ValueError as e:
+            if not self._ask_again(cpu, call):
+                self.logger.error(
+                    f"send_hypercall: could not read the arguments from guest "
+                    f"memory in {MAX_TRIES} tries ({e}). The command was not "
+                    f"run and the guest gets a failure")
+                self.panda.arch.set_retval(cpu, FAILED)
             return
+        # Check the output buffer before the handler runs, so that a retry
+        # never runs it twice. On the last try go ahead: a caller's buffer may
+        # be smaller than the helper's, and the output may still fit.
+        if not self._output_mapped(cpu, out_addr) and self._ask_again(cpu, call):
+            return
+        self._failed_tries.pop(call, None)
         cmd, args = strs[0], strs[1:]
 
         # Simulate command
@@ -185,5 +249,12 @@ class SendHypercall(Plugin):
 
         # Send output to guest
         out_bytes = out if isinstance(out, bytes) else out.encode()
-        plugins.mem.write_bytes_panda(cpu, out_addr, out_bytes)
+        try:
+            plugins.mem.write_bytes_panda(cpu, out_addr, out_bytes)
+        except ValueError as e:
+            self.logger.error(
+                f"send_hypercall: {cmd} ran, but its output could not be "
+                f"written to guest memory at {out_addr:#x} ({e}). The guest "
+                f"gets a failure")
+            ret_val = FAILED
         self.panda.arch.set_retval(cpu, ret_val)

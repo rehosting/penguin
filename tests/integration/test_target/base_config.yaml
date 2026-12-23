@@ -40,6 +40,7 @@ patches:
   - ./patches/tests/compat_pseudofile_semantics.yaml
   - ./patches/tests/compat_dev_collision.yaml
   - ./patches/tests/hypercall.yaml
+  - ./patches/tests/hypercall_memory.yaml
   - ./patches/tests/portalcall.yaml
   - ./patches/tests/exec_nowait.yaml
   - ./patches/tests/penguest.yaml
