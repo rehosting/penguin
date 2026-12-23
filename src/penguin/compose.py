@@ -391,6 +391,40 @@ DEFAULT_TELNET_PORT_BLOCK_SIZE = 100
 DEFAULT_VSOCK_CID_BASE = 16
 
 
+def drop_empty_output_dir(output_dir: str) -> None:
+    """
+    Remove a directory from :func:`next_numbered_output_dir` if nothing was
+    written to it, and point ``latest`` at the newest one that is left. A
+    directory with files in it stays.
+    """
+    try:
+        os.rmdir(output_dir)
+    except OSError:
+        return
+    base_dir, name = os.path.split(output_dir)
+    latest_dir = os.path.join(base_dir, "latest")
+    try:
+        if os.readlink(latest_dir) != f"./{name}":
+            return  # another run has set it since
+        left = [int(n) for n in os.listdir(base_dir)
+                if n.isdigit() and os.path.isdir(os.path.join(base_dir, n))]
+        if left:
+            _point_latest_at(base_dir, max(left))
+        else:
+            os.unlink(latest_dir)
+    except OSError as e:
+        logger.warning(f"Could not update {latest_dir}: {e}")
+
+
+def _point_latest_at(base_dir: str, idx: int) -> None:
+    # Renamed into place, so another run never finds the link missing or taken.
+    new_link = os.path.join(base_dir, f".latest.{idx}")
+    if os.path.lexists(new_link):
+        os.unlink(new_link)
+    os.symlink(f"./{idx}", new_link)
+    os.replace(new_link, os.path.join(base_dir, "latest"))
+
+
 def next_numbered_output_dir(base_dir: str) -> str:
     """
     Allocate base_dir/<N> and update base_dir/latest -> ./<N>.
@@ -429,12 +463,7 @@ def next_numbered_output_dir(base_dir: str) -> str:
         raise RuntimeError(
             f"Cannot update latest symlink because path exists and is not a symlink: {latest_dir}"
         )
-    # Renamed into place, so another run never finds the link missing or taken.
-    new_link = os.path.join(base_dir, f".latest.{idx}")
-    if os.path.lexists(new_link):
-        os.unlink(new_link)
-    os.symlink(f"./{idx}", new_link)
-    os.replace(new_link, latest_dir)
+    _point_latest_at(base_dir, idx)
 
     return output_dir
 

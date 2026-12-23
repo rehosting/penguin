@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 
 import click
-import contextlib
 import logging
 import os
 import shutil
@@ -28,7 +27,7 @@ from . import snapshots
 from penguin.penguin_config import load_config
 
 from .plugin_manager import find_local_plugins
-from .compose import next_numbered_output_dir, run_compose, scaffold_compose
+from .compose import drop_empty_output_dir, next_numbered_output_dir, run_compose, scaffold_compose
 from .utils_cli import utils as _utils_group
 
 logger = getColoredLogger("penguin")
@@ -684,9 +683,9 @@ Once you have created an initial configuration you can view and edit it if neces
 To run a configuration, use the "run" subcommand. This will run the rehosting as specified in the configuration file and
 report dynamic analysis results in a "results directory." By default this directory will be within the project directory
 at <project directory>/results/<auto-incrementing number>.  You can also specify an output directory with the --output
-flag and replace an existing directory with --force.
+flag; one that is not empty is refused unless --force is given, which deletes what is in it.
 
-    penguin run projects/your_fw/config.yaml --output projects/your_fw/results/0
+    penguin run projects/your_fw
 
 Some dynamic analysis output will be logged into the results directory *during* the emulation, for example the file `console.log`
 within the directory will be updated as console output is produced from the guest. Other output will be generated after the emulation
@@ -903,6 +902,24 @@ def run(ctx, project_dir, config, output, force, timeout, auto, from_snapshot,
                                  from_snapshot, ignore_saved_config)], "run")
 
 
+def _empty_output_dir(output, project_dir, config):
+    """Delete ``output`` for ``penguin run --force``, once nothing that is
+    known now would stop the run."""
+    # Compared as files: the wrapper can map one directory under two names.
+    project = Path(project_dir).resolve()
+    if any(os.path.samefile(output, p) for p in (project, *project.parents)):
+        raise click.ClickException(
+            f"--output {output} is the project directory or contains it; "
+            "--force would delete the project. Choose another directory.")
+    _validate_project(project_dir, config)  # stops at a mistake in the config
+    try:
+        shutil.rmtree(output)
+    except OSError as e:
+        raise click.ClickException(
+            f"Could not delete everything in the output directory {output}: {e}. "
+            "Some of it may be deleted already.")
+
+
 def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
          ignore_saved_config):
     _startup_checks(ctx.obj['VERBOSE'])
@@ -920,7 +937,7 @@ def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
             raise click.ClickException(
                 f"Output directory is not empty: {output}. Use --force to delete what is in it."
             )
-        shutil.rmtree(output, ignore_errors=True)
+        _empty_output_dir(output, project_dir, config)
 
     allocated = output is None
     if allocated:
@@ -939,8 +956,6 @@ def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
         )
 
     snapshot_failed = os.path.join(output, snapshots.FAILED_FILE)
-    if os.path.exists(snapshot_failed):
-        os.unlink(snapshot_failed)   # from an earlier run into the same --output
     try:
         end_reason = run_from_config(project_dir, config, output, timeout=timeout, verbose=ctx.obj['VERBOSE'],
                                      from_snapshot=from_snapshot, ignore_saved_config=ignore_saved_config)
@@ -951,9 +966,8 @@ def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
     finally:
         if allocated:
             # A run that stopped before it wrote anything (say, for a mistake
-            # in its config) leaves no results directory. rmdir keeps others.
-            with contextlib.suppress(OSError):
-                os.rmdir(output)
+            # in its config) leaves no results directory.
+            drop_empty_output_dir(output)
     # With stop_after_save, or a restore, the snapshot is what the run was for.
     if os.path.exists(snapshot_failed) and not _exit_status(end_reason):
         raise click.ClickException(Path(snapshot_failed).read_text().strip())

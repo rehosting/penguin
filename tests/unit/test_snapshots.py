@@ -535,15 +535,17 @@ def test_run_fails_when_its_snapshot_did(tmp_path, monkeypatch, reason, raises):
 
     def emulate(*a, **kw):
         assert not marker.exists()
+        out.mkdir(exist_ok=True)    # --force deleted it
         if kw["from_snapshot"] is None:
             marker.write_text("snapshot 'warm' was not saved: disk full\n")
         return reason
     monkeypatch.setattr(penguin_main, "run_from_config", emulate)
     monkeypatch.setattr(penguin_main, "_startup_checks", lambda v: None)
+    monkeypatch.setattr(penguin_main, "_validate_project", lambda *a: {})
     ctx = SimpleNamespace(obj={"VERBOSE": False})
 
     def run(from_snapshot):
-        return penguin_main._run(ctx, str(tmp_path), None, str(out), False, 1, from_snapshot, False)
+        return penguin_main._run(ctx, str(tmp_path), None, str(out), True, 1, from_snapshot, False)
     if raises:
         with pytest.raises(penguin_main.click.ClickException, match="disk full") as e:
             run(None)
