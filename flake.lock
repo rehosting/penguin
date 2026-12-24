@@ -440,11 +440,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1789590692,
-        "narHash": "sha256-Xl8YkjvfeoIEz3yEXnWhOvJyo8EF9s4a1EW3UQZE9hs=",
+        "lastModified": 1797005450,
+        "narHash": "sha256-Vob0qkpIi/uHLwi1B3Gg/POj7MBUT+KkFQeKDXVSkPo=",
         "owner": "rehosting",
         "repo": "vpnguin",
-        "rev": "e6e7a60bd2ed81c5660c578dbb5ab284d5967724",
+        "rev": "202f81487099260e6a7cfc5f1af6adcb517df88b",
         "type": "github"
       },
       "original": {

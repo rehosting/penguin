@@ -31,6 +31,8 @@ Arguments
     For example:
         IGLOO_VPN_PORT_MAPS="TCP:80:192.168.0.1:80,udp:20002:192.168.0.1:20002"
     This maps TCP port 80 on the host to TCP port 80 on the guest at 192.168.0.1, and UDP port 20002 on the host to UDP port 20002 on the guest at 192.168.0.1.
+    A mapped host port is reserved: no other service of that protocol is given it. A service that binds 0.0.0.0 is reachable
+    through the map of each address, and on another host port for 0.0.0.0 itself unless that has a map too.
     If not provided as an argument, the plugin will look for it in the environment variables. If neither is set, default port mapping logic is used.
 - spoof (dict, optional): Source IP spoofing configuration.
 - conf (dict): Configuration dictionary for the emulation environment.
@@ -41,6 +43,7 @@ Plugin Interface
 - Registers for the "on_bind" event to dynamically bridge guest network binds.
 - Publishes "on_bind" events for other plugins to react to new host-exposed services.
 - Writes bridge information to a CSV file in the output directory.
+- Writes the host VPN's own messages to ``vpn_host.log`` there, and reports a host port it could not open.
 
 Overall Purpose
 ---------------
@@ -58,7 +61,7 @@ import subprocess
 import tempfile
 import jc
 import threading
-from contextlib import closing
+from contextlib import closing, suppress
 from os import environ as env
 from os import geteuid
 from os.path import join
@@ -127,6 +130,11 @@ BRIDGE_FILE = "vpn_bridges.csv"
 # from the run's serial-console details.)
 ENDPOINTS_FILE = "endpoints.txt"
 GUEST_IP_FILE = "guest_ip"
+
+# What the host VPN prints. This one means that a bridge is not reachable.
+HOST_VPN_LOG = "vpn_host.log"
+_ANSI_STYLE = re.compile(r"\x1b\[[0-9;]*m")
+_BIND_FAILED = re.compile(r"unable to bind external address \S*:(\d+)/(tcp|udp): (.*)")
 
 
 def _sanitize_label(text) -> str:
@@ -319,6 +327,8 @@ class VPN(Plugin):
         # is regenerated as bridges are established.
         self._write_endpoints()
 
+        threading.Thread(target=self._follow_host_vpn, args=(self.host_vpn.stdout,), daemon=True).start()
+
         # Whenever NetBinds detects a bind, we'll set up bridges
         plugins.subscribe(plugins.NetBinds, "on_bind", self.on_bind)
 
@@ -432,8 +442,43 @@ class VPN(Plugin):
             self.logger.info(f"VPN logging traffic to {pcap_path}")
             host_vpn_cmd.extend(["-l", pcap_path])
         self.host_vpn = subprocess.Popen(ignoring_graceful_stop(host_vpn_cmd),
-                                         stdout=subprocess.DEVNULL, stderr=None)
+                                         stdout=subprocess.PIPE, stderr=None)
         running_vpns.append(self.host_vpn)
+
+    def _follow_host_vpn(self, output) -> None:
+        """
+        Copy the host VPN's output to its log, and act on a failed bind. Runs
+        in a thread of its own until the host VPN exits.
+
+        Args:
+            output: The host VPN's standard output, a binary stream.
+        """
+        with open(join(self.outdir, HOST_VPN_LOG), "w", buffering=1) as log:
+            for raw in output:
+                line = _ANSI_STYLE.sub("", raw.decode(errors="replace"))
+                with suppress(OSError):  # keep reading, or the host VPN would block
+                    log.write(line)
+                if m := _BIND_FAILED.search(line):
+                    self._bind_failed(m[2], int(m[1]), m[3])
+
+    def _bind_failed(self, sock_type: str, host_port: int, reason: str) -> None:
+        """
+        The host VPN could not open a host port we gave it: say so, and take
+        the bridge out of the endpoints listing.
+        """
+        with self.port_map_lock:
+            for (proto, ip, guest_port), info in self.bridges_made.items():
+                if (proto, info["host_port"]) == (sock_type, host_port):
+                    info["failed"] = True
+                    self.logger.error(
+                        f"{info['procname']} ({proto} {ip}:{guest_port}) is NOT reachable: "
+                        f"host port {host_port} could not be opened: {reason}")
+        with self.lock:
+            self._write_endpoints()
+
+    # Guards active_listeners, seen_ips and wild_ips: binds are announced from
+    # several threads. Never held while bridging or publishing.
+    bind_lock = threading.Lock()
 
     def on_bind(self, sock_type: str, ipvn: int, ip: str, port: int, procname: str) -> None:
         """
@@ -450,58 +495,55 @@ class VPN(Plugin):
             # Ephemeral ports - not sure how to handle these
             return
 
-        listener_key = (sock_type, ip, port)
-        if listener_key in self.active_listeners:
-            # Already forwarding this proto+ip+port
+        # Update the sets and decide what to bridge in one step, so that of a
+        # wildcard and an address announced at the same time, exactly one call
+        # bridges the pair.
+        rebridge = []  # what this bind adds besides itself
+        with self.bind_lock:
+            listener_key = (sock_type, ip, port)
+            if listener_key in self.active_listeners:
+                # Already forwarding this proto+ip+port
+                return
+            self.active_listeners.add(listener_key)
+
+            if ipvn == 4:  # Only handling IPv4 wildcards like this for now
+                if ip == "0.0.0.0":
+                    self.wild_ips.add((sock_type, port, procname))
+                    # This service on each previously seen ip
+                    rebridge = [(sock_type, seen_ip, port, procname) for seen_ip in self.seen_ips]
+                elif ip not in self.seen_ips:
+                    self.seen_ips.add(ip)
+                    # Each previously seen wildcard service on this ip
+                    rebridge = [(proto, ip, wild_port, name) for proto, wild_port, name in self.wild_ips]
+
+        this_bind = (sock_type, ip, port, procname)
+        for bind in [this_bind, *rebridge] if ip == "0.0.0.0" else [*rebridge, this_bind]:
+            self._bridge_and_publish(*bind, ipvn)
+
+    def _bridge_and_publish(self, sock_type: str, ip: str, port: int, procname: str, ipvn: int) -> None:
+        """Bridge one service and tell the other plugins. A service that can't
+        be bridged is reported and doesn't stop the ones after it."""
+        try:
+            host_port = self.bridge(sock_type, ip, port, procname, ipvn)
+        except RuntimeError as e:
+            self.logger.error(f"{procname} ({sock_type} {ip}:{port}) is NOT reachable: {e}")
             return
-
-        self.active_listeners.add(listener_key)
-
-        if ipvn == 4:  # Only handling IPv4 wildcards like this for now
-            if ip == "0.0.0.0":
-                # First run normal callback with 0.0.0.0 IP
-                host_port = self.bridge(sock_type, ip, port, procname, ipvn)
-                plugins.publish(self, "on_bind", sock_type, ip, port, host_port, self.exposed_ip, procname)
-
-                # Add wild_ips
-                self.wild_ips.add((sock_type, port, procname))
-
-                # Bridge for each previously seen ip
-                for seen_ip in self.seen_ips:
-                    host_port = self.bridge(sock_type, seen_ip, port, procname, ipvn)
-                    plugins.publish(self, "on_bind", sock_type, seen_ip, port, host_port, self.exposed_ip, procname)
-                return  # Skip the final call to bridge / trigger ppp callback
-
-            elif ip not in self.seen_ips:
-                # Find all wild_ips, log this IP
-                self.seen_ips.add(ip)
-
-                # For any previously-wild_ip service, bridge it with this new IP.
-                # These loop targets must not reuse this function's parameter
-                # names: a loop variable leaks into the enclosing scope, so
-                # binding `sock_type` here would clobber the real bind's
-                # protocol before it is used below.
-                for wild_sock_type, seen_port, seen_procname in self.wild_ips:
-                    host_port = self.bridge(
-                        wild_sock_type, ip, seen_port, seen_procname, ipvn
-                    )  # If unsupported or guest-host ports actually match, we skip this
-                    plugins.publish(self, "on_bind", wild_sock_type, ip, seen_port, host_port, self.exposed_ip, seen_procname)
-
-        host_port = self.bridge(sock_type, ip, port, procname, ipvn)
         plugins.publish(self, "on_bind", sock_type, ip, port, host_port, self.exposed_ip, procname)
 
     def save_state(self):
         """Capture the active bridges (and IP-discovery state) so they can be
         re-established on the same host ports after a snapshot restore."""
+        with self.bind_lock:
+            seen_ips, wild_ips = sorted(self.seen_ips), [list(w) for w in self.wild_ips]
         return {
             "bridges": [
                 {"sock_type": k[0], "ip": k[1], "guest_port": k[2],
                  "procname": v["procname"], "ipvn": v["ipvn"],
                  "host_port": v["host_port"]}
-                for k, v in self.bridges_made.items()
+                for k, v in dict(self.bridges_made).items()
             ],
-            "seen_ips": sorted(self.seen_ips),
-            "wild_ips": [list(w) for w in self.wild_ips],
+            "seen_ips": seen_ips,
+            "wild_ips": wild_ips,
         }
 
     def load_state(self, data) -> None:
@@ -519,17 +561,17 @@ class VPN(Plugin):
         data = self._restore_data
         if not data:
             return
-        self.seen_ips.update(data.get("seen_ips", []))
-        for w in data.get("wild_ips", []):
-            self.wild_ips.add(tuple(w))
         bridges = data.get("bridges", [])
+        with self.bind_lock:
+            self.seen_ips.update(data.get("seen_ips", []))
+            self.wild_ips.update(tuple(w) for w in data.get("wild_ips", []))
+            self.active_listeners.update((b["sock_type"], b["ip"], b["guest_port"]) for b in bridges)
         self.logger.info("Re-establishing %d VPN bridge(s) after restore of '%s'",
                          len(bridges), tag)
         for b in bridges:
             key = (b["sock_type"], b["ip"], b["guest_port"])
             # Pin the same host port so URLs are stable across restore.
             self.fixed_maps[key] = b["host_port"]
-            self.active_listeners.add(key)
             try:
                 host_port = self.bridge(b["sock_type"], b["ip"], b["guest_port"],
                                         b["procname"], b["ipvn"])
@@ -569,6 +611,9 @@ class VPN(Plugin):
         elif guest_port < 1024 and not self.has_perms:
             host_port = self._find_free_port(guest_port, sock_type)
             reason = f"{guest_port} is privileged and user cannot bind"
+        elif self._is_reserved(guest_port, sock_type):
+            host_port = self._find_free_port(guest_port, sock_type)
+            reason = f"{guest_port} is reserved by a fixed mapping"
         elif not self._is_port_available(guest_port, sock_type):
             host_port = self._find_free_port(guest_port, sock_type)
             reason = f"{guest_port} is already in use"
@@ -669,6 +714,7 @@ class VPN(Plugin):
                 (key[0], _sanitize_label(key[1]), key[2],
                  info["host_port"], _sanitize_label(info["procname"]))
                 for key, info in dict(self.bridges_made).items()
+                if not info.get("failed")
             ),
             key=lambda r: (r[0], r[2]),
         )
@@ -693,6 +739,11 @@ class VPN(Plugin):
             int: Host port mapped to the guest socket.
         """
         with self.port_map_lock:
+            made = self.bridges_made.get((sock_type, ip, guest_port))
+            if made is not None and not made.get("failed"):
+                # A wildcard service was already bridged for this address. A
+                # fixed host port could not be given out a second time.
+                return made["host_port"]
             host_port = self.map_bound_socket(sock_type, ip, guest_port, procname)
             self.mapped_ports.add((sock_type, host_port))
             self.bridges_made[(sock_type, ip, guest_port)] = {
@@ -728,7 +779,7 @@ class VPN(Plugin):
         MAX_OFFSET_ATTEMPTS = 66
 
         if requested_port > MAX_PORT:
-            return self._get_random_port(sock_type)
+            return self._random_unreserved_port(sock_type)
 
         # Outer loop: The "shift" (0, 1, 2...)
         for small_offset in range(MAX_OFFSET_ATTEMPTS):
@@ -751,13 +802,24 @@ class VPN(Plugin):
                 # We use a helper to try and bind.
                 # Check if the port is available for binding.
                 # This ensures the port is free and not currently in use.
-                if self._is_port_available(current_port, sock_type):
+                if not self._is_reserved(current_port, sock_type) and self._is_port_available(current_port, sock_type):
                     return current_port
 
                 current_port += STRIDE
 
         # Fallback: Ask OS for a random ephemeral port
-        return self._get_random_port(sock_type)
+        return self._random_unreserved_port(sock_type)
+
+    def _is_reserved(self, port: int, sock_type: str) -> bool:
+        """Whether a fixed mapping names this host port, so that only the
+        service it names may have it."""
+        return any(key[0] == sock_type and host_port == port for key, host_port in list(self.fixed_maps.items()))
+
+    def _random_unreserved_port(self, sock_type: str) -> int:
+        """A host port chosen by the OS that no fixed mapping names."""
+        while self._is_reserved(port := self._get_random_port(sock_type), sock_type):
+            pass
+        return port
 
     @staticmethod
     def _can_bind_privileged() -> bool:
@@ -805,10 +867,13 @@ class VPN(Plugin):
         # First check our mapped ports
         if (sock_type, port) in self.mapped_ports:
             return False
+        # Then try what the host VPN will do: bind every address, with
+        # SO_REUSEADDR for TCP only.
         with closing(socket.socket(socket.AF_INET, self._socket_kind(sock_type))) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if sock_type != "udp":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                sock.bind(("localhost", port))
+                sock.bind(("0.0.0.0", port))
                 return True
             except OSError:
                 return False
@@ -824,8 +889,7 @@ class VPN(Plugin):
             int: The ephemeral port assigned by the OS.
         """
         with closing(socket.socket(socket.AF_INET, cls._socket_kind(sock_type))) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("localhost", 0))
+            s.bind(("0.0.0.0", 0))
             return s.getsockname()[1]
 
     def uninit(self) -> None:
