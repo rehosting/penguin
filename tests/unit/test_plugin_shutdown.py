@@ -83,9 +83,9 @@ def test_work_started_after_the_request_does_not_extend_the_wait(manager, monkey
     assert ended_after(manager, 5) == 1
 
 
-def test_fetch_web_says_how_long_its_queue_takes(tmp_path, manager):
-    # A fetch_delay over SHUTDOWN_WAIT used to be cut off mid-delay, and binds
-    # are fetched one at a time.
+def test_fetch_web_says_how_long_its_fetches_take(tmp_path, manager):
+    # A fetch_delay over SHUTDOWN_WAIT used to be cut off mid-delay. Fetches run
+    # side by side, so a second bind takes no longer than the first.
     release = threading.Event()
     lp = load_fetch_web(tmp_path, manager, lambda *a: release.wait(5), fetch_delay=300)
     try:
@@ -93,8 +93,8 @@ def test_fetch_web_says_how_long_its_queue_takes(tmp_path, manager):
         lp.dispatch("on_bind", *BIND)
         lp.dispatch("on_bind", "tcp", "192.168.0.2", 443, 8443, "127.0.0.1", "httpd")
         first, second = [w.due - now for w in manager._pending_work]
-        assert first >= 330
-        assert second >= 660
+        assert 330 <= first < 660
+        assert 330 <= second < 660
     finally:
         release.set()
 
