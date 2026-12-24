@@ -134,7 +134,6 @@ def test_arch_end(name, expected):
 def test_runtime_lookups_use_base_arch(arch, base):
     from penguin.q_config import load_q_config
     from penguin.abi_info import arch_abi_info
-    from penguin import penguin_prep
 
     q = load_q_config({"core": {"arch": arch}})
     assert q["cpu"] == "Octeon68XX"                       # #849
@@ -142,7 +141,6 @@ def test_runtime_lookups_use_base_arch(arch, base):
     assert q["arch"] == arch_registry.qemu_arch(base)
     assert arch_registry.base_arch(arch) == base          # qemu lib, ISF, unwind
     assert arch_abi_info(arch) == arch_abi_info(base)
-    assert penguin_prep.ARCH_ABI_INFO[arch_registry.spec(arch).abi_key] is penguin_prep.ARCH_ABI_INFO[base]
 
 
 def test_non_variant_base_is_itself():

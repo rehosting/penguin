@@ -22,6 +22,7 @@ from penguin.penguin_config import _vpn_enabled, load_config
 from .guest_nics import plan_nics
 from .plugin_manager import ArgsBox
 from .utils import hash_image_inputs, get_file_hash, get_penguin_kernel_version, boot_fingerprint
+from .penguin_prep import prep_config
 from .q_config import load_q_config, ROOTFS
 from .boot_env import partition_boot_env
 from . import arch_registry
@@ -1336,6 +1337,12 @@ def run_config(
         from apis.hypercall import Hypercall
         plugins.load(Hypercall, args)
     plugins.load_plugins(conf_plugins)
+
+    # After every plugin has loaded, because nvram2 merges the values saved by
+    # earlier runs into conf["nvram"]. LiveImage reads static_files later, when
+    # the guest asks for them.
+    prep_config(conf, Path(proj_dir).resolve() / "qcows" / "cache", proj_dir=proj_dir,
+                build_log_path=os.path.join(out_dir, "lib_inject_build.log"))
 
     # When booting from a snapshot, rehydrate host-side plugin state now that
     # all plugins are loaded but before the guest resumes (panda.run below).

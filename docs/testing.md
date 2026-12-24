@@ -62,8 +62,8 @@ assert "httpd" in (tmp_path / "netbinds.csv").read_text()
 - **`lp.finalize()`** runs the plugin's `uninit()` — many plugins flush their
   final output file there.
 - **`call_init=False`** stops construction after `__preinit__` (skips
-  `__init__`). Use it when `__init__` does host-impossible I/O (e.g. `nvram2`
-  shells out to `clang-20`): the class still imports so class-body decorators
+  `__init__`). Use it when `__init__` does host-impossible I/O (e.g. `kffi`
+  reads the image's driver symbols): the class still imports so class-body decorators
   register, and your test sets the handful of attributes the handlers need.
 
 ### `drive(gen, responses=..., collect=True)` — run a portal generator
