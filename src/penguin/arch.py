@@ -109,13 +109,17 @@ def _elf_bits(header):
     return 64 if header.e_ident["EI_CLASS"] == "ELFCLASS64" else 32
 
 
+EF_ARM_ABI_FLOAT_HARD = 0x400
+
+
 def _identify_arm_arch(elf):
     """
     Check for hard/soft float
     """
     attrs = elf.get_section_by_name(".ARM.attributes")
     hf = (
-        False
+        # No section headers: go by the flag that linkers set in the ELF header
+        bool(elf.header["e_flags"] & EF_ARM_ABI_FLOAT_HARD)
         if attrs is None
         else any(
             (attr.tag, attr.value) == ("TAG_ABI_VFP_ARGS", 1)

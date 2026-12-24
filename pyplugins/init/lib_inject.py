@@ -51,8 +51,11 @@ class LibInjectSymlinks(InitPlugin):
             with open(resolve_in_root(self.filesystem_root_path, rel), 'rb') as file:
                 try:
                     e = ELFFile(file)
-                except ELFError:
-                    # Not an ELF. It could be, for example, a GNU ld script.
+                except ELFError as err:
+                    # It could be, for example, a GNU ld script.
+                    file.seek(0)
+                    if file.read(4) == b"\x7fELF":
+                        logger.warning(f"Could not read {p} ({err}). Programs that use it run without lib_inject")
                     continue
 
                 # Assume `arch_filter` is a function that extracts the ABI from an ELF file.

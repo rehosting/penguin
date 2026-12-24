@@ -17,6 +17,7 @@ from elftools.elf.sections import SymbolTableSection
 
 from penguin import getColoredLogger
 from penguin.arch import arch_end
+from penguin.elf_image import ElfImage, ElfImageError
 from penguin.init_plugin import InitPlugin, cached_analysis
 
 logger = getColoredLogger("penguin.init.library_symbols")
@@ -184,6 +185,19 @@ class LibrarySymbols(InitPlugin):
         return None
 
     @staticmethod
+    def _image_without_sections(elffile: ELFFile, f) -> ElfImage | None:
+        """The file as the loader sees it, if it has no section headers to go by."""
+        if elffile.num_sections():
+            return None
+        try:
+            f.seek(0)
+            image = ElfImage(f.read())
+            image.symbols()
+            return image
+        except ElfImageError:
+            return None
+
+    @staticmethod
     def _is_elf(filename: str) -> bool:
         """
         Check if a file is an ELF binary.
@@ -211,8 +225,6 @@ class LibrarySymbols(InitPlugin):
         :return: Dict of NVRAM key-value pairs.
         """
         nvram_data = {}
-        is_eb = "eb" in archend
-        is_64 = "64" in archend
         with open(elf_path, "rb") as f:
             try:
                 elffile = ELFFile(f)
@@ -223,10 +235,16 @@ class LibrarySymbols(InitPlugin):
                         f"Failed to parse {elf_path} as an ELF file when analyzing libraries"
                     )
                 return nvram_data
+            is_eb = not elffile.little_endian
+            is_64 = elffile.elfclass == 64
 
             # Check for nvram keys
+            image = LibrarySymbols._image_without_sections(elffile, f)
             for nvram_key in LibrarySymbols.NVRAM_KEYS:
-                address, section_index = LibrarySymbols._find_symbol_address(elffile, nvram_key)
+                if image:
+                    address, section_index = next(((s.value, s.shndx) for s in image.symbols() if s.name == nvram_key), (None, None))
+                else:
+                    address, section_index = LibrarySymbols._find_symbol_address(elffile, nvram_key)
                 if address is None:
                     continue
 
@@ -235,16 +253,23 @@ class LibrarySymbols(InitPlugin):
                     # the symbol is defined in another library?
                     continue
 
-                try:
-                    section = elffile.get_section(section_index)
-                except TypeError:
-                    logger.warning(
-                        f"Failed to get section {section_index} for symbol {nvram_key} in {elf_path} when analyzing libraries"
-                    )
-                    continue
-                data = section.data()
-                start_addr = section["sh_addr"]
-                offset = address - start_addr
+                if image:
+                    try:
+                        data, offset = image.read(address), 0
+                    except ElfImageError as e:
+                        logger.warning(f"Failed to read {nvram_key} in {elf_path} when analyzing libraries: {e}")
+                        continue
+                else:
+                    try:
+                        section = elffile.get_section(section_index)
+                    except TypeError:
+                        logger.warning(
+                            f"Failed to get section {section_index} for symbol {nvram_key} in {elf_path} when analyzing libraries"
+                        )
+                        continue
+                    data = section.data()
+                    start_addr = section["sh_addr"]
+                    offset = address - start_addr
 
                 pointer_size = 8 if is_64 else 4
                 unpack_format = f"{'>' if is_eb else '<'}{'Q' if is_64 else 'I'}"
@@ -265,8 +290,11 @@ class LibrarySymbols(InitPlugin):
                         for i in range(3)
                     ]
                     if ptrs[0] != 0:
-                        key = LibrarySymbols._get_string_from_address(elffile, ptrs[0], is_64, is_eb)
-                        val = LibrarySymbols._get_string_from_address(elffile, ptrs[1], is_64, is_eb)
+                        if image:
+                            key, val = image.string(ptrs[0]), image.string(ptrs[1])
+                        else:
+                            key = LibrarySymbols._get_string_from_address(elffile, ptrs[0], is_64, is_eb)
+                            val = LibrarySymbols._get_string_from_address(elffile, ptrs[1], is_64, is_eb)
 
                         if LibrarySymbols._plausible_nvram(key, val):
                             fail_count = 0
@@ -325,26 +353,39 @@ class LibrarySymbols(InitPlugin):
         # of other files, so give it nothing else.
         if not LibrarySymbols._is_elf(elf_path):
             return nvram_data, symbols
+        nm_error = None
         try:
-            if nm_out := check_output(["nm", "-D", "--defined-only", elf_path],
-                                      stderr=STDOUT):
-                for line in nm_out.decode("utf8", errors="ignore").split("\n"):
-                    if line:
-                        parts = line.split()
-                        if len(parts) == 3:
-                            addr, _, name = parts
-                            if '@' in name:
-                                name = name.split("@")[0]
-                            addr = int(addr, 16)
-                            if addr != 0:
-                                symbols[name] = addr
-                        elif line.strip().endswith("no symbols"):
-                            continue
-                        else:
-                            logger.warning(f"Unexpected nm output format: {line}")
+            nm_out = check_output(["nm", "-D", "--defined-only", elf_path], stderr=STDOUT)
         except CalledProcessError as e:
-            logger.error(f"Error running nm on {elf_path}: {e.output.decode('utf-8', errors='ignore')}")
-            return nvram_data, symbols
+            nm_out = b""
+            nm_error = e.output.decode("utf-8", errors="ignore").strip().rsplit(": ", 1)[-1]
+        for line in nm_out.decode("utf8", errors="ignore").split("\n"):
+            if line:
+                parts = line.split()
+                if len(parts) == 3:
+                    addr, _, name = parts
+                    if '@' in name:
+                        name = name.split("@")[0]
+                    addr = int(addr, 16)
+                    if addr != 0:
+                        symbols[name] = addr
+                elif line.strip().endswith("no symbols"):
+                    continue
+                else:
+                    logger.warning(f"Unexpected nm output format: {line}")
+
+        if not symbols:
+            # Without section headers nm can fail or find nothing
+            try:
+                with open(elf_path, "rb") as f:
+                    image = ElfImage(f.read())
+                if nm_error or image.has_dynamic:
+                    symbols = {s.name: s.value for s in image.symbols() if s.value}
+            except ElfImageError as e:
+                logger.warning(
+                    f"Could not read which functions {elf_path} exports ({'nm: ' + nm_error + '; ' if nm_error else ''}{e}). "
+                    "If the firmware uses it for NVRAM, those calls are not intercepted"
+                )
 
         if any(sym in symbols for sym in LibrarySymbols.NVRAM_KEYS):
             nvram_data = LibrarySymbols.get_nvram_info(elf_path, archend)

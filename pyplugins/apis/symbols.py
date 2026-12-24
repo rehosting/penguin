@@ -53,13 +53,13 @@ import stat
 import shutil
 import subprocess
 import tempfile
-import struct
 import cxxfilt
 from typing import Dict, Any, Optional, Tuple, List
 
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
 from elftools.common.exceptions import ELFError
+from penguin.elf_image import ElfImage, ElfImageError
 
 from penguin import Plugin, plugins
 
@@ -553,8 +553,7 @@ class Symbols(Plugin):
             if not new_symbols:
                 self.logger.debug(
                     f"[Fallback-Manual] Scanning raw PT_DYNAMIC for {path}...")
-                new_symbols = self._scan_raw_dynamic_symbols(
-                    f, elffile, segments)
+                new_symbols = self._scan_raw_dynamic_symbols(f)
 
             # Strategy C: Readelf Subprocess - The "Final Boss"
             if not new_symbols:
@@ -609,102 +608,17 @@ class Symbols(Plugin):
                 f.close()
         return None, None
 
-    def _scan_raw_dynamic_symbols(self, f, elffile, segments) -> Dict[str, int]:
+    def _scan_raw_dynamic_symbols(self, f) -> Dict[str, int]:
         """
-        Manually parses the PT_DYNAMIC segment to find the Symbol Table and String Table.
+        Dynamic symbols, found through the program headers like the loader does.
+        MIPS programs give the functions they import an address too, so those count.
         """
-        symbols = {}
         try:
-            dyn_segment = None
-            for seg in elffile.iter_segments():
-                if seg['p_type'] == 'PT_DYNAMIC':
-                    dyn_segment = seg
-                    break
-
-            if not dyn_segment:
-                return {}
-
-            dt_symtab = None
-            dt_strtab = None
-            dt_strsz = 0
-            dt_syment = 0
-            dt_mips_symtabno = 0
-
-            for tag in dyn_segment.iter_tags():
-                if tag.entry.d_tag == 'DT_SYMTAB':
-                    dt_symtab = tag.entry.d_val
-                elif tag.entry.d_tag == 'DT_STRTAB':
-                    dt_strtab = tag.entry.d_val
-                elif tag.entry.d_tag == 'DT_STRSZ':
-                    dt_strsz = tag.entry.d_val
-                elif tag.entry.d_tag == 'DT_SYMENT':
-                    dt_syment = tag.entry.d_val
-                elif tag.entry.d_tag == 'DT_MIPS_SYMTABNO':
-                    dt_mips_symtabno = tag.entry.d_val
-
-            if not dt_symtab or not dt_strtab:
-                return {}
-
-            is_64 = elffile.elfclass == 64
-            is_little = elffile.little_endian
-
-            endian_char = '<' if is_little else '>'
-            if is_64:
-                fmt = endian_char + 'IBBHQQ'
-                entry_size = 24
-            else:
-                fmt = endian_char + 'IIIBBH'
-                entry_size = 16
-
-            if dt_syment > 0:
-                entry_size = dt_syment
-
-            symtab_offset = self._vaddr_to_file_offset_optimized(
-                segments, dt_symtab, False, 0)
-            strtab_offset = self._vaddr_to_file_offset_optimized(
-                segments, dt_strtab, False, 0)
-
-            if symtab_offset is None or strtab_offset is None:
-                return {}
-
-            num_symbols = dt_mips_symtabno if dt_mips_symtabno > 0 else 10000
-
-            f.seek(strtab_offset)
-            string_table_data = f.read(dt_strsz)
-
-            f.seek(symtab_offset)
-            for _ in range(num_symbols):
-                raw_bytes = f.read(entry_size)
-                if len(raw_bytes) < entry_size:
-                    break
-
-                parts = struct.unpack(fmt, raw_bytes)
-
-                if is_64:
-                    st_name_idx = parts[0]
-                    st_value = parts[4]
-                else:
-                    st_name_idx = parts[0]
-                    st_value = parts[1]
-
-                if st_name_idx == 0 or st_name_idx >= len(string_table_data):
-                    continue
-
-                end_idx = string_table_data.find(b'\0', st_name_idx)
-                if end_idx == -1:
-                    continue
-                try:
-                    sym_name = string_table_data[st_name_idx:end_idx].decode(
-                        'utf-8', errors='ignore')
-                    if sym_name:
-                        symbols[sym_name] = st_value
-                except Exception:
-                    pass
-
-        except Exception as e:
+            f.seek(0)
+            return {s.name: s.value for s in ElfImage(f.read()).symbols(undefined=True)}
+        except (ElfImageError, OSError) as e:
             self.logger.debug(f"[Fallback-Manual] Failed: {e}")
-
-        return symbols
+            return {}
 
     def _parse_readelf_output(self, cmd: List[str]) -> Dict[str, int]:
         symbols = {}
