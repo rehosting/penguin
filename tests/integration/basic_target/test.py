@@ -25,7 +25,7 @@ FS_DIR.mkdir(exist_ok=True)
 DROPIN_C_TEST_ARCHES = {
     'armel', 'aarch64',
     'mipsel', 'mipseb', 'mips64el', 'mips64eb',
-    'riscv64',
+    'riscv64', 'loongarch64',
     'x86_64',
     'powerpc', 'powerpc64', 'powerpc64le',
 }
