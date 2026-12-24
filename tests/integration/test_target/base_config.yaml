@@ -53,6 +53,7 @@ patches:
   - ./patches/tests/default_nic.yaml
   - ./patches/tests/netdev_auto_register.yaml
   - ./patches/tests/netdev_names.yaml
+  - ./patches/tests/interfaces_report.yaml
   - ./patches/tests/proc_mtd_dynamic.yaml
   - ./patches/tests/proc_mtd.yaml
   - ./patches/tests/proc_self.yaml

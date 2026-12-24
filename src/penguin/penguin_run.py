@@ -1067,6 +1067,10 @@ def run_config(
     # A restored guest keeps the MACs it was saved with.
     for netdev_id, mac in nics.macs.items() if not snapshot_boot_from else ():
         logger.info("Guest NIC '%s' has MAC %s", netdev_id, mac)
+    for iface in nics.interfaces if not snapshot_boot_from else ():
+        if iface.explicit:
+            logger.info("Interface '%s' is provided by %s", iface.name,
+                        f"QEMU's NIC '{iface.nic}'" if iface.nic else "Penguin")
     for warning in nics.warnings:
         logger.warning(warning)
     # First of the PCI devices, so that it is the guest's first NIC.
@@ -1319,6 +1323,8 @@ def run_config(
         "fs": config_fs,
         "fw": config_image,
         "outdir": out_dir,
+        # For the netdevs plugin. A restored guest already has its interfaces.
+        "interface_table": None if snapshot_boot_from else nics.interfaces,
         "statedir": state_dir,
         "verbose": verbose,
         "telnet_port": telnet_port,

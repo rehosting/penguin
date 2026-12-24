@@ -120,6 +120,60 @@ the igloobase settings op never query the plugin, so it does nothing there.
 Track network interfaces referenced in executed commands. Results are
 reported in `iface.log`.
 
+### Which interfaces the guest has (`interfaces.yaml`)
+Before the firmware starts, Penguin decides the name of each network interface
+and whether QEMU or Penguin provides it. By default QEMU's NICs keep the names
+the guest kernel gives them (`eth0` and up), and Penguin creates the other names
+in `netdevs`. To choose otherwise, use `interfaces` in the config:
+
+```yaml
+interfaces:
+  eth0: {provider: igloo}   # Penguin's; exists, but is not connected
+  wan0: {provider: qemu}    # QEMU's NIC, with NAT and DHCP
+```
+
+`interfaces.yaml` in the results shows what the guest has:
+
+```yaml
+complete: true
+problems: []
+interfaces:
+- name: wan0
+  provider: qemu
+  ifindex: 3
+  mac: 02:6a:75:81:c7:83
+  driver: virtio_net
+  carrier: true
+  configured: true
+```
+
+- `problems`: what is not as configured, for example a name in `netdevs` that a
+  kernel driver already uses, or a QEMU NIC without an interface in the guest
+  (no driver for that model or, on MIPS, no interrupt line). Each one is also a
+  warning in the log. They are found once, before the firmware starts.
+- `complete`: `false` if Penguin could not read the whole list.
+- `provider`:
+  - `qemu`: a NIC that QEMU emulates.
+  - `igloo`: a device Penguin created.
+  - `kernel`: anything else, such as loopback, tunnels, a simulated Wi-Fi
+    radio, or a bridge the firmware made.
+  - `unknown`: Penguin could not read enough of the guest's memory to tell.
+- `driver`: the driver's name, or the link type for a software device. `null`
+  if it has neither.
+- `mac`: `null` for devices without an Ethernet address.
+- `carrier`: the kernel's link flag, also for an interface that is down.
+- `configured`: the name is in `netdevs` or `interfaces`.
+
+Penguin brings up the interfaces it creates, and QEMU's NICs whose name is in
+`netdevs` or `interfaces`. It leaves the kernel's own devices as they are.
+
+The file is written before the firmware's init starts, and again when an
+interface is added or renamed. It is not written at shutdown, so a run that
+crashes still has it. A later change to `carrier` or `mac`, or a deleted
+interface, shows up only at the next update. Only the initial network namespace
+is covered. A guest restored from a snapshot keeps the names it was saved with,
+and its run may not have the file.
+
 ## KernelVersion
 Change output of uname syscall.
 Config Options:

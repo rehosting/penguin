@@ -1,0 +1,56 @@
+# eth0 is Penguin's, and the NIC of core.network has the name wan0.
+# Sets the network for the whole guest, so it is NOT in base_config.yaml. Run
+# it on its own (CI does, on one cell):
+#   test.py -t interfaces_igloo.yaml
+core:
+  network: true
+netdevs: [eth0, eth1]
+interfaces:
+  eth0: {provider: igloo}
+  wan0: {provider: qemu}
+plugins:
+  verifier:
+    conditions:
+      interfaces_igloo:
+        type: file_contains
+        file: console.log
+        string: "/tests/interfaces_igloo.sh PASS"
+      interfaces_igloo_report:
+        type: file_contains
+        file: interfaces.yaml
+        strings:
+          - "complete: true\nproblems: []\n"
+          - "- name: wan0\n  provider: qemu\n"
+          - "- name: eth0\n  provider: igloo\n"
+          - "- name: eth1\n  provider: igloo\n"
+static_files:
+  /tests/interfaces_igloo.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      fail=0
+      bad() { echo "$*"; fail=1; }
+      # qemu <interface>: it is QEMU's NIC, already up, and gets a DHCP lease
+      qemu() {
+        drv=$($BB readlink /sys/class/net/$1/device/driver)
+        [ "${drv##*/}" = virtio_net ] || { bad "$1 is not QEMU's NIC"; return; }
+        [ $(( $($BB cat /sys/class/net/$1/flags) & 1 )) -eq 1 ] || bad "$1 is not up"
+        $BB udhcpc -i $1 -n -q -s /bin/true || bad "no DHCP lease on $1"
+      }
+      # igloo <interface>: it exists, and no emulated device is behind it
+      igloo() {
+        [ -e /sys/class/net/$1 ] || bad "$1 does not exist"
+        [ ! -e /sys/class/net/$1/device ] || bad "$1 is not Penguin's"
+      }
+      $BB ip addr; $BB ip route
+      for d in /sys/class/net/*; do
+        drv=$($BB readlink $d/device/driver)
+        echo "RPT ${d##*/} $($BB cat $d/ifindex) $($BB cat $d/address) flags=$($BB cat $d/flags) carrier=$($BB cat $d/carrier 2>/dev/null) driver=${drv##*/}"
+      done
+      qemu wan0
+      igloo eth0
+      igloo eth1
+      for n in /sys/class/net/igltmp*; do [ ! -e $n ] || bad "temporary name $n is left"; done
+      exit $fail
