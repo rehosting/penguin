@@ -54,9 +54,10 @@ class _Osi:
         return self.fd_name
 
 
-def _load(tmp_path, isf, mem=None, osi=None, args=None):
+def _load(tmp_path, isf, mem=None, osi=None, args=None, arch="armel"):
     lp = load_pyplugin(
-        TRACKER, outdir=tmp_path, real_isf=isf, args=dict(args or {}),
+        TRACKER, outdir=tmp_path, real_isf=isf,
+        args={"conf": {"core": {"arch": arch}}, **(args or {})},
         doubles={"mem": mem or _Mem(), "osi": osi or _Osi()},
     )
     # The handlers normalize raw retvals via panda; tests pass signed values.
@@ -165,6 +166,57 @@ def test_suggest_models(tracker_mod):
     assert pt.suggest_models({}, set()) == {}
     # default_* events mean a model already serves the path; nothing to paste
     assert pt.suggest_models({"default_read": {"count": 3}}, set()) == {}
+
+
+@pytest.mark.parametrize("arch,creat,excl,trunc", [
+    ("armel", 0x40, 0x80, 0x200),
+    ("powerpc", 0x40, 0x80, 0x200),
+    ("mipsel", 0x100, 0x400, 0x200),
+    ("mips64eb_octeon", 0x100, 0x400, 0x200),
+])
+def test_open_flag_names_per_arch(tracker_mod, arch, creat, excl, trunc):
+    pt = tracker_mod
+    abi = pt.guest_abi(arch)
+    assert pt.open_flag_names(0o2, abi) == set()
+    assert pt.open_flag_names(0o1 | creat, abi) == {"create"}
+    assert pt.open_flag_names(0o1 | creat | excl | trunc, abi) == {
+        "create", "exclusive", "truncate"}
+    assert pt.open_flag_names(excl, abi) == set()   # ignored without O_CREAT
+
+
+@pytest.mark.parametrize("arch,ior,iow,iowr,io", [
+    # _IOR('W', 1, int), _IOW('W', 6, int), _IOWR('W', 6, int), _IO('W', 5)
+    ("x86_64", 0x80045701, 0x40045706, 0xC0045706, 0x5705),
+    ("mipsel", 0x40045701, 0x80045706, 0xC0045706, 0x20005705),
+    ("powerpc64", 0x40045701, 0x80045706, 0xC0045706, 0x20005705),
+])
+def test_ioctl_returns_bytes_per_arch(tracker_mod, arch, ior, iow, iowr, io):
+    pt = tracker_mod
+    abi = pt.guest_abi(arch)
+    assert [pt.ioctl_returns_bytes(c, abi) for c in (ior, iow, iowr, io, 0x6700)] == [
+        4, 0, 4, 0, 0]
+
+
+def test_suggest_models_for_created_files(tracker_mod):
+    pt = tracker_mod
+    opened = {"open": {"count": 1}}
+    register = {"read": {"model": "stateful"}, "write": {"model": "default"}}
+    assert pt.suggest_models(opened, {"write"}, {"create"}, "/dev/d/lock") == register
+    assert pt.suggest_models(opened, {"write"}, {"truncate"}, "/proc/d/x") == register
+    # sysfs nodes don't support stateful reads
+    assert pt.suggest_models(opened, {"write"}, {"create"}, "/sys/d/x") == {
+        "write": {"model": "discard"}}
+    # a node there would turn the O_EXCL open's ENOENT into EEXIST
+    assert pt.suggest_models(opened, {"write"}, {"create", "exclusive"}, "/dev/d/x") == {}
+
+
+def test_suggest_models_skips_ioctls_that_return_data(tracker_mod):
+    pt = tracker_mod
+    ok = {"model": "return_const", "val": 0}
+    reads = {"count": 1, "returns_bytes": 4}
+    assert pt.suggest_models({"ioctl": {1: {"count": 1}, 2: reads}}, set()) == {
+        "ioctl": {1: ok}}
+    assert pt.suggest_models({"ioctl": {2: reads}}, set()) == {}
 
 
 def test_load_crashes_tolerates_all_forms(tracker_mod, tmp_path):
@@ -285,6 +337,34 @@ def test_ioctl_enotty_recorded_with_suggestion(tmp_path, igloo_ko_isf):
     assert entry["events"]["ioctl"][0x6700]["count"] == 1
     assert entry["callers"] == ["wdog:5"]
     assert entry["suggest"]["ioctl"] == {"*": {"model": "return_const", "val": 0}}
+
+
+def test_ioctl_that_returns_data_gets_no_return_const(tmp_path, igloo_ko_isf):
+    lp = _load(tmp_path, igloo_ko_isf, arch="mips64el",
+               osi=_Osi("wdog", 5, fd_name="/dev/watchdog"))
+    # WDIOC_SETTIMEOUT on MIPS, _IOWR('W', 6, int), sign-extended and not
+    for cmd in (0xFFFFFFFFC0045706, 0xC0045706):
+        lp.plugin.log_ioctl_failure("/dev/watchdog", cmd, caller=("wdog", 5))
+    lp.plugin.log_ioctl_failure("/dev/watchdog", 0x20005705)
+    lp.finalize()
+    _, data = _failures(lp)
+    entry = data["/dev/watchdog"]
+    assert entry["events"]["ioctl"] == {
+        0xC0045706: {"count": 2, "returns_bytes": 4}, 0x20005705: {"count": 1}}
+    assert entry["impact"]["hits"] == 3
+    assert entry["suggest"] == {
+        "ioctl": {0x20005705: {"model": "return_const", "val": 0}}}
+
+
+def test_open_flags_reported_for_a_created_file(tmp_path, igloo_ko_isf):
+    lp = _load(tmp_path, igloo_ko_isf, arch="mipsel", mem=_Mem("/dev/lock/app.pid"))
+    _open_enoent(lp, flags=0x1 | 0x100 | 0x200)     # O_WRONLY|O_CREAT|O_TRUNC
+    lp.finalize()
+    _, data = _failures(lp)
+    entry = data["/dev/lock/app.pid"]
+    assert entry["open_flags"] == ["create", "truncate"]
+    assert entry["suggest"] == {"read": {"model": "stateful"},
+                                "write": {"model": "default"}}
 
 
 def test_ioctl_tty_cmds_and_proc_paths_ignored(tmp_path, igloo_ko_isf):
