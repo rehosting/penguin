@@ -233,14 +233,12 @@ class LiveImage(Plugin):
         paths_to_delete = []
         self.patch_queue = []  # Reset for this run
         self._patch_base_offset = {}  # index -> window base offset (set in Phase 4)
-        move_sources_to_remove = []
         staging_dir = Path(self.staged_dir)
         from collections import defaultdict
         needed_parent_dirs = set()
         path_modes = {}  # path -> mode (octal digits); a later entry wins
         self._symlink_lines = {}  # line of the guest script -> (path, target)
-        # Moves from a path that another entry fills: done before anything else
-        moves_to_do_first = {}  # source -> destinations
+        moves = []  # (source, destination)
 
         def record_mode(path: str, mode_val: int):
             if mode_val is None:
@@ -426,12 +424,7 @@ class LiveImage(Plugin):
                     raise ValueError(f"cannot move {action['from']} into itself ({file_path})")
                 if action.get('mode') is not None:
                     record_mode(file_path, action['mode'])
-                if action['from'] in static_files:
-                    moves_to_do_first.setdefault(action['from'], []).append(file_path)
-                else:
-                    post_tar_commands.extend(self._move_commands(action['from'], file_path))
-                    # At the end, as several entries can have the same source
-                    move_sources_to_remove.append(action['from'])
+                moves.append((action['from'], file_path))
             elif action_type == "dev":
                 # Ensure parent directory exists in the tarball
                 parent_dir = Path(file_path).parent
@@ -545,6 +538,32 @@ class LiveImage(Plugin):
             "    cp -a \"$1\" \"$2\"",
             "  fi",
             "}",
+            "",
+            "exists() { [ -e \"$1\" ] || [ -L \"$1\" ]; }",
+            "",
+            "# Sources that move_first has moved, each followed by a newline",
+            "moved=",
+            "was_moved() { case \"$nl$moved\" in *\"$nl$1$nl\"*) return 0 ;; esac; return 1; }",
+            "nl='",
+            "'",
+            "",
+            "# source, destination. Moves the firmware's file, if it has that one.",
+            "move_first() {",
+            "  exists \"$1\" || return 0",
+            "  ensure_dir \"$(dirname \"$2\")\"",
+            "  copy_moved \"$1\" \"$2\" && moved=\"$moved$1$nl\"",
+            "}",
+            "",
+            "# source, destination. Moves the file that is there now, unless move_first did.",
+            "move_rest() {",
+            "  was_moved \"$1\" && return 0",
+            "  exists \"$1\" || { echo \"ERROR: static_files move source missing: $1\" >&2; return 1; }",
+            "  copy_moved \"$1\" \"$2\"",
+            "}",
+            "",
+            "# The old path of what move_first or move_rest moved",
+            "remove_first() { ! was_moved \"$1\" || rm -rf \"$1\"; }",
+            "remove_rest() { was_moved \"$1\" || rm -rf \"$1\"; }",
             ""
         ]
 
@@ -562,7 +581,7 @@ class LiveImage(Plugin):
                 )
             )
 
-        for cmd in self._commands_to_do_first(moves_to_do_first, static_files):
+        for cmd in self._commands_to_do_first(moves, static_files):
             add_run_or_report(cmd)
         if paths_to_delete:
             add_run_or_report(f"rm -rf {' '.join([shlex.quote(p) for p in paths_to_delete])}")
@@ -610,6 +629,8 @@ class LiveImage(Plugin):
             for cmd in patch_return_cmds:
                 add_run_or_report(cmd)
 
+        for move in self._moves_in_order(moves, lambda move, other: other[1] == move[0]):
+            add_run_or_report(shlex.join(["move_rest", *move]))
         for cmd in post_tar_commands:
             if isinstance(cmd, tuple):
                 cmd, link = cmd
@@ -622,43 +643,52 @@ class LiveImage(Plugin):
         for mode_str, paths in mode_groups.items():
             for i in range(0, len(paths), CHMOD_BATCH):
                 add_run_or_report(f"chmod {mode_str} {' '.join(paths[i:i + CHMOD_BATCH])}")
-        if move_sources_to_remove:
-            add_run_or_report(f"rm -rf {' '.join([shlex.quote(p) for p in move_sources_to_remove])}")
+        # At the end, as one source can be inside another
+        for source in dict.fromkeys(source for source, _ in moves):
+            add_run_or_report(shlex.join(["remove_rest", source]))
         add_run_or_report(f"/igloo/boot/send_portalcall {GEN_LIVE_IMAGE_ACTION_FINISHED:#x}")
         return "\n".join(script_lines) + "\n"
 
     @staticmethod
-    def _move_commands(source: str, dest: str) -> List[str]:
-        """Copy ``source`` to ``dest``. Removing it is up to the caller."""
-        missing = shlex.quote(f"ERROR: static_files move source missing: {source}")
-        check = f"test -e {shlex.quote(source)} || {{ echo {missing} >&2; exit 1; }}"
-        return [f"sh -c {shlex.quote(check)}", f"copy_moved {shlex.quote(source)} {shlex.quote(dest)}"]
+    def _moves_in_order(moves: List[Tuple[str, str]], comes_after: Callable) -> List[Tuple[str, str]]:
+        """``moves`` in their order, but one that ``comes_after`` another waits for that."""
+        order, begun = [], set()
 
-    def _commands_to_do_first(self, moves: Dict[str, List[str]], static_files: Dict) -> Iterator[str]:
+        def add(move):
+            if move in order:
+                return
+            if move in begun:
+                raise ValueError(f"static_files entries move {move[0]} in a circle")
+            begun.add(move)
+            for other in moves:
+                if comes_after(move, other):
+                    add(other)
+            order.append(move)
+
+        for move in moves:
+            add(move)
+        return order
+
+    def _commands_to_do_first(self, moves: List[Tuple[str, str]], static_files: Dict) -> Iterator[str]:
         """
         Move away the firmware's files whose path another entry fills, e.g. with
-        a new file or a symlink. Later, the move would take the new file.
+        a new file or a symlink. Later, the move would take the new file. If the
+        firmware has no such file, the move is of the other entry's file, and
+        ``move_rest`` does it later.
         """
-        done, begun = set(), set()
-
-        def move(source):
-            if source in done:
-                return
-            if source in begun:
-                raise ValueError(f"static_files entries move {source} in a circle")
-            begun.add(source)
-            for dest in moves[source]:
-                if dest in moves:  # move that one's old file away first
-                    yield from move(dest)
-            for dest in moves[source]:
-                yield from self._move_commands(source, dest)
-            # These change the file that is there, so it is a copy that moves
-            if static_files[source].get("type") not in ("shim", "binary_patch"):
-                yield f"rm -rf {shlex.quote(source)}"
-            done.add(source)
-
-        for source in moves:
-            yield from move(source)
+        # A shim or patch changes the file that is there, so it is a copy that moves
+        remove = dict.fromkeys(source for source, _ in moves if source in static_files
+                               and static_files[source].get("type") not in ("shim", "binary_patch"))
+        # What is moved away from a destination goes before what is moved there
+        for source, dest in self._moves_in_order(moves, lambda move, other: other[0] == move[1]):
+            if source not in static_files:
+                continue
+            if dest in remove:
+                del remove[dest]
+                yield shlex.join(["remove_first", dest])
+            yield shlex.join(["move_first", source, dest])
+        for source in remove:
+            yield shlex.join(["remove_first", source])
 
     @staticmethod
     def _parse_hex(s: str) -> bytes:

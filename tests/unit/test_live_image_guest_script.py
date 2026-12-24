@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -38,12 +39,19 @@ def guest(tmp_path):
                      line.startswith("run_or_report ") and any(w in line for w in HOST_ONLY))
                  else line for line in script.splitlines()]
         calls = tmp_path / "calls"
+        if run.unpack:   # only what is below root
+            tar = Path(lp.plugin.staged_dir) / "filesystem.tar"
+            n, = (i for i, line in enumerate(script.splitlines()) if " tar x " in line)
+            with tarfile.open(tar) as t:
+                if f".{root}" in t.getnames():
+                    lines[n] = f"run_or_report {n + 1} tar x -om -f {tar} -C / .{root}"
         text = "\n".join(lines).replace("/igloo/boot/send_portalcall", f"echo >>{calls}")
         text = text.replace("/igloo/boot/hyp_file_op", ":").replace("/igloo/boot/busybox ", "")
         proc = subprocess.run(["sh", "-c", text], capture_output=True, text=True)
         return lp.plugin, proc, calls.read_text().split() if calls.exists() else []
 
     run.root = root
+    run.unpack = False
     return run
 
 
@@ -190,8 +198,8 @@ def test_moving_a_copy_of_a_shimmed_program_away(guest):
     _file(guest.root / "app")
     plugin, _, _ = guest({"app.orig": {"type": "move", "from": "app"}, "app": {"type": "shim", "target": "/igloo/x"}})
     script = plugin._get_gen_live_image_script_bytes().decode()
-    assert script.index("copy_moved " + str(guest.root)) < script.index(f"mv {guest.root}/app ")
-    assert f"rm -rf {guest.root}/app" not in script and f"rm -f {guest.root}/app" not in script
+    assert script.index(f"move_first {guest.root}/app ") < script.index(f"mv {guest.root}/app ")
+    assert f"remove_first {guest.root}/app" not in script
 
 
 def test_chain_and_circle_of_moves(guest):
@@ -203,3 +211,71 @@ def test_chain_and_circle_of_moves(guest):
     assert {p.name: p.read_text() for p in guest.root.iterdir()} == {"b": "a", "c": "b", "long": "c"}
     with pytest.raises(ValueError, match="in a circle"):
         guest({"a": {"type": "move", "from": "b"}, "b": {"type": "move", "from": "a"}})
+
+
+def _tree(root):
+    return {str(p.relative_to(root)): p.read_text() for p in root.rglob("*") if p.is_file()}
+
+
+def _new(text, **more):
+    return {"type": "inline_file", "contents": text, **more}
+
+
+def _move(source, **more):
+    return {"type": "move", "from": source, **more}
+
+
+@pytest.mark.parametrize("firmware,entries,result", [
+    # The moves of tests/integration/test_target/patches/tests/live_image.yaml
+    ({}, {"nested": {"type": "dir", "mode": 0o700},
+          "file_to_move": _new("one", mode=0o644), "to_dir": _move("file_to_move", mode=0o644),
+          "nested/multi": _move("file_to_move", mode=0o600),
+          "deep_file": _new("two", mode=0o644), "nested/move": _move("deep_file", mode=0o600)},
+     {"to_dir": "one", "nested/multi": "one", "nested/move": "two"}),
+    # Chains: which links the firmware has differs
+    ({"b": "fw b"}, {"a": _new("new a"), "b": _move("a"), "c": _move("b")}, {"b": "new a", "c": "fw b"}),
+    ({"a": "fw a"}, {"a": _new("new a"), "b": _move("a"), "c": _move("b")}, {"a": "new a", "c": "fw a"}),
+    ({"a": "fw a"}, {"c": _move("b"), "b": _move("a")}, {"c": "fw a"}),
+    ({"a": "fw a", "b": "fw b"}, {"c": _move("b"), "b": _move("a"), "a": _new("new a")},
+     {"a": "new a", "b": "fw a", "c": "fw b"}),
+    ({}, {"c": _move("b"), "b": _move("a"), "a": _new("new a")}, {"c": "new a"}),
+    # Two moves of one file, one of them to a directory that only the config has
+    ({"a": "fw a"}, {"a": _new("new a"), "b": _move("a"), "keep": {"type": "dir"}, "keep/a": _move("a")},
+     {"a": "new a", "b": "fw a", "keep/a": "fw a"}),
+    # A file goes into a directory that is itself moved
+    ({"old/x": "x", "y": "y"}, {"new": _move("old"), "new/y": _move("y")}, {"new/x": "x", "new/y": "y"}),
+    # A quote and a space in the names
+    ({"it's a": "fw"}, {"it's a": _new("new"), "it's b": _move("it's a")}, {"it's a": "new", "it's b": "fw"}),
+])
+def test_moves_of_the_firmwares_and_the_configs_files(guest, firmware, entries, result):
+    guest.unpack = True
+    for name, text in firmware.items():
+        _file(guest.root / name, text=text)
+    _, proc, _ = guest(entries)
+    assert proc.returncode == 0, proc.stderr
+    assert _tree(guest.root) == result
+    for name, entry in entries.items():
+        if "mode" in entry and (guest.root / name).exists():
+            assert _mode(guest.root / name) == entry["mode"]
+
+
+@pytest.mark.parametrize("entries", [
+    {"b": _move("a")},
+    {"b": _move("a"), "a": {"type": "symlink", "target": "x"}},
+    {"b": _move("a"), "a": {"type": "shim", "target": "/igloo/x"}},
+    {"c": _move("b"), "b": _move("a")},
+])
+def test_a_source_that_nothing_provides_stops(guest, entries):
+    guest.unpack = True
+    _, proc, _ = guest(entries)
+    assert proc.returncode != 0 and "move source missing" in proc.stderr
+    assert not _tree(guest.root)
+
+
+def test_moving_a_dangling_symlink_of_the_firmware_away(guest):
+    guest.unpack = True
+    (guest.root / "conf").symlink_to("/tmp/made/at/run/time")
+    _, proc, _ = guest({"conf": _new("new"), "conf.orig": _move("conf")})
+    assert proc.returncode == 0, proc.stderr
+    assert os.readlink(guest.root / "conf.orig") == "/tmp/made/at/run/time"
+    assert not (guest.root / "conf").is_symlink() and (guest.root / "conf").read_text() == "new"
