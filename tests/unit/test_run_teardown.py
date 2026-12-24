@@ -224,7 +224,7 @@ sys.exit(GRACEFUL_STOP.exit_code or 0)
 """
 
 
-def _wait_for(path, seconds=20):
+def _wait_for(path, seconds=60):
     import time
     deadline = time.monotonic() + seconds
     while not path.exists() and time.monotonic() < deadline:

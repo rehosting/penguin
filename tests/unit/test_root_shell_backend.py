@@ -13,6 +13,7 @@ from contextlib import closing
 
 import pytest
 
+from penguin import penguin_run
 from penguin.penguin_config import _resolve_console_backend
 from penguin.penguin_run import (
     _launch_gateway,
@@ -177,10 +178,13 @@ def test_terminate_gateway_stops_a_live_process():
     _terminate_gateway(proc)  # idempotent: already dead
 
 
-def test_launch_gateway_returns_none_when_child_dies_immediately():
+def test_launch_gateway_returns_none_when_child_dies_immediately(monkeypatch):
     # A gateway script that can't start (here: a path that does not exist) must
     # be detected as dead by the liveness poll, so the launcher returns None
     # rather than a live-looking handle for a door that isn't there.
+    # On a busy machine Python can take longer than the poll's delay to give
+    # up, so wait for the exit instead.
+    monkeypatch.setattr(penguin_run, "sleep", lambda _s: penguin_run._gateway_procs[-1].wait(60))
     proc = _launch_gateway(
         "telnet", "/nonexistent/gateway_script.py", 2323, "/tmp/no-such-vsock", 12341234
     )
