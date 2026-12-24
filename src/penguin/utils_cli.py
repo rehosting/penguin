@@ -5,10 +5,10 @@ The compose commands inspect compose results metadata and, when run inside the
 active compose container, /proc. They are intentionally filesystem based so the
 same command still gives useful connection details after a compose run exits.
 """
-import json
 import os
 import re
 import socket
+import sys
 
 import click
 import yaml
@@ -16,6 +16,7 @@ import yaml
 
 _TELNET_RE = re.compile(r"telnet:0\.0\.0\.0:(\d+)")
 _RUNNER_RE = re.compile(r"penguin\.penguin_run\s+\S+\s+\S+\s+(\S+)")
+GUEST_CMD_PY = "/igloo_static/guesthopper/guest_cmd.py"
 _CONSOLE_RE = re.compile(r"(?:file:|logfile=)(\S*/console\.log)")
 
 
@@ -299,24 +300,6 @@ def _network_text(device: dict) -> str:
     return ",".join(nets) or "-"
 
 
-def _send_guest_command(unix_socket: str, port: int, command: str) -> tuple[int, str, str]:
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.connect(unix_socket)
-        s.sendall(f"CONNECT {port}\n".encode("utf-8"))
-        response = s.recv(4096).decode("utf-8", "replace")
-        if f"OK {port}" not in response:
-            return 1, "", f"OK not received from vsock unix socket (got: {response})"
-        s.sendall(command.encode("utf-8"))
-        data = b""
-        while True:
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-    result = json.loads(data.decode("utf-8"))
-    return result["exit_code"], result.get("stdout", ""), result.get("stderr", "")
-
-
 @click.group()
 def utils():
     """Inspect and interact with a penguin compose session."""
@@ -382,7 +365,10 @@ def list_cmd(compose_dir):
             )
 
 
-@utils.command("guest-cmd", context_settings={"ignore_unknown_options": True})
+@utils.command("guest-cmd", context_settings={
+    "ignore_unknown_options": True,
+    "allow_interspersed_args": False,  # options after the device belong to the command
+})
 @click.option(
     "--dir", "compose_dir", type=click.Path(),
     default=None,
@@ -391,7 +377,12 @@ def list_cmd(compose_dir):
 @click.argument("device_name")
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
 def guest_cmd(compose_dir, device_name, command):
-    """Run a command through a compose device's guesthopper vsock."""
+    """Run a command through a compose device's guesthopper vsock.
+
+    One argument is a shell command line; several are a command and its
+    arguments. --shell opens a shell."""
+    if command[:1] == ("--",):
+        command = command[1:]
     if not command:
         raise click.ClickException("Missing guest command.")
 
@@ -405,13 +396,6 @@ def guest_cmd(compose_dir, device_name, command):
     if not device.get("vsock_uds_path"):
         raise click.ClickException(f"Device {device_name!r} has no vsock UDS path in runtime metadata")
 
-    exit_code, stdout, stderr = _send_guest_command(
-        device["vsock_uds_path"],
-        12341234,
-        " ".join(command),
-    )
-    if stdout:
-        click.echo(stdout, nl=False)
-    if stderr:
-        click.echo(stderr, nl=False, err=True)
-    raise SystemExit(exit_code)
+    # Become guesthopper's own client: it speaks the agent's protocol, and the
+    # output, terminal and exit status are its own.
+    os.execv(sys.executable, [sys.executable, GUEST_CMD_PY, "--socket", device["vsock_uds_path"], *command])

@@ -1174,15 +1174,18 @@ def _arg_specs_to_schema(arg_specs):
     return out
 
 
-@cli.command(context_settings=dict(
+# No help option here: --help belongs to the guest command, or to guest_cmd.py
+# when it comes first.
+@cli.command(add_help_option=False, context_settings=dict(
     ignore_unknown_options=True,
     allow_extra_args=True,
+    allow_interspersed_args=False,
 ))
 @click.argument("args", nargs=-1, type=click.UNPROCESSED)
 @click.pass_context
 def guest_cmd(ctx, args):
     """
-    Execute a command inside a guest and capture stdout/stderr.
+    Execute a command inside a guest, or open a shell with --shell.
 
     ARGS are passed as the command to the guest.
     """
@@ -1200,12 +1203,8 @@ def guest_cmd(ctx, args):
         if len(found) == 1:
             args = ["--socket", found[0]] + args
     guest_cmd_args = ["python3", "/igloo_static/guesthopper/guest_cmd.py"] + args
-    result = subprocess.run(guest_cmd_args, capture_output=True, text=True, check=False)
-    if result.stdout:
-        sys.stdout.write(result.stdout)
-    if result.stderr:
-        sys.stderr.write(result.stderr)
-    sys.exit(result.returncode)
+    # Not captured: a shell needs the terminal, and output need not be text.
+    sys.exit(subprocess.run(guest_cmd_args, check=False).returncode)
 
 
 @cli.command()
