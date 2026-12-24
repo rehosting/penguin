@@ -173,7 +173,8 @@ def test_command_mode_holds_stdin_open(connect):
 
 @pytest.mark.skipif(shutil.which("sh") is None, reason="no /bin/sh")
 def test_command_mode_leaves_no_temp_dir_behind(connect, tmp_path):
-    before = set(os.listdir("/tmp"))
-    connect("ps w")
-    leaked = {n for n in set(os.listdir("/tmp")) - before if n.startswith("tmp.")}
-    assert not leaked
+    # Its own directory: other programs also make files in /tmp meanwhile
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    assert connect("ps w", env={"TMPDIR": str(tmp)}).returncode == 0
+    assert not list(tmp.iterdir())

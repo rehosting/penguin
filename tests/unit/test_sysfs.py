@@ -461,8 +461,8 @@ def test_uninit_lists_entries_still_deferred(tmp_path, portal_isf):
 
 # --- host_abi handshake ----------------------------------------------------- #
 def test_requests_carry_host_abi_when_the_driver_has_the_field(tmp_path, portal_isf):
-    from hyper.portal import PORTAL_PSEUDOFILE_ABI
     lp = _load_ev(tmp_path, portal_isf)
+    from hyper.portal import PORTAL_PSEUDOFILE_ABI  # importable once a plugin is loaded
     drive(lp.plugin._register_sysfs([("kernel/ok/a", _FakeSysFile("kernel/ok/a"), 0o644)]),
           responses=[4, 5, 6])
     kffi = lp.kffi
