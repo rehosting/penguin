@@ -1372,7 +1372,8 @@ class Mem(Plugin):
         Returns
         -------
         int
-            Guest address of the copied buffer, or 0 on failure.
+            Guest address of the copied buffer, or 0 if it could not be
+            allocated or filled. The caller owns it (``plugins.kffi.kfree``).
         """
         rsize = self._get_rsize()
         total_len = len(data)
@@ -1389,8 +1390,13 @@ class Mem(Plugin):
         # Write the rest of the data, if any, to the allocated buffer
         offset = len(first_chunk)
         if offset < total_len:
-            # Write remaining data to guest buffer at guest_addr + offset
-            yield from self.write_bytes(guest_addr + offset, view[offset:], None)
+            rest = total_len - offset
+            written = yield from self.write_bytes(guest_addr + offset, view[offset:])
+            if written < rest:
+                self.logger.error(
+                    f"copy_buf_guest: wrote {offset + written} of {total_len} bytes; freeing the buffer")
+                yield from plugins.kffi.kfree(guest_addr)
+                return 0
         return guest_addr
 
     def write_deref(self, ptr: Ptr, value: Any) -> Generator[Any, Any, int]:

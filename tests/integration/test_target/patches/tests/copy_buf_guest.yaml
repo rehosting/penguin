@@ -1,0 +1,21 @@
+# mem.copy_buf_guest with buffers larger than one portal region
+# (pyplugins/testing/copy_buf_guest_test.py).
+plugins:
+  copy_buf_guest_test: {}
+  verifier:
+    conditions:
+      copy_buf_guest:
+        type: file_contains
+        file: copy_buf_guest.txt
+        string: "copy_buf_guest: PASS"
+
+static_files:
+  /tests/copy_buf_guest.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      # Opened only to run the plugin's test; the file does not exist.
+      /igloo/utils/busybox cat /copy_buf_guest_go > /dev/null 2>&1
+      echo "copy_buf_guest: done"
+      exit 0
+    mode: 73
