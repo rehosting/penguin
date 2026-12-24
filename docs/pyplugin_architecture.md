@@ -91,6 +91,24 @@ class Kmods(Plugin):
         self.quiet = self.get_arg_bool("quiet")
 ```
 
+## Plugin names
+
+A plugin's name is its file's name without `.py`. Other spellings of it (`VPN`
+for `vpn.py`, `FetchWeb` for `fetch_web.py`) mean the same plugin, in the config,
+in patches and in `plugins.<name>`, and its settings apply whoever loads it first.
+
+- Two sections for one plugin in the same file are an error if they differ. So is
+  a spelling that fits two files; the exact name of a file always works.
+- If a class has another name than its file (`KmodTracker` in `kmods.py`), the
+  config uses the file's name. `plugins.KmodTracker` works once `kmods` is loaded.
+- A file can define several plugins. Its config section applies to all of them.
+  Code gets them by class name.
+- A built-in plugin wins over a project file with the same name, with a warning.
+
+`enabled: false` keeps a plugin out, also when another plugin asks for it:
+`plugins.<name>` is then `None`, and a warning names both. A plugin that can't do
+without it fails to load, so disable that one too.
+
 ## First-class plugin syntax (deprecated)
 
 > **Deprecated.** A plugin that declares an `Args` schema may also be configured
