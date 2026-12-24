@@ -1,0 +1,39 @@
+# health_procs.txt lists the programs that started, health_procs_failed.txt the
+# ones that didn't. env(1) tries every directory of PATH with execve.
+plugins:
+  health: {}
+  verifier:
+    conditions:
+      exec_failed_found:
+        type: file_contains
+        file: health_procs.txt
+        string: "/exec_here/exec_test_prog"
+      exec_failed_search:
+        type: file_not_contains
+        file: health_procs.txt
+        string: "/exec_none/exec_test_prog"
+      exec_failed_missing:
+        type: file_not_contains
+        file: health_procs.txt
+        string: "exec_test_gone"
+      exec_failed_listed:
+        type: file_contains
+        file: health_procs_failed.txt
+        string: "ENOENT /exec_here/exec_test_gone"
+
+static_files:
+  /exec_here/exec_test_prog:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      echo started
+  /tests/exec_failed.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      B=/igloo/utils/busybox
+      $B env PATH=/exec_none:/exec_here exec_test_prog || exit 1
+      $B env PATH=/exec_none:/exec_here exec_test_gone && exit 1
+      exit 0

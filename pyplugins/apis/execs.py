@@ -31,6 +31,20 @@ Publishes ``exec_event`` with a dictionary containing execution details:
 
 Both execve and execveat syscalls are tracked and normalized into this unified event format.
 
+``exec_event`` is published when the call starts, so its ``retval`` says nothing about the result: a shell
+that looks for a program in each directory of its ``PATH`` causes one event per directory. A call that then
+fails also publishes ``exec_failed``:
+
+::
+
+    {
+        'procname': str or None,      # as in the call's exec_event
+        'argv': list[str],            # as in the call's exec_event
+        'retval': int,                # the error, e.g. -2 (ENOENT)
+    }
+
+The guest filters on the return value, so only failed calls cost anything.
+
 Overall Purpose
 ---------------
 
@@ -42,6 +56,7 @@ from typing import List, Dict, Any, Generator, Optional
 from penguin import plugins, Plugin
 from wrappers.generic import Wrapper
 from wrappers.ptregs_wrap import PtRegsWrapper
+from apis.syscalls import ValueFilter
 
 # Constants needed for execveat handling (define these elsewhere as needed)
 AT_FDCWD: int = -100  # Placeholder, define actual value as needed
@@ -72,6 +87,9 @@ class Execs(Plugin):
         Registers the plugin and sets up syscall hooks.
         """
         plugins.register(self, "exec_event")
+        plugins.register(self, "exec_failed")
+        # thread id -> (procname, argv) of its latest exec, for exec_failed
+        self._latest = {}
 
     def _parse_envp(self, envp_list: List[str]) -> Dict[str, str]:
         """
@@ -205,6 +223,7 @@ class Execs(Plugin):
         -------
         None
         """
+        self._latest.pop(int(syscall.pid), None)
         procname = yield from plugins.mem.read_str(fname_ptr)
         argv_list, envp_dict = yield from self._parse_args_env(argv_ptr, envp_ptr)
         proc = yield from plugins.OSI.get_proc()
@@ -224,6 +243,7 @@ class Execs(Plugin):
             'parent': parent,
             "retval": syscall.retval,
         }
+        self._latest[int(syscall.pid)] = (procname_val, argv_list)
         yield from plugins.portal_publish(self, "exec_event", Wrapper(event))
 
     @plugins.syscalls.syscall("on_sys_execve_enter")
@@ -249,3 +269,23 @@ class Execs(Plugin):
         None
         """
         yield from self._handle_exec_event(regs, proto, syscall, fname_ptr, argv_ptr, envp_ptr, dirfd, flags)
+
+    def _handle_exec_error(self, syscall: Any) -> Generator[Any, None, None]:
+        """Publish ``exec_failed`` for a failed call whose ``exec_event`` was published."""
+        latest = self._latest.pop(int(syscall.pid), None)
+        if latest is None:
+            return
+        procname, argv = latest
+        yield from plugins.portal_publish(self, "exec_failed", Wrapper({
+            'procname': procname, 'argv': argv, 'retval': int(syscall.retval)}))
+
+    @plugins.syscalls.syscall("on_sys_execve_return", retval_filter=ValueFilter.error(), read_only=True)
+    def on_execve_error(self, regs: PtRegsWrapper, proto: Any, syscall: Any, *args: int) -> Generator[Any, None, None]:
+        """Callback for an execve that failed."""
+        yield from self._handle_exec_error(syscall)
+
+    @plugins.syscalls.syscall("on_sys_execveat_return", retval_filter=ValueFilter.error(), read_only=True)
+    def on_execveat_error(self, regs: PtRegsWrapper, proto: Any, syscall: Any,
+                          *args: int) -> Generator[Any, None, None]:
+        """Callback for an execveat that failed."""
+        yield from self._handle_exec_error(syscall)

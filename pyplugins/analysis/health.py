@@ -1,4 +1,6 @@
 import time
+from collections import Counter
+from errno import errorcode
 from os import path
 from penguin import getColoredLogger, plugins, Plugin
 
@@ -27,8 +29,11 @@ class Health(Plugin):
 
         # Per event data storage
         self.binds = set()
-        self.procs = set()
-        self.procs_args = set()
+        # Calls of exec per program (and per program with arguments), less the
+        # ones that failed. Above 0: it started at least once.
+        self.procs = Counter()
+        self.procs_args = Counter()
+        self.failed_procs = {}  # program -> latest error
         self.devs = set()
 
         # panda.load_plugin("coverage", {"filename": self.outdir+"/cov.csv", "mode": "osi-block",
@@ -38,19 +43,24 @@ class Health(Plugin):
         plugins.subscribe(plugins.Events, "igloo_open", self.health_detect_opens)
         # Use the Execs plugin interface for exec events
         plugins.subscribe(plugins.Execs, "exec_event", self.health_exec_event)
+        plugins.subscribe(plugins.Execs, "exec_failed", self.health_exec_failed)
 
     def health_exec_event(self, event):
+        self.count_exec(event, 1)
+
+    def health_exec_failed(self, event):
+        """The exec of an earlier exec_event did not start the program."""
+        self.count_exec(event, -1)
+        if not self.exiting and event.get('procname', None):
+            self.failed_procs[event.get('procname')] = -event.get('retval')
+
+    def count_exec(self, event, n):
         if self.exiting:
             return
         fname = event.get('procname', None)
-        argv = event.get('argv', [])
-        if fname and fname not in self.procs:
-            self.procs.add(fname)
-            self.increment_event("nexecs")
-        unique_name = f"{fname} {' '.join(argv)}"
-        if unique_name not in self.procs_args:
-            self.procs_args.add(unique_name)
-            self.increment_event("nexecs_args")
+        if fname:
+            self.procs[fname] += n
+        self.procs_args[f"{fname} {' '.join(event.get('argv', []))}"] += n
 
     def on_ipv4_bind(self, cpu, port, is_steam):
         self.health_on_bind(cpu, True, port)
@@ -94,6 +104,9 @@ class Health(Plugin):
     def uninit(self):
         self.exiting = True
         self.logger.debug("Unloading")
+        procs, procs_args = +self.procs, +self.procs_args  # only what started
+        self.final_events["nexecs"] = len(procs)
+        self.final_events["nexecs_args"] = len(procs_args)
         # Dump self.events to outdir/health.csv
         # Format: class, time, score
 
@@ -123,12 +136,19 @@ class Health(Plugin):
             for dev in sorted(self.devs):
                 f.write(f"{dev}\n")
 
-        # Dump processes executed
+        # Dump processes that started
         with open(f"{self.outdir}/health_procs.txt", "w") as f:
-            for proc in sorted(self.procs):
+            for proc in sorted(procs):
                 f.write(f"{proc}\n")
 
-        # Dump processes executed with args
+        # Dump programs that the guest tried to run and that never started
+        with open(f"{self.outdir}/health_procs_failed.txt", "w") as f:
+            for proc in sorted(self.failed_procs.keys() - procs.keys()):
+                err = self.failed_procs[proc]
+                # Above 34 the numbers differ between architectures.
+                f.write(f"{errorcode[err] if err <= 34 else err} {proc}\n")
+
+        # Dump processes that started, with args
         with open(f"{self.outdir}/health_procs_with_args.txt", "w") as f:
-            for proc in sorted(self.procs_args):
+            for proc in sorted(procs_args):
                 f.write(f"{proc}\n")
