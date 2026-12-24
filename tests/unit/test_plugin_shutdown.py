@@ -20,10 +20,13 @@ BIND = ("tcp", "192.168.0.1", 80, 8080, "127.0.0.1", "httpd")
 
 
 class FakePanda:
-    ended = 0
+    def __init__(self):
+        self.ended = 0
+        self.has_ended = threading.Event()
 
     def end_analysis(self):
         self.ended += 1
+        self.has_ended.set()
 
 
 @pytest.fixture
@@ -31,18 +34,27 @@ def manager():
     mgr = IGLOOPluginManager()
     mgr.initialize(FakePanda(), {})
     yield mgr
-    if mgr._shutdown_thread is not None:
+    if mgr.panda.has_ended.is_set():
         mgr._shutdown_thread.join(timeout=5)
 
 
 def ended_after(manager, seconds):
     """How many times the run was ended, after waiting up to ``seconds`` for the request."""
-    deadline = time.monotonic() + seconds
-    while manager._shutdown_thread is None and time.monotonic() < deadline:
-        time.sleep(0.01)
-    if manager._shutdown_thread is not None:
-        manager._shutdown_thread.join(timeout=max(0, deadline - time.monotonic()))
+    manager.panda.has_ended.wait(seconds)
     return manager.panda.ended
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """A clock for the plugin manager that only its own sleep() moves."""
+    c = SimpleNamespace(now=1000.0, monotonic=lambda: c.now, on_sleep=lambda: None)
+
+    def sleep(seconds):
+        c.now += seconds
+        c.on_sleep()
+    c.sleep = sleep
+    monkeypatch.setattr(plugin_manager, "time", c)
+    return c
 
 
 def test_with_no_pending_work_the_run_ends_at_once(manager):
@@ -66,21 +78,23 @@ def test_stuck_work_is_given_up_on(manager, monkeypatch):
     assert ended_after(manager, 5) == 1
 
 
-def test_work_that_says_it_takes_longer_is_waited_for(manager, monkeypatch):
-    monkeypatch.setattr(plugin_manager, "SHUTDOWN_WAIT", 0.3)
-    manager.begin_work("slow fetch", expected_s=1.5)
+def test_work_that_says_it_takes_longer_is_waited_for(manager, clock):
+    start = clock.now
+    expected = plugin_manager.SHUTDOWN_WAIT + 100
+    manager.begin_work("slow fetch", expected_s=expected)
     manager.request_shutdown("test", "done")
-    assert ended_after(manager, 1.0) == 0, "cut off before its expected end"
-    assert ended_after(manager, 5) == 1, "stuck work must still be given up on"
+    assert ended_after(manager, 60) == 1, "stuck work must still be given up on"
+    assert expected <= clock.now - start < expected + 1
 
 
-def test_work_started_after_the_request_does_not_extend_the_wait(manager, monkeypatch):
-    monkeypatch.setattr(plugin_manager, "SHUTDOWN_WAIT", 0.5)
+def test_work_started_after_the_request_does_not_extend_the_wait(manager, clock):
+    start = clock.now
+    # Begins during the wait, on every step of it.
+    clock.on_sleep = lambda: manager.begin_work("late", expected_s=10_000)
     manager.begin_work("stuck")
     manager.request_shutdown("test", "done")
-    time.sleep(0.1)
-    manager.begin_work("late", expected_s=60)
-    assert ended_after(manager, 5) == 1
+    assert ended_after(manager, 60) == 1
+    assert plugin_manager.SHUTDOWN_WAIT <= clock.now - start < plugin_manager.SHUTDOWN_WAIT + 1
 
 
 def test_fetch_web_says_how_long_its_queue_takes(tmp_path, manager):
@@ -338,10 +352,8 @@ def test_second_unload_waits_for_an_uninit_still_running(manager):
     release = threading.Event()
     p, t = _in_uninit_on_thread(manager, release)
     threading.Timer(0.3, release.set).start()
-    start = time.monotonic()
     manager.unload(p)
     assert release.is_set(), "unload() returned while uninit() was still running"
-    assert time.monotonic() - start >= 0.25
     t.join(5)
 
 

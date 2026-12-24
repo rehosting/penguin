@@ -101,9 +101,8 @@ def test_capture_over_qmp(tmp_path, monkeypatch):
     assert len(str(d / "qmp.sock")) > 108
     regs = "\nCPU#0\n" + REGS["mipsel"][0]
     # bind through a short path; the client must reach it through the long one
-    short = tmp_path / "q.sock"
-    qemu = FakeQemu(short, regs)
-    (d / "qmp.sock").symlink_to(short)
+    monkeypatch.chdir(d)
+    qemu = FakeQemu("qmp.sock", regs)
     looked_up = []
 
     def symbolize(image, arch, kernel, pcs, timeout=None):
@@ -136,9 +135,8 @@ def test_capture_without_qmp_still_writes_the_console(tmp_path):
 
 def test_capture_symbol_failure_keeps_the_pcs(tmp_path, monkeypatch):
     d = _run_dir(tmp_path)
-    short = tmp_path / "q.sock"
-    FakeQemu(short, REGS["armel"][0])
-    (d / "qmp.sock").symlink_to(short)
+    monkeypatch.chdir(d)
+    FakeQemu("qmp.sock", REGS["armel"][0])
 
     def symbolize(*a, **kw):
         raise RuntimeError("no image")
@@ -255,8 +253,9 @@ def test_watcher_wedge_also_gets_diagnostics(ttpy, monkeypatch, tmp_path):
 def test_qmp_socket_is_removed_after_the_run(ttpy, monkeypatch, tmp_path):
     run = tmp_path / "1"
     run.mkdir()
+    monkeypatch.chdir(run)
     s = socket.socket(socket.AF_UNIX)
-    s.bind(str(run / "qmp.sock"))
+    s.bind("qmp.sock")  # relative: tmp_path can be too long for a Unix socket
     s.close()
     monkeypatch.setattr(ttpy, "latest_results", lambda: run)
     ttpy._remove_qmp_socket(tmp_path / "0")

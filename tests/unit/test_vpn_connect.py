@@ -228,20 +228,18 @@ def _port_vpn(mod):
     return vpn
 
 
-def _held_port(kind):
-    """A socket of the given kind bound to an OS-chosen localhost port."""
+def _hold(kind, port):
+    """A socket of the given kind bound to a localhost port."""
     s = socket.socket(socket.AF_INET, kind)
-    s.bind(("localhost", 0))
-    return s, s.getsockname()[1]
+    s.bind(("localhost", port))
+    return s
 
 
 @pytest.mark.parametrize("claimed, other", [("tcp", "udp"), ("udp", "tcp")])
-def test_mapped_port_blocks_only_its_own_protocol(claimed, other):
+def test_mapped_port_blocks_only_its_own_protocol(claimed, other, unused_ports):
     mod = _load_vpn_module(f"vpn_plugin_port_mapped_{claimed}")
     vpn = _port_vpn(mod)
-    # Pick a host port free for both protocols, then record it as ours.
-    s, port = _held_port(socket.SOCK_STREAM)
-    s.close()
+    port = unused_ports()
     vpn.mapped_ports.add((claimed, port))
 
     assert not vpn._is_port_available(port, claimed)
@@ -252,12 +250,13 @@ def test_mapped_port_blocks_only_its_own_protocol(claimed, other):
     (socket.SOCK_STREAM, "udp"),
     (socket.SOCK_DGRAM, "tcp"),
 ])
-def test_host_probe_uses_the_protocols_socket_type(held, other):
+def test_host_probe_uses_the_protocols_socket_type(held, other, unused_ports):
     """A port held on the host by one protocol is busy for that protocol only."""
     mod = _load_vpn_module("vpn_plugin_port_probe")
     vpn = _port_vpn(mod)
     same = "tcp" if held == socket.SOCK_STREAM else "udp"
-    s, port = _held_port(held)
+    port = unused_ports()
+    s = _hold(held, port)
     try:
         assert not vpn._is_port_available(port, same)
         assert vpn._is_port_available(port, other)
@@ -265,12 +264,13 @@ def test_host_probe_uses_the_protocols_socket_type(held, other):
         s.close()
 
 
-def test_udp_host_conflict_is_detected():
+def test_udp_host_conflict_is_detected(unused_ports):
     """A UDP port in use on the host is not offered to a UDP bridge (the old
     TCP-only probe missed this) and the search moves past it."""
     mod = _load_vpn_module("vpn_plugin_port_udp_conflict")
     vpn = _port_vpn(mod)
-    s, port = _held_port(socket.SOCK_DGRAM)
+    port = unused_ports()
+    s = _hold(socket.SOCK_DGRAM, port)
     try:
         assert not vpn._is_port_available(port, "udp")
         assert vpn._find_free_port(port, "udp") != port
@@ -287,12 +287,11 @@ def _mapping_vpn(mod):
     return vpn
 
 
-def test_tcp_and_udp_share_a_host_port():
+def test_tcp_and_udp_share_a_host_port(unused_ports):
     """Same guest port over TCP then UDP: both land on the same host port."""
     mod = _load_vpn_module("vpn_plugin_port_share")
     vpn = _mapping_vpn(mod)
-    s, port = _held_port(socket.SOCK_STREAM)
-    s.close()
+    port = unused_ports()
 
     tcp_port = vpn.map_bound_socket("tcp", "0.0.0.0", port, "dnsmasq")
     vpn.mapped_ports.add(("tcp", tcp_port))
@@ -303,13 +302,12 @@ def test_tcp_and_udp_share_a_host_port():
 
 
 @pytest.mark.parametrize("proto", ["tcp", "udp"])
-def test_same_protocol_does_not_share_a_host_port(proto):
+def test_same_protocol_does_not_share_a_host_port(proto, unused_ports):
     """A second bind of the same protocol on the same guest port (e.g. on
     another guest IP) is moved to a different host port."""
     mod = _load_vpn_module(f"vpn_plugin_port_same_{proto}")
     vpn = _mapping_vpn(mod)
-    s, port = _held_port(socket.SOCK_STREAM)
-    s.close()
+    port = unused_ports()
 
     first = vpn.map_bound_socket(proto, "0.0.0.0", port, "svc")
     vpn.mapped_ports.add((proto, first))
@@ -319,13 +317,12 @@ def test_same_protocol_does_not_share_a_host_port(proto):
     assert second != first
 
 
-def test_fixed_map_may_reuse_a_port_held_by_the_other_protocol():
+def test_fixed_map_may_reuse_a_port_held_by_the_other_protocol(unused_ports):
     """A user fixed map for UDP on a host port already bridged for TCP is
     accepted; a second TCP fixed map on it is still refused."""
     mod = _load_vpn_module("vpn_plugin_port_fixed_share")
     vpn = _mapping_vpn(mod)
-    s, port = _held_port(socket.SOCK_STREAM)
-    s.close()
+    port = unused_ports()
     vpn.fixed_maps = {
         ("udp", "0.0.0.0", 53): port,
         ("tcp", "192.168.1.1", 53): port,

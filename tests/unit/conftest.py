@@ -1,5 +1,8 @@
 import os
+import random
+import socket
 import sys
+from contextlib import closing
 
 import pytest
 
@@ -11,6 +14,38 @@ import pytest
 # runtime), so the repo root still has to be on sys.path for the tests that
 # `import pyplugins.<...>` directly.
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
+
+
+@pytest.fixture
+def unused_ports():
+    """``unused_ports(n)``: the first of ``n`` neighbouring port numbers that
+    are free for both TCP and UDP.
+
+    The ports are below the kernel's ephemeral range. A number from ``bind(0)``
+    is only known to be free for that protocol, and once released, the kernel
+    may give it to any other process, such as a parallel test."""
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+            top = int(f.read().split()[0])
+    except OSError:
+        top = 32768
+
+    def is_free(port):
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            with closing(socket.socket(socket.AF_INET, kind)) as s:
+                try:
+                    s.bind(("0.0.0.0", port))
+                except OSError:
+                    return False
+        return True
+
+    def pick(n=1):
+        for _ in range(1000):
+            port = random.SystemRandom().randrange(10000, max(top, 20000) - n)
+            if all(is_free(port + i) for i in range(n)):
+                return port
+        raise RuntimeError(f"no {n} unused neighbouring ports")
+    return pick
 
 
 @pytest.fixture(scope="session")

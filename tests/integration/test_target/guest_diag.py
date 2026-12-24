@@ -18,10 +18,8 @@ so the run is stopped all the same.
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 
@@ -58,17 +56,17 @@ for pc in sys.argv[2:]:
 
 
 class Qmp:
-    """A minimal QMP client. Connects through a short symlink, since the
-    results path can be longer than a UNIX socket path may be (108 bytes)."""
+    """A minimal QMP client. Connects through a file descriptor for the
+    results directory, since that directory's path can be longer than a UNIX
+    socket path may be (108 bytes)."""
 
     def __init__(self, path, timeout=QMP_TIMEOUT):
-        self._dir = tempfile.mkdtemp(prefix="qmp")
-        link = os.path.join(self._dir, "s")
-        os.symlink(os.path.abspath(path), link)
+        parent, name = os.path.split(path)
+        self._dir = os.open(parent or ".", os.O_PATH | os.O_DIRECTORY)
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(timeout)
         try:
-            self.sock.connect(link)
+            self.sock.connect(f"/proc/self/fd/{self._dir}/{name}")
             self.f = self.sock.makefile("rw")
             self._read()                    # greeting
             self.cmd("qmp_capabilities")
@@ -103,7 +101,7 @@ class Qmp:
         try:
             self.sock.close()
         finally:
-            shutil.rmtree(self._dir, ignore_errors=True)
+            os.close(self._dir)
 
 
 def cpu_pcs(regs):

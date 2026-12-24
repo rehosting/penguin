@@ -26,7 +26,6 @@ import tarfile
 import tempfile
 import textwrap
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -474,7 +473,7 @@ def test_vsock_endpoint_serves_guest_client(tmp_path):
     assert not t.is_alive()
 
 
-def test_vsock_endpoint_live_listener_and_teardown(tmp_path):
+def test_vsock_endpoint_live_listener_and_teardown(tmp_path, monkeypatch):
     # Exercise the real accept loop + teardown: with vsock "enabled", the plugin
     # binds <uds_path>_<port> (a plain AF_UNIX socket here) and serves clients on
     # a background thread. This is exactly what vhost-device-vsock connects to for
@@ -482,17 +481,15 @@ def test_vsock_endpoint_live_listener_and_teardown(tmp_path):
     from penguin.testing import load_pyplugin
 
     penguest = _load_penguest()
-    uds = tmp_path / "vsocket"
+    monkeypatch.chdir(tmp_path)
+    uds = "vsocket"  # relative: tmp_path can be too long for a Unix socket
     lp = load_pyplugin(PENGUEST_VSOCK, outdir=tmp_path,
                        args={"uds_path": str(uds)})
     lp.plugin.logger = _CapturingLogger()
     sock_path = f"{uds}_{penguest.vsock.PENGUEST_VSOCK_PORT}"
     try:
         assert lp.plugin._thread is not None
-        for _ in range(200):                     # wait for bind()/listen()
-            if os.path.exists(sock_path):
-                break
-            time.sleep(0.005)
+        # The constructor has done bind() and listen(): no need to wait.
         assert os.path.exists(sock_path)
 
         c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -508,24 +505,21 @@ def test_vsock_endpoint_live_listener_and_teardown(tmp_path):
     assert not os.path.exists(sock_path)         # socket unlinked
 
 
-def test_vsock_endpoint_stalled_conn_does_not_wedge(tmp_path):
+def test_vsock_endpoint_stalled_conn_does_not_wedge(tmp_path, monkeypatch):
     # A guest that connects and stalls mid-frame must not block other clients
     # (per-connection workers) -- the hardening that matters most for untrusted
     # guest input.
     from penguin.testing import load_pyplugin
 
     penguest = _load_penguest()
-    uds = tmp_path / "vsocket"
+    monkeypatch.chdir(tmp_path)
+    uds = "vsocket"  # relative: tmp_path can be too long for a Unix socket
     lp = load_pyplugin(PENGUEST_VSOCK, outdir=tmp_path,
                        args={"uds_path": str(uds)})
     lp.plugin.logger = _CapturingLogger()
     sock_path = f"{uds}_{penguest.vsock.PENGUEST_VSOCK_PORT}"
     stalled = None
     try:
-        for _ in range(200):
-            if os.path.exists(sock_path):
-                break
-            time.sleep(0.005)
         # Connection 1: send a length header, then nothing (stall mid-frame).
         stalled = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         stalled.connect(sock_path)
@@ -544,11 +538,12 @@ def test_vsock_endpoint_stalled_conn_does_not_wedge(tmp_path):
         lp.plugin.uninit()
 
 
-def test_vsock_endpoint_connection_cap(tmp_path):
+def test_vsock_endpoint_connection_cap(tmp_path, monkeypatch):
     from penguin.testing import load_pyplugin
 
     penguest = _load_penguest()
-    uds = tmp_path / "vsocket"
+    monkeypatch.chdir(tmp_path)
+    uds = "vsocket"  # relative: tmp_path can be too long for a Unix socket
     lp = load_pyplugin(PENGUEST_VSOCK, outdir=tmp_path,
                        args={"uds_path": str(uds),
                              "vsock_max_conns": 1})
@@ -556,15 +551,12 @@ def test_vsock_endpoint_connection_cap(tmp_path):
     sock_path = f"{uds}_{penguest.vsock.PENGUEST_VSOCK_PORT}"
     hold = None
     try:
-        for _ in range(200):
-            if os.path.exists(sock_path):
-                break
-            time.sleep(0.005)
         # Hold the one allowed slot open (stalled mid-frame).
         hold = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         hold.connect(sock_path)
         hold.sendall(b"\x00\x00\x00\x10")
-        time.sleep(0.05)  # let the worker acquire the sole slot
+        # One thread accepts, in connect order, and takes the slot as it does,
+        # so the next connection always finds it taken.
 
         # Over the cap -> the endpoint drops the connection (closes it).
         over = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

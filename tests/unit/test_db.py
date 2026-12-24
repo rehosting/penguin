@@ -99,6 +99,34 @@ def _tables(tmp_path):
     return set(inspect(create_engine(f"sqlite:///{tmp_path / 'plugins.db'}")).get_table_names())
 
 
+def test_db_query_waits_for_the_first_flush(tmp_path):
+    """Both create the tables. Done at the same time, one of them failed with
+    "table ... already exists"."""
+    import threading
+    lp = load_pyplugin(str(DB), outdir=tmp_path)
+    create = lp.plugin._create_schema
+    started, go, creating, rows = threading.Event(), threading.Event(), [], []
+
+    def slow_create():
+        creating.append(threading.current_thread())
+        if len(creating) == 1:
+            started.set()
+            go.wait(30)
+        create()
+    lp.plugin._create_schema = slow_create
+    lp.plugin.add_event(Read, {"procname": "sh", "fd": 3, "fname": "/f", "buffer": b"hi"})
+    lp.plugin.flush_event.set()  # the worker's first flush
+    assert started.wait(30)
+    query = threading.Thread(target=lambda: rows.extend(lp.plugin.query(Read)))
+    query.start()
+    query.join(0.2)
+    assert len(creating) == 1, "query() created the tables during the worker's flush"
+    go.set()
+    query.join(30)
+    assert [r.fname for r in rows] == ["/f"]
+    lp.finalize()
+
+
 def test_db_creates_on_demand_tables_only_with_a_row(tmp_path):
     """An opt-in feature's table (LogDrop) is not in every plugins.db."""
     from pengutils.events import LogDrop
