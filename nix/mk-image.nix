@@ -171,6 +171,12 @@ let
         esac
       '';
 
+  # Only python3 of the extraction bundle, the one that has binwalk v2.
+  binwalkPython = pkgs.runCommand "binwalk-python" { } ''
+    mkdir -p "$out"
+    ln -s ${extractionBundle}/bin/python3 "$out/python3"
+  '';
+
   # Overlay package: everything that must live at a specific absolute path
   # (/usr/local/..., /pyplugins, /docs, /etc). penguinQemu also populates
   # /usr/local, so these can't be created by extraCommands on top of the
@@ -223,7 +229,19 @@ let
     # which fails outright (not silently) if the path is absent. Anything doing
     # `FROM rehosting/penguin` is entitled to the layout the tag has always had.
     ln -s ${pythonEnv}/bin/penguin        "$out/usr/local/bin/penguin"
-    ln -s ${extractionBundle}/bin/fw2tar  "$out/usr/local/bin/fw2tar"
+
+    # fw2tar runs binwalk v2 as `python3 -m binwalk`. In this image /bin/python3 is
+    # penguin's, which has no binwalk module, so fw2tar has gone on without that
+    # extractor since v3.1.1. Start it with the bundle's own python3 first in PATH.
+    # PYTHONSAFEPATH keeps the extractors' Python to its own modules.
+    # /usr/local/bin comes before /bin, so these are the ones that run.
+    for tool in fw2tar fakeroot_fw2tar; do
+      printf '%s\n' '#!/bin/sh' \
+        'export PYTHONSAFEPATH=1 PATH="${binwalkPython}:$PATH"' \
+        'exec ${extractionBundle}/bin/'"$tool"' "$@"' \
+        > "$out/usr/local/bin/$tool"
+      chmod +x "$out/usr/local/bin/$tool"
+    done
 
     # TLS trust store. ubuntu:22.04's base image does NOT ship ca-certificates
     # (the Dockerfile apt-installed it), and nothing in the Nix contents provided
@@ -537,6 +555,26 @@ let
       echo "       see 'overlay' in nix/mk-image.nix." >&2
       exit 1
     fi
+
+    # Being there is not enough for the extractors: fw2tar goes on without one that
+    # does not start. Run each of them on a small root filesystem.
+    root="$NIX_BUILD_TOP/rootfs"
+    mkdir -p "$root"/{bin,etc,lib,usr,var}
+    echo 'root:x:0:0::/:/bin/sh' > "$root/etc/passwd"
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      printf '#!/bin/sh\necho %s\n' "$i" > "$root/bin/prog$i"
+      chmod +x "$root/bin/prog$i"
+    done
+    ${rootEnv}/bin/mksquashfs "$root" "$NIX_BUILD_TOP/fw.squashfs" -quiet -no-progress
+    for extractor in binwalk binwalkv3 unblob; do
+      if ! PATH="${rootEnv}/usr/local/bin:${rootEnv}/bin" HOME="$NIX_BUILD_TOP" \
+          fakeroot_fw2tar --loud --extractors "$extractor" \
+          --output "$NIX_BUILD_TOP/$extractor" "$NIX_BUILD_TOP/fw.squashfs"
+      then
+        echo "error: fw2tar cannot extract a squashfs with $extractor in this image" >&2
+        exit 1
+      fi
+    done
 
     mkdir -p "$out/share/penguin"
     echo "verified: ${pkgs.lib.concatStringsSep " " (requiredHostTools ++ requiredFiles)}" \
