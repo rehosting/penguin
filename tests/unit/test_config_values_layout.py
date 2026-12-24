@@ -581,3 +581,24 @@ def test_lift_config_values():
     assert data["core"] == {"x": 1}
     assert list(data["static_files"]) == ["/igloo/init"]
     assert gen_config.lift_config_values({}) == {}
+
+
+@pytest.mark.parametrize("where", ["patches/50_arch.yaml", "patch_arch.yaml"])
+def test_auto_discovered_patch_sets_the_arch_that_templates_use(tmp_path, where):
+    """core.auto_patching is on unless the config says otherwise, both when the
+    patches are merged and when their arch is looked up for {{ arch }}."""
+    def dylib(core):
+        proj = tmp_path / ("off" if "auto_patching" in core else "on")
+        proj.mkdir()
+        (proj / where).parent.mkdir(exist_ok=True)
+        (proj / where).write_text("core: {arch: aarch64}\n")
+        (proj / "config.yaml").write_text(yaml.safe_dump({
+            "core": {"arch": "armel", "version": 2, **core}, "patches": [], "pseudofiles": {},
+            "nvram": {}, "lib_inject": {}, "plugins": {}, "env": {"ARCH": "{{ arch }}"},
+            "static_files": {}}))
+        cfg = pc.load_config(str(proj), str(proj / "config.yaml"), validate=False,
+                             resolved_kernel="/igloo_static/kernels/6.13/vmlinux")
+        return cfg["core"]["arch"], cfg["env"]["ARCH"]
+
+    assert dylib({}) == ("aarch64", "aarch64")
+    assert dylib({"auto_patching": False}) == ("armel", "armel")

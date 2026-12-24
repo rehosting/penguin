@@ -54,6 +54,15 @@ def test_a_measured_zero_is_kept(result_dir):
     assert (score["execs"], score["script_lines_covered"]) == (0, 0)
 
 
+@pytest.mark.parametrize("config, expected", [
+    (None, 0), ("", 0), ("core: {arch: armel}\n", 0), ("blocked_signals: []\n", 0),
+    ("blocked_signals: [9, 11]\n", -2)])
+def test_blocked_signals_count_against_the_score(result_dir, config, expected):
+    if config is not None:
+        (result_dir / "core_config.yaml").write_text(config)
+    assert calculate_score(str(result_dir))["blocked_signals"] == expected
+
+
 def test_crashes_score_missing_file(result_dir):
     # No crashes.yaml: the reporter was off, so nothing measured crashes and
     # the category is left out rather than scored 0.
