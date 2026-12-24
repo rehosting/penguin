@@ -36,6 +36,7 @@ def pf():
     lp = load_pyplugin(PSEUDOFILES, call_init=False, class_name="Pseudofiles")
     p = lp.plugin
     p._tracking = False
+    p._backing_modules = {}
     return p
 
 
@@ -462,3 +463,26 @@ def test_sysfs_from_file_missing_reads_empty_and_warns_once(sys_node):
     for _ in range(2):
         assert _show(node) == 0
     assert len(warnings) == 1 and "absent" in warnings[0]
+
+
+# --------------------------------------------------------------------------- #
+# backing classes (plugin: file:ClassName)
+# --------------------------------------------------------------------------- #
+def test_backing_classes_in_one_file_share_its_module(pf, tmp_path):
+    """Two devices whose classes are in the same file see the same module-level
+    state, also when one path is a symlink to the other."""
+    (tmp_path / "board.py").write_text(
+        "STATE = {'v': 'initial'}\nclass One: pass\nclass Two: pass\n")
+    (tmp_path / "alias.py").symlink_to("board.py")
+    first = pf._import_backing_module(str(tmp_path / "board.py"))
+    first.STATE["v"] = "changed"
+    for name in ("board.py", "alias.py"):
+        again = pf._import_backing_module(str(tmp_path / name))
+        assert again.STATE["v"] == "changed" and again.Two is first.Two
+
+
+def test_backing_file_that_fails_to_import_is_not_kept(pf, tmp_path):
+    (tmp_path / "broken.py").write_text("raise RuntimeError('bug')\n")
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="bug"):
+            pf._import_backing_module(str(tmp_path / "broken.py"))

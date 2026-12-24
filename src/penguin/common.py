@@ -189,6 +189,17 @@ def patch_config(logger, base_config, patch, patch_name="patch", origin_map=None
             _note(config_option, patch_name, new, "ignored")
             return base
 
+        if (isinstance(base, list)
+                and config_option.startswith("pseudofiles.") and config_option.endswith(".data")):
+            # The bytes of a write_data model: one value, not a collection.
+            # Appending would make the write longer than the guest's struct.
+            if base == new:
+                _note(config_option, patch_name, new, "same")
+                return base
+            origin_map[config_option] = patch_name
+            _note(config_option, patch_name, new, "replace")
+            return new
+
         if hasattr(base, "merge"):
             origin_map[config_option] = patch_name
             merged = base.merge(new)

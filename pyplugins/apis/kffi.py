@@ -70,6 +70,8 @@ TRAMP_MAX_ARG_WORDS = 8
 # at most eight arguments, each described to the driver by a signature mask.
 FFI_LEGACY_MAX_ARGS = 8
 
+EIO = 5     # the same number on every architecture
+
 # 32-bit ABIs that start a 64-bit argument at an even word, leaving a pad word
 # in front of it when it would start at an odd one: arm EABI, mips o32 and
 # ppc32 SysV (whose pairs start at r3, r5, r7, r9).
@@ -192,6 +194,7 @@ class KFFI(Plugin):
         self.ffi = DFFI([self.igloo_ko_isf, self.isf])
         self._tramp_callbacks = {}
         self._tramp_addresses = {}
+        self._logged_callback_errors = set()
         self.tramp_init = False
         self._is_32bit = self.panda.bits == 32
         self._is_big_endian = getattr(self.panda, "endianness", "little") == "big"
@@ -1126,6 +1129,73 @@ class KFFI(Plugin):
                 self.logger.error(f"Failed to register trampoline callback for {func.__name__}")
         return False
 
+    @staticmethod
+    def _return_type(func_type: Optional[Dict]) -> Optional[Dict]:
+        """The return type in a function (or function pointer) type dict, or
+        None if it is not known."""
+        if isinstance(func_type, dict) and func_type.get("kind") == "pointer":
+            func_type = func_type.get("subtype")
+        return func_type.get("return_type") if isinstance(func_type, dict) else None
+
+    def callback_error_retval(self, func_type: Optional[Dict]) -> Optional[int]:
+        """What the kernel gets from a callback that raised, by the C type the
+        callback returns; None: nothing.
+
+        - void, or a struct by value: nothing.
+        - A signed integer, or unsigned long (get_unmapped_area(), whose callers
+          test IS_ERR_VALUE): ``-EIO``.
+        - A pointer: NULL.
+        - bool, an enum, or another unsigned integer, which can't carry an
+          errno (poll()'s event mask, irqreturn_t, netdev_tx_t): 0.
+        - Not known (:meth:`callback` got no ``func_type``): ``-EIO``.
+        """
+        ret = self._return_type(func_type)
+        if ret is None:
+            return -EIO
+        ret = self.ffi._resolve_type_info(ret) or {}
+        kind, name = ret.get("kind"), ret.get("name", "")
+        if kind in ("struct", "union") or name == "void":
+            return None
+        if kind != "base":
+            return 0
+        if name in ("long unsigned int", "unsigned long"):
+            return -EIO
+        ctype = self.ffi.get_type(name)
+        # (The ISF calls _Bool signed.)
+        signed = getattr(ctype, "kind", None) == "int" and ctype.signed
+        return -EIO if signed else 0
+
+    def _return_callback_error(self, pt_regs_addr: int, func_type: Optional[Dict]) -> Generator[Any, Any, None]:
+        """Make the callback that raised return an error to its caller. Without
+        this the caller gets whatever the return register held: its first
+        argument on arm and aarch64, often 0 (success) on mips."""
+        try:
+            retval = self.callback_error_retval(func_type)
+            if retval is None:
+                return
+            # Read the registers again: the callback may have changed its copy.
+            raw = yield from self.read_type(pt_regs_addr, "pt_regs")
+            pt_regs = get_pt_regs_wrapper(self.panda, raw, extra_context={"func_type": func_type})
+            pt_regs.set_retval(retval)
+            yield from plugins.mem.write_bytes(pt_regs_addr, pt_regs.to_bytes())
+        except Exception:
+            self.logger.exception("Could not return an error to the guest")
+
+    def _log_callback_error(self, callback, exc: Exception) -> None:
+        """Log what a callback raised: with a traceback the first time, in one
+        line when the same line of code raises again (a guest may retry forever)."""
+        name = getattr(callback, "__name__", repr(callback))
+        path = getattr(getattr(callback, "__self__", None), "full_path", None)
+        tb = exc.__traceback__
+        while tb.tb_next:
+            tb = tb.tb_next
+        key = (name, path, type(exc), tb.tb_frame.f_code, tb.tb_lineno)
+        first = key not in self._logged_callback_errors
+        self._logged_callback_errors.add(key)
+        self.logger.error(
+            f"Error in trampoline callback {name}{f' of {path}' if path else ''}: "
+            f"{type(exc).__name__}: {exc}", exc_info=exc if first else None)
+
     def _on_tramp_hit_hypercall(self, cpu):
         """
         Handles trampoline hit hypercall and invokes the registered callback with pt_regs.
@@ -1167,19 +1237,16 @@ class KFFI(Plugin):
                 result = yield from result
             # If callback returns int, set as return value
             if isinstance(result, int):
-                if self._sext32():
-                    ft = func_type if isinstance(func_type, dict) else None
-                    if ft and ft.get("kind") == "pointer":
-                        ft = ft.get("subtype")
-                    if ft and self._is_int32_type(ft.get("return_type")):
-                        result = abi_word(result, True, True)
+                if self._sext32() and self._is_int32_type(self._return_type(func_type)):
+                    result = abi_word(result, True, True)
                 pt_regs.set_retval(result)
             new = pt_regs.to_bytes()
             if original_bytes != new:
                 yield from plugins.mem.write_bytes(pt_regs_addr, new)
 
         except Exception as e:
-            self.logger.error(f"Error in trampoline callback {callback.__name__}: {e}")
+            self._log_callback_error(callback, e)
+            yield from self._return_callback_error(pt_regs_addr, func_type)
 
     def write_field(self, addr: Union[int, Ptr], type_: str, field: str, val: Any) -> Generator[Any, Any, None]:
         """

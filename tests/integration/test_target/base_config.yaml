@@ -67,6 +67,7 @@ patches:
   - ./patches/tests/pseudofile_sysfs.yaml
   - ./patches/tests/pseudofile_from_plugin.yaml
   - ./patches/tests/pseudofile_poll_backing.yaml
+  - ./patches/tests/pseudofile_model_errors.yaml
   - ./patches/tests/pseudofile_poll_periodic.yaml
   - ./patches/tests/shared_dir.yaml
   - ./patches/tests/shell_cov.yaml
@@ -102,6 +103,7 @@ patches:
   - ./patches/tests/sysctl_test.yaml
   - ./patches/tests/mtd_test.yaml
   - ./patches/tests/anonfs.yaml
+  - ./patches/tests/anonfs_compat_ioctl.yaml
   - ./patches/tests/pseudofiles_comprehensive.yaml
   - ./patches/tests/pseudofile_ext_ops.yaml
   - ./patches/tests/signal_interception.yaml

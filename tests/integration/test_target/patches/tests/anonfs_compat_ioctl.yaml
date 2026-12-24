@@ -1,0 +1,47 @@
+# ioctl() from a 32-bit program on an anon file whose model has only ioctl().
+# A 64-bit kernel sends that call to compat_ioctl. The 32-bit half runs where
+# the kernel can run one of Penguin's 32-bit send_syscall builds: 64-bit MIPS
+# and arm64. Elsewhere only the native call is checked.
+plugins:
+  anonfs_compat_test: {}
+  verifier:
+    conditions:
+      anonfs_compat_ioctl:
+        type: file_contains
+        file: console.log
+        string: "/tests/anonfs_compat_ioctl.py PASS"
+static_files:
+  /igloo_test/ss32.mipsel:
+    {type: host_file, mode: 493, host_path: /igloo_static/utils.bin/send_syscall.mipsel}
+  /igloo_test/ss32.mipseb:
+    {type: host_file, mode: 493, host_path: /igloo_static/utils.bin/send_syscall.mipseb}
+  /igloo_test/ss32.armel:
+    {type: host_file, mode: 493, host_path: /igloo_static/utils.bin/send_syscall.armel}
+  /tests/anonfs_compat_ioctl.py:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/python3
+      import os
+      import platform
+      import subprocess
+      import sys
+
+      fd = os.open("/tmp/anon_compat", os.O_RDWR)
+
+      def call(prog):
+          out = subprocess.run([prog, "ioctl", hex(fd), "0x1234", "0"], pass_fds=[fd],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode()
+          print(prog, out)
+          return "syscall returned 77" in out
+
+      assert call("/igloo/utils/send_syscall"), "native ioctl"
+      arch = {"mips64": "mips" + ("el" if sys.byteorder == "little" else "eb"),
+              "aarch64": "armel"}.get(platform.machine())
+      if arch is None:
+          print("no 32-bit program for", platform.machine())
+      else:
+          try:
+              assert call("/igloo_test/ss32." + arch), "32-bit ioctl"
+          except OSError as e:
+              print("this kernel runs no 32-bit programs:", e)

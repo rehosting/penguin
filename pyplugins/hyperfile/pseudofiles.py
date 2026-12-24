@@ -102,6 +102,7 @@ class Pseudofiles(Plugin):
 
     def __init__(self):
         self.config = self.get_arg("conf")
+        self._backing_modules = {}  # path of a backing file -> its module
         self._tracking = not self.get_arg_bool("disable_tracking")
         if self._tracking:
             plugins.pseudofile_tracker.ensure_init()
@@ -528,6 +529,11 @@ class Pseudofiles(Plugin):
         return None, {}
 
     def _import_backing_module(self, path):
+        """Import a backing file once per run, so that the classes in it share
+        its module-level state."""
+        path = os.path.realpath(path)
+        if path in self._backing_modules:
+            return self._backing_modules[path]
         mod_name = f"pseudofile_backing_{os.path.splitext(os.path.basename(path))[0]}"
         spec = importlib.util.spec_from_file_location(mod_name, path)
         module = importlib.util.module_from_spec(spec)
@@ -538,6 +544,7 @@ class Pseudofiles(Plugin):
             "logger": getColoredLogger(f"plugins.{mod_name}"),
         })
         spec.loader.exec_module(module)
+        self._backing_modules[path] = module
         return module
 
     def _resolve_backing_class(self, ref):

@@ -61,11 +61,31 @@ def test_write_data_arg_fills_user_pointer(env):
     assert rv == 0 and writes == [(0x3000, b"DATA")]
 
 
+@pytest.mark.parametrize("data, want", [
+    ("\x01\x7f\x00", b"\x01\x7f\x00"),
+    ("\x01\x80\xff\x02", b"\x01\xc2\x80\xc3"),     # four listed: four written
+    ("\u65e5\xe9", "\u65e5\xe9".encode()),          # text, not bytes: whole
+    (b"\x01\x80\xff\x02", b"\x01\x80\xff\x02"),
+    ("", b""),
+])
+def test_write_data_never_writes_more_than_listed(env, data, want):
+    mod, _ = env
+    assert mod.IoctlWriteData(data=data).data == want
+    assert mod.IoctlWriteDataArg(ioctl_data=data).ioctl_data == want
+
+
 def test_write_data_arg_skips_null_pointer(env):
     mod, _ = env
     rv, writes = _ioctl(env, mod.IoctlWriteDataArg(ioctl_data=b"DATA"),
                         cmd=1, arg=0)
     assert rv == 0 and writes == []  # NULL arg -> nothing written
+
+
+@pytest.mark.parametrize("data, written", [("A\x01", b"A\x01"), ([0xaa, 0, 0xff], b"\xaa\x00\xff")])
+def test_write_data_handler_takes_text_or_byte_values(env, data, written):
+    mod, _ = env
+    disp = mod.IoctlDispatcher(ioctl_handlers={5: mod.IoctlWriteData(data, 7)})
+    assert _ioctl(env, disp, cmd=5, arg=0x3000) == (7, [(0x3000, written)])
 
 
 def test_dispatcher_exact_match(env):
