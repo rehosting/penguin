@@ -180,7 +180,13 @@ class Nvram2(Plugin):
                              f"{len(removed)} removals from {self.persist_path}")
             return nvram, removed
         except Exception as e:
-            self.logger.warning(f"failed to load persisted nvram from {self.persist_path}: {e}")
+            # Out of the way, or the state of this run would replace it
+            kept = f"{self.persist_path}.damaged"
+            try:
+                os.replace(self.persist_path, kept)
+            except OSError:
+                kept = self.persist_path
+            self.logger.warning(f"failed to load persisted nvram, kept as {kept}: {e}")
             return {}, set()
 
     def uninit(self) -> None:
@@ -190,8 +196,11 @@ class Nvram2(Plugin):
         if self.removed:
             saved["removed"] = sorted(self.removed)
         try:
-            with open(self.persist_path, "w") as f:
+            # Not in place: a run that is killed here would leave half a file
+            tmp = f"{self.persist_path}.tmp"
+            with open(tmp, "w") as f:
                 yaml.safe_dump(saved, f, sort_keys=True)
+            os.replace(tmp, self.persist_path)
             self.logger.info(f"saved {len(self.state)} nvram values and "
                              f"{len(self.removed)} removals to {self.persist_path}")
         except Exception as e:

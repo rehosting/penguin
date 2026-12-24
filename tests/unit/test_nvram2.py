@@ -8,6 +8,7 @@ logic: normalize the tmpfs key, append a CSV row, and mutate the set-value state
 """
 from pathlib import Path
 
+import pytest
 import yaml
 
 from penguin import penguin_prep
@@ -210,3 +211,23 @@ def test_saved_values_go_back_as_the_same_bytes(tmp_path, monkeypatch):
     assert seen["cfg"] == "caf\u00e9".encode()     # from the config: UTF-8, as before
     assert seen["n"] == b"5"
     assert seen["hand"] == "\u20ac".encode()
+
+
+@pytest.mark.parametrize("text", ["nvram: {wan_proto: 'dhcp", "- a\n", "nvram: 5\n"])
+def test_damaged_state_is_kept(tmp_path, monkeypatch, text):
+    """A typo in a hand-edited file must not cost what earlier runs saved."""
+    (tmp_path / "nvram_state.yaml").write_text(text)
+    lp, seen = _boot(tmp_path, monkeypatch, {"lan_ip": "192.168.1.1"})
+    assert seen == {"lan_ip": "192.168.1.1"}
+    lp.plugin.uninit()
+    assert _saved(tmp_path) == {"nvram": {}}
+    assert (tmp_path / "nvram_state.yaml.damaged").read_text() == text
+
+
+def test_a_failed_save_leaves_the_old_state(tmp_path, monkeypatch):
+    lp, _seen = _boot(tmp_path, monkeypatch, {})
+    lp.dispatch("igloo_nvram_set", None, KEY, "dhcp")
+    lp.plugin.uninit()
+    lp.plugin.state["bad"] = object()   # yaml stops in the middle of the file
+    lp.plugin.uninit()
+    assert _saved(tmp_path) == {"nvram": {"wan_proto": "dhcp"}}
