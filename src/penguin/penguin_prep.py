@@ -1,9 +1,92 @@
-#!/usr/bin/env python3
+"""
+Set up ``lib_inject``, the library Penguin preloads into every guest process.
 
-import subprocess
+``prep_config`` compiles it for each ABI of the guest's architecture and adds
+it, its preload entry and the initial NVRAM values to the config's
+``static_files``. ``penguin_run`` calls it once per run, after the plugins load.
+"""
+import glob
+import hashlib
+import os
 import re
+import subprocess
+from pathlib import Path
 
-from penguin.arch_registry import normalize_arch, spec
+from penguin import arch_registry
+from penguin.abi_info import arch_abi_info, headers_digest
+
+
+def _lib_inject_dropin_files(proj_dir):
+    """Return (sorted .c paths, sorted .h paths) under proj_dir/lib_inject.d/."""
+    if not proj_dir:
+        return [], []
+    d = Path(proj_dir) / "lib_inject.d"
+    if not d.is_dir():
+        return [], []
+    visible = [p for p in d.iterdir() if p.is_file() and not p.name.startswith(".")]
+    c_files = sorted(p for p in visible if p.suffix == ".c")
+    h_files = sorted(p for p in visible if p.suffix == ".h")
+    return c_files, h_files
+
+
+def _append_build_log(build_log_path, message):
+    if not build_log_path:
+        return
+    with open(build_log_path, "a") as f:
+        f.write(message.rstrip() + "\n")
+
+
+def _discard_link_output(args):
+    """Copy `args` with the `-o -` output target redirected to /dev/null."""
+    out = list(args)
+    for i in range(len(out) - 1):
+        if out[i] == "-o" and out[i + 1] == "-":
+            out[i + 1] = os.devnull
+            break
+    return out
+
+
+def _warn_stub_dropin_conflicts(args, extra, stub_symbols, arch, abi, build_log_path):
+    """Warn when a lib_inject.d/ drop-in also defines a stubbed symbol.
+
+    A generated stub aliases its symbol with the linker's ``--defsym``, which
+    silently outranks a hand-written definition: the drop-in's function is left
+    in the .so with nothing pointing at it, where *two* real definitions would
+    be a hard "duplicate symbol" error. ``--trace-symbol`` names every provider
+    of a symbol, so it can tell us exactly when that has happened.
+
+    This runs as its own throwaway link rather than riding along on the real
+    one. The artifact link writes the .so to **stdout** (``-o -``), and lld
+    writes its --trace-symbol report to stdout as well, so those flags on that
+    link would corrupt the library. Only reached when a project has both stubs
+    and drop-ins, which is the only way to collide.
+    """
+    from penguin import stubs as stubs_mod
+
+    trace_args = (_discard_link_output(args)
+                  + stubs_mod.trace_symbol_flags(stub_symbols))
+    try:
+        t = subprocess.run(
+            trace_args, input=extra.encode(),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except OSError as e:  # pragma: no cover - toolchain absent
+        _append_build_log(build_log_path, f"[{arch}/{abi}] symbol trace failed: {e}")
+        return
+
+    # lld reports on stdout, GNU ld on stderr; read both.
+    for sym, providers in sorted(
+        stubs_mod.parse_symbol_trace(t.stdout + t.stderr, stub_symbols).items()
+    ):
+        msg = (
+            f"[{arch}/{abi}] WARNING: symbol {sym!r} is stubbed via "
+            f"lib_inject.stubs and also defined by {', '.join(providers)} "
+            f"(a lib_inject.d/ drop-in). The generated stub wins and the "
+            f"hand-written definition is dead code -- define it in only one "
+            f"place."
+        )
+        print(msg)
+        _append_build_log(build_log_path, msg)
 
 
 def _summarize_compiler_stderr(stderr):
@@ -13,217 +96,72 @@ def _summarize_compiler_stderr(stderr):
     return "\n".join(matches[:20]) if matches else "\n".join(text.splitlines()[-20:])
 
 
-# Information about each ABI
-#   - `target_triple`: The target triple for the architecture
-#   - `libnvram_arch_name`: The architecture name used in libnvram
-#   - `default_abi`: The ABI used for the binaries in /igloo/utils
-#   - `musl_arch_name`: The architecture name used in musl
-#   - `m_flags`: The `-m` flags passed to the compiler to compile for this ABI.
-#                (e.g. -mfloat-abi=hard)
-ARCH_ABI_INFO = dict(
-    armel=dict(
-        target_triple="armv5-linux-musleabi",
-        libnvram_arch_name="arm",
-        default_abi="soft_float",
-        abis=dict(
-            soft_float=dict(
-                musl_arch_name="arm",
-                m_flags=dict(),
-            ),
-            hard_float=dict(
-                target_triple="armv7-linux-musleabi",
-                musl_arch_name="arm",
-                m_flags=dict(float_abi="hard")
-            ),
-        ),
-    ),
-    aarch64=dict(
-        target_triple="aarch64-linux-musl",
-        libnvram_arch_name="aarch64",
-        default_abi="default",
-        abis=dict(
-            default=dict(
-                musl_arch_name="aarch64",
-                m_flags=dict(),
-            ),
-            soft_float=dict(
-                libnvram_arch_name="arm",
-                target_triple="armv5-linux-musleabi",
-                musl_arch_name="arm",
-                m_flags=dict(),
-            ),
-            hard_float=dict(
-                libnvram_arch_name="arm",
-                target_triple="armv7-linux-musleabi",
-                musl_arch_name="arm",
-                m_flags=dict(float_abi="hard")
-            ),
-        ),
-    ),
-    powerpc=dict(
-        target_triple="powerpc-linux-musl",
-        libnvram_arch_name="ppc",
-        default_abi="default",
-        abis=dict(
-            default=dict(
-                musl_arch_name="powerpc",
-                m_flags=dict(),
-            ),
-        ),
-    ),
-    powerpc64=dict(
-        target_triple="powerpc64-linux-musl",
-        libnvram_arch_name="ppc64",
-        default_abi="default",
-        abis=dict(
-            default=dict(
-                target_triple="powerpc-linux-musl",
-                libnvram_arch_name="ppc",
-                musl_arch_name="powerpc",
-                m_flags=dict(),
-            ),
-            ppc64=dict(
-                musl_arch_name="powerpc64",
-                m_flags=dict(),
-            ),
-        ),
-    ),
-    powerpc64le=dict(
-        target_triple="powerpc64le-linux-musl",
-        libnvram_arch_name="ppc64le",
-        default_abi="default",
-        abis=dict(
-            default=dict(
-                target_triple="powerpcle-linux-musl",
-                musl_arch_name="powerpc",
-                m_flags=dict(),
-            ),
-            ppc64=dict(
-                musl_arch_name="powerpc64le",
-                m_flags=dict(),
-            ),
-        ),
-    ),
-    riscv64=dict(
-        target_triple="riscv64-linux-musl",
-        libnvram_arch_name="riscv64",
-        default_abi="default",
-        abis=dict(
-            default=dict(
-                musl_arch_name="riscv64",
-                m_flags=dict(),
-            ),
-        ),
-    ),
-    mipsel=dict(
-        target_triple="mipsel-linux-musl",
-        libnvram_arch_name="mips",
-        default_abi="o32",
-        abis=dict(
-            o32=dict(
-                musl_arch_name="mips",
-                m_flags=dict(abi="32"),
-            )
-        ),
-    ),
-    mipseb=dict(
-        target_triple="mips-linux-musl",
-        libnvram_arch_name="mips",
-        default_abi="o32",
-        abis=dict(
-            o32=dict(
-                musl_arch_name="mips",
-                m_flags=dict(abi="32"),
-            )
-        ),
-    ),
-    mips64el=dict(
-        target_triple="mips64el-linux-musl",
-        libnvram_arch_name="mips",
-        default_abi="n64",
-        abis=dict(
-            o32=dict(
-                musl_arch_name="mips",
-                m_flags=dict(abi="32"),
-            ),
-            n32=dict(
-                musl_arch_name="mipsn32",
-                m_flags=dict(abi="n32"),
-            ),
-            n64=dict(
-                musl_arch_name="mips64",
-                m_flags=dict(abi="64"),
-            ),
-        ),
-    ),
-    mips64eb=dict(
-        target_triple="mips64-linux-musl",
-        libnvram_arch_name="mips",
-        default_abi="n64",
-        abis=dict(
-            o32=dict(
-                musl_arch_name="mips",
-                m_flags=dict(abi="32"),
-            ),
-            n32=dict(
-                musl_arch_name="mipsn32",
-                m_flags=dict(abi="n32"),
-            ),
-            n64=dict(
-                musl_arch_name="mips64",
-                m_flags=dict(abi="64"),
-            ),
-        ),
-    ),
-    x86_64=dict(
-        target_triple="x86_64-unknown-linux-musl",
-        libnvram_arch_name="x86_64",
-        default_abi="default",
-        abis=dict(
-            default=dict(
-                musl_arch_name="x86_64",
-                m_flags=dict()
-            ),
-            i386=dict(
-                target_triple="i386-unknown-linux-musl",
-                libnvram_arch_name="i386",
-                musl_arch_name="i386",
-                m_flags=dict(),
-                extra_flags=["-fPIC"]
-            )
-        )
-    ),
-    loongarch64=dict(
-        target_triple="loongarch64-unknown-linux-musl",
-        libnvram_arch_name="loongarch64",
-        default_abi="default",
-        abis=dict(
-            default=dict(
-                musl_arch_name="loongarch64",
-                m_flags=dict(),
-            ),
-        ),
-    )
-)
+def add_lib_inject_for_abi(config, abi, cache_dir, proj_dir=None, build_log_path=None):
+    """Compile lib_inject for the ABI and put it in /igloo, using cache_dir for caching"""
 
-
-def add_lib_inject_for_abi(config, abi):
-    """Compile lib_inject for the ABI and put it in /igloo"""
-
-    arch = normalize_arch(config["core"]["arch"])
-
+    arch = config["core"]["arch"]
     lib_inject = config.get("lib_inject", dict())
-    arch_info = ARCH_ABI_INFO[spec(arch).abi_key]
+    arch_info = arch_abi_info(arch)
     abi_info = arch_info["abis"][abi]
     headers_dir = f"/igloo_static/musl-headers/{abi_info['musl_arch_name']}/include"
     libnvram_arch_name = abi_info.get(
         'libnvram_arch_name', None) or arch_info['libnvram_arch_name']
-    aliases = lib_inject.get("aliases", dict())
+    # Local copy: the declarative `stubs` section is compiled into extra
+    # aliases below, and this function is called once per ABI. Mutating the
+    # shared config dict would leak stub aliases into later ABIs (and make the
+    # precedence check misfire), so never touch lib_inject["aliases"] in place.
+    aliases = dict(lib_inject.get("aliases", dict()))
+
+    cache_dir = Path(cache_dir)
+    os.makedirs(cache_dir, exist_ok=True)
+
+    dropin_c, dropin_h = _lib_inject_dropin_files(proj_dir)
+    dropin_include = []
+    if dropin_c or dropin_h:
+        dropin_include = ["-I", str(Path(proj_dir) / "lib_inject.d")]
+
+    # Declarative `lib_inject.stubs` -> generated C shims + --defsym aliases.
+    # The generated .c files live under a dotted subdir of lib_inject.d/ so the
+    # hand-authored dropin scanner (which skips dotfiles) never double-compiles
+    # them; we wire them into the build explicitly here and hash their bytes.
+    stub_c_paths = []
+    stub_include = []
+    stub_signature = []
+    stub_symbols = set()
+    stubs_cfg = lib_inject.get("stubs", dict())
+    if stubs_cfg and proj_dir:
+        from penguin import stubs as stubs_mod
+        resolver = None
+        fs_rel = config.get("core", dict()).get("fs")
+        if fs_rel:
+            resolver = stubs_mod.make_fs_resolver(os.path.join(proj_dir, fs_rel))
+        try:
+            files, stub_aliases = stubs_mod.generate(
+                stubs_cfg, resolver=resolver, existing_aliases=aliases
+            )
+        except stubs_mod.StubError as e:
+            print(f"FATAL: {e}")
+            raise
+        gen_dir = Path(proj_dir) / "lib_inject.d" / ".generated"
+        stub_c_paths = stubs_mod.write_files(gen_dir, files)
+        stub_include = ["-I", str(gen_dir)]
+        aliases.update(stub_aliases)
+        stub_symbols = set(stub_aliases)
+        for p in stub_c_paths:
+            try:
+                stub_signature.append((Path(p).name, Path(p).read_bytes()))
+            except Exception:
+                pass
+        _append_build_log(
+            build_log_path,
+            f"[{arch}/{abi}] stubs: {len(stub_aliases)} symbol(s) -> "
+            f"{sorted(stub_aliases)}",
+        )
 
     hash_options = "-Wl,--hash-style=both" if "mips" not in arch else ""
 
     args = (
-        ["clang-20", "-fuse-ld=lld", "-Oz", "-shared", "-nostdlib", "-nostdinc",
+        ["clang-20", "-fuse-ld=lld", "-Oz", "-shared", "-nostdlib", "-nostdinc", "-fPIC",
          hash_options
          ]
         + [
@@ -236,8 +174,16 @@ def add_lib_inject_for_abi(config, abi):
             "-isystem",
             headers_dir,
             f"-DCONFIG_{libnvram_arch_name.upper()}=1",
+        ]
+        + dropin_include
+        + stub_include
+        + [
             "/igloo_static/libnvram/nvram.c",
             "/igloo_static/guest-utils/ltrace/inject_ltrace.c",
+        ]
+        + [str(p) for p in dropin_c]
+        + [str(p) for p in stub_c_paths]
+        + [
             "--language",
             "c",
             "-",
@@ -254,32 +200,92 @@ def add_lib_inject_for_abi(config, abi):
          )])
         + abi_info.get("extra_flags", [])
     )
-    p = subprocess.run(
-        args,
-        input=lib_inject.get("extra", "").encode(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+    # Create a hash of all relevant inputs for caching
+    source_files_content = []
+    source_patterns = [
+        "/igloo_static/libnvram/*.c",
+        "/igloo_static/libnvram/*.h",
+        "/igloo_static/guest-utils/ltrace/inject_ltrace.c",
+    ]
+    source_file_names = []
+    for pattern in source_patterns:
+        for file_path in glob.glob(pattern):
+            try:
+                with open(file_path, 'rb') as f:
+                    source_files_content.append(f.read())
+                source_file_names.append(file_path)
+            except Exception:
+                pass  # Ignore files that can't be read
+    dropin_signature = []
+    for p in dropin_c + dropin_h:
+        try:
+            dropin_signature.append((p.name, p.read_bytes()))
+        except Exception:
+            pass
+
+    hash_input = str((arch, abi, aliases, lib_inject.get("extra", ""), args, headers_digest(headers_dir), [n for n, _ in dropin_signature], [n for n, _ in stub_signature])).encode()
+    for content in source_files_content:
+        hash_input += content
+    for _, content in dropin_signature:
+        hash_input += content
+    for _, content in stub_signature:
+        hash_input += content
+    cache_key = hashlib.sha256(hash_input).hexdigest()
+    cache_path = cache_dir / f"lib_inject_{arch}_{abi}_{cache_key}.so"
+    _append_build_log(
+        build_log_path,
+        f"[{arch}/{abi}] cache_key={cache_key} cache_path={cache_path}",
     )
-    if p.returncode != 0:
-        print("FATAL: Failed to build lib_inject. Did your config specify an invalid alias target in libinject.aliases? Did you create a new function in libinject.extra with a syntax error?")
-        print("Compiler stderr summary:")
-        print(_summarize_compiler_stderr(p.stderr))
-        raise Exception("Failed to build lib_inject")
+    _append_build_log(
+        build_log_path,
+        f"[{arch}/{abi}] hashed_sources={','.join(sorted(source_file_names))}",
+    )
+
+    if cache_path.exists():
+        so_data = cache_path.read_bytes()
+        _append_build_log(build_log_path, f"[{arch}/{abi}] cache hit size={len(so_data)}")
+    else:
+        _append_build_log(build_log_path, f"[{arch}/{abi}] compiling: {' '.join(args)}")
+        p = subprocess.run(
+            args,
+            input=lib_inject.get("extra", "").encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        _append_build_log(
+            build_log_path,
+            f"[{arch}/{abi}] returncode={p.returncode} stdout_bytes={len(p.stdout)} stderr_bytes={len(p.stderr)}",
+        )
+        if p.stderr:
+            _append_build_log(build_log_path, f"[{arch}/{abi}] stderr:\n{p.stderr.decode(errors='replace')}")
+        if p.returncode != 0:
+            print("FATAL: Failed to build lib_inject. Did your config specify an invalid alias target in libinject.aliases? Did you create a new function in libinject.extra with a syntax error?")
+            print("Compiler stderr summary:")
+            print(_summarize_compiler_stderr(p.stderr))
+            raise Exception("Failed to build lib_inject")
+        so_data = p.stdout
+        if stub_symbols and dropin_c:
+            _warn_stub_dropin_conflicts(
+                args, lib_inject.get("extra", ""), stub_symbols,
+                arch, abi, build_log_path,
+            )
+        cache_path.write_bytes(so_data)
+        _append_build_log(build_log_path, f"[{arch}/{abi}] wrote cache")
 
     config["static_files"][f"/igloo/lib_inject_{abi}.so"] = dict(
         type="inline_file",
-        contents=p.stdout,
+        contents=so_data,
         mode=0o444,
     )
 
 
-def add_lib_inject_all_abis(conf):
+def add_lib_inject_all_abis(conf, cache_dir, proj_dir=None, build_log_path=None):
     """Add lib_inject for all supported ABIs to /igloo"""
 
-    arch = normalize_arch(conf["core"]["arch"])
-    arch_info = ARCH_ABI_INFO[spec(arch).abi_key]
+    arch = conf["core"]["arch"]
+    arch_info = arch_abi_info(arch)
     for abi in arch_info["abis"].keys():
-        add_lib_inject_for_abi(conf, abi)
+        add_lib_inject_for_abi(conf, abi, cache_dir, proj_dir=proj_dir, build_log_path=build_log_path)
 
     # This isn't covered by the automatic symlink-adding code,
     # so do it manually here.
@@ -302,8 +308,29 @@ def add_lib_inject_all_abis(conf):
         mode=0o644,
     )
 
+    # Binaries in /igloo/utils (e.g. test_nvram) are compiled with the dynamic
+    # linker path /igloo/dylibs/ld-musl-<penguin-arch>.so.1.  The actual loader
+    # file mounted under /igloo/dylibs/ uses the musl loader name, which differs
+    # for several arches (armel→arm, mipseb→mips, mips64eb→mips64).  Add a
+    # symlink so LD_PRELOAD works with these binaries in minimal rootfs envs.
+    #
+    # We detect the actual loader name by globbing the dylibs directory rather
+    # than deriving it from musl_arch_name, because musl_arch_name reflects the
+    # headers directory (shared between endianness variants) not the loader
+    # filename (which encodes endianness: ld-musl-mipsel.so.1 ≠ ld-musl-mips.so.1).
+    dylib_dir = arch_registry.dylib_subdir(arch)
+    canonical_loader = f"ld-musl-{arch}.so.1"
+    actual_loaders = glob.glob(f"/igloo_static/dylibs/{dylib_dir}/ld-musl-*.so.1")
+    if actual_loaders:
+        actual_loader = os.path.basename(sorted(actual_loaders)[0])
+        if canonical_loader != actual_loader:
+            conf["static_files"][f"/igloo/dylibs/{canonical_loader}"] = dict(
+                type="symlink",
+                target=actual_loader,
+            )
 
-def prep_config(conf):
+
+def prep_config(conf, cache_dir, proj_dir=None, build_log_path=None):
     config_files = conf["static_files"] if "static_files" in conf else {}
     config_nvram = conf["nvram"] if "nvram" in conf else {}
 
@@ -316,6 +343,8 @@ def prep_config(conf):
     for k, val in config_nvram.items():
         if isinstance(val, str):
             encoded = val.encode()
+        elif isinstance(val, bytes):
+            encoded = val
         elif isinstance(val, int):
             encoded = str(val).encode()  # ???
         else:
@@ -327,4 +356,29 @@ def prep_config(conf):
             "mode": 0o644,
         }
 
-    add_lib_inject_all_abis(conf)
+    _append_build_log(build_log_path, "lib_inject build log start")
+    add_lib_inject_all_abis(conf, cache_dir, proj_dir=proj_dir, build_log_path=build_log_path)
+
+    # Assembly-body stubs (lib_inject.stubs with a `body:`) compile down to a
+    # static_files binary_patch. This is arch-independent, so emit it once here
+    # rather than per-ABI in add_lib_inject_for_abi.
+    lib_inject = conf.get("lib_inject", dict())
+    stubs_cfg = lib_inject.get("stubs", dict())
+    if stubs_cfg and proj_dir:
+        from penguin import stubs as stubs_mod
+
+        fs_rel = conf.get("core", dict()).get("fs")
+        if fs_rel:
+            resolver = stubs_mod.make_fs_offset_resolver(os.path.join(proj_dir, fs_rel))
+            try:
+                patches = stubs_mod.generate_patches(stubs_cfg, resolver)
+                if patches:
+                    conf.setdefault("static_files", dict())
+                    stubs_mod.merge_patches_into_static_files(conf["static_files"], patches)
+                    _append_build_log(
+                        build_log_path,
+                        f"stubs: emitted binary_patch for {sorted(patches)}",
+                    )
+            except stubs_mod.StubError as e:
+                print(f"FATAL: {e}")
+                raise

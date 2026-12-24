@@ -124,6 +124,22 @@ class TestKVMRunnerSelection(unittest.TestCase):
         self.assertEqual(self.mock_kvmqemu.from_installation.call_args.args[0], "system")
         self.assertNotIn("-accel", qemu.panda_args)
 
+    def test_lib_inject_is_set_up_once_after_plugins_load(self):
+        """nvram2 merges saved values into conf["nvram"] while it loads, and a
+        project without nvram2 needs lib_inject too."""
+        self._configure("qemu")
+        self.mock_plugins.initialize.side_effect = None
+        conf = self.mock_load_config.return_value
+
+        def load_plugins(_plugins):
+            conf["nvram"] = {"saved": "1"}
+        self.mock_plugins.load_plugins.side_effect = load_plugins
+        with patch("penguin.penguin_run.prep_config", side_effect=_StopAfterSelection) as prep, \
+                patch.dict("sys.modules", {"apis": MagicMock(), "apis.hypercall": MagicMock()}):
+            self._run()
+        prep.assert_called_once()
+        self.assertEqual(prep.call_args.args[0]["nvram"], {"saved": "1"})
+
     def test_rejects_panda_mode(self):
         self._configure("panda")
         # panda mode is rejected before any backend is selected.

@@ -625,8 +625,8 @@ def load_pyplugin(
     endianness : ``self.panda.endianness`` value ("little" or "big").
     pyplugins_dir : directory to resolve a bare ``path_or_name`` against.
     call_init : run the plugin's ``__init__`` (default). Set False for plugins
-        whose ``__init__`` does host-impossible I/O (e.g. nvram2 shells out to
-        ``clang-20`` to compile lib_inject) — the class still imports (so
+        whose ``__init__`` does host-impossible I/O (e.g. kffi reads the
+        image's driver symbols) — the class still imports (so
         class-body ``@subscribe``/``@syscall`` decorators register), the instance
         is ``__new__``/``__preinit__``-wired, and the test sets the handful of
         attributes the handlers need before driving them.

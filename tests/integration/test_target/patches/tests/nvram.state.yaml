@@ -1,2 +1,5 @@
 nvram:
   test_last_boot: "set_by_firmware"
+  test_int_last_boot: "-1234"
+removed:
+- test_removed_last_boot

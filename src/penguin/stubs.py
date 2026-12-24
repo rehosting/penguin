@@ -7,7 +7,7 @@ inventing a new one:
 
 * **Symbol return** (``return``/``type``/``guard_null_args``) generates one tiny
   C function per stubbed symbol plus a linker ``--defsym`` alias, fed through the
-  same clang build in ``pyplugins/interventions/nvram2.py``. This is a global,
+  same clang build in ``src/penguin/penguin_prep.py``. This is a global,
   LD_PRELOAD-based replacement.
 * **Assembly body** (``body`` at a ``symbol`` or ``symbol@offset`` key) resolves
   the symbol to a file offset (statically, from the rootfs) and emits a

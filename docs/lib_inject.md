@@ -3,7 +3,8 @@
 Penguin can replace library functions in the guest at runtime by preloading a
 small shared object (`/igloo/lib_inject_<abi>.so`, wired in via
 `/etc/ld.so.preload`). This is how NVRAM shims work, and it is the mechanism
-behind three user-facing config knobs, all under `lib_inject:`.
+behind three user-facing config knobs, all under `lib_inject:`. It is set up on
+every run; the `nvram2` plugin only logs and saves NVRAM accesses.
 
 Because injection is a real `LD_PRELOAD`, it only affects **dynamically linked**
 guest binaries; statically linked programs are unaffected.
