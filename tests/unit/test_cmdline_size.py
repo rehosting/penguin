@@ -19,6 +19,7 @@ import pytest
 
 from penguin import arch_registry
 from penguin.penguin_run import (
+    check_env_count,
     render_kernel_append,
     split_env_values,
     check_cmdline_size,
@@ -199,10 +200,6 @@ def test_idle_guests_halt_unless_the_project_asks_for_polling(pkversion, smp, ac
     assert "idle=poll" in render_kernel_append(parts, {}, "idle=poll").split()
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 def _kernel_split(cmdline):
     """The kernel's next_arg() (lib/cmdline.c): name -> value."""
     params, i = {}, 0
@@ -246,3 +243,16 @@ def test_quoted_part_of_kernel_cmdline_append():
 @pytest.mark.parametrize("value", ['5"', 'say "a b" now', '"a" b'])
 def test_env_value_the_kernel_would_cut_is_reported(value):
     assert split_env_values({"A": value, "igloo_init": value}) == ["A"]
+
+
+@pytest.mark.parametrize("count,warns", [(29, False), (30, True)])
+def test_more_env_than_the_kernel_takes(caplog, count, warns):
+    """The kernel panics at the 32nd ('Too many boot env vars')."""
+    env = {f"V{i}": "x" for i in range(count)}
+    env |= {"igloo_init": "/sbin/init", "SHARED_DIR": "1", "module.param": "1", "quiet": None}  # these don't count
+    check_env_count(env, ["console=ttyS0", "IGLOO_CGROUP_MODE=v2", "CID=4"], logging.getLogger("env-count"))
+    assert bool(caplog.records) == warns
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -75,6 +75,21 @@ def split_env_values(env: dict) -> list[str]:
     return cut
 
 
+def check_env_count(env: dict, append_parts: list[str], logger) -> None:
+    """
+    Warn if ``env`` has more variables than the kernel takes.
+
+    It has room for 31 parameters that aren't its own (``MAX_INIT_ENVS``), and
+    panics at the next one. A warning only: some of ``env`` may be the
+    kernel's own parameters, which don't count.
+    """
+    names = {k for k, v in partition_boot_env(env)[0].items() if v is not None and "." not in k}
+    own = {p.split("=")[0] for p in append_parts if p.startswith(("IGLOO_", "CID="))}
+    if len(names | own) > 31:
+        logger.warning(f"env has {len(names)} variables, but the kernel takes about {31 - len(own - names)}. If it stops with "
+                       "'Too many boot env vars', export the others in a script in the project's source.d folder")
+
+
 def render_kernel_append(append_parts: list[str], env: dict, extra_cmdline: str = "") -> str:
     """Assemble the kernel ``-append`` string.
 
@@ -1389,6 +1404,7 @@ def run_config(
     for name in split_env_values(conf["env"]):
         logger.warning(f"env.{name} has a double quote, which the kernel command line can't carry: "
                        "the guest gets another value, and may lose the parameters after it")
+    check_env_count(conf["env"], append_parts, logger)
     rendered_append = render_kernel_append(
         append_parts, conf["env"], conf["core"].get("kernel_cmdline_append") or ""
     )
