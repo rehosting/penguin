@@ -90,17 +90,46 @@ Outputs
   ``faked`` or ``denied``), the result returned to the guest (empty when the
   real syscall ran) and how many times that module
   has been attempted so far, so a firmware retrying a load stands out.
+- kernel_modules.yaml: Written at the end of the run. One entry per module the
+  firmware tried to load, with how often each result happened:
+
+  - ``faked``: nothing was loaded, but the firmware was given ``blocked_result``
+    (success unless set). This includes loads through a program that Penguin
+    replaced with one that does nothing, as ``penguin init`` does for
+    ``insmod``. Those always report success, and never reach the system call, so
+    kmods.csv, modules.log and both lists don't cover them.
+  - ``allowed``: passed on to the kernel, which may still have refused it.
+  - ``denied``: on the denylist.
+  - ``missing``: ``insmod`` or ``modprobe`` ran, and the firmware's filesystem
+    has no such file.
+  - ``not loaded``: ``insmod`` or ``modprobe`` ran and the file exists, but no
+    load was attempted. ``modprobe`` does this when the modules are in a
+    folder for another kernel version: it looks only in the running kernel's.
+
+  ``path`` is the module's file, or null if the firmware's filesystem has none
+  (a file made during the run counts as none).
+  ``provides`` says what the module may add, from the kernel functions it calls:
+  ``device`` (a /dev node), ``proc`` (a /proc file), ``netdev`` (a network
+  interface) or ``netlink`` (a netlink protocol or family). It is a hint: a
+  module can make such a call only for some hardware. A module that was faked
+  and provides something the firmware then can't find is a good place to start.
 """
 
 import csv
 import errno
 import logging
+import os
 import re
+import stat
 import struct
+import time
 from collections import Counter
 from typing import Literal, Optional, List
+import yaml
 from pydantic import Field
 from penguin import plugins, Plugin, PluginArgs
+from penguin.kernel_modules import (
+    MODPROBE_VALUE_OPTIONS, ModuleAttempts, module_name, provides, requested_modules)
 
 # What a blocked load returns to the guest. "success" keeps the historical
 # behaviour (skip the load and report 0).
@@ -113,15 +142,19 @@ _RESULT_RETVAL = {
 }
 
 KMODS_CSV = "kmods.csv"
+KERNEL_MODULES = "kernel_modules.yaml"
 KMODS_CSV_HEADER = "path,action,retval,count\n"
 # Warn when one module's blocked load has been attempted this many times
 # (and at every further power of ten).
 REPEAT_WARN_AT = 10
 
-# modprobe options that take a value as the next argument
-MODPROBE_VALUE_OPTIONS = ("-C", "--config", "-d", "--dirname", "-S", "--set-version")
 # Most bytes read from one part of a module's ELF file
 MAX_ELF_PART = 0x20000
+# Stand-ins that end at once and report success, whatever they are asked
+DO_NOTHING = ("/igloo/utils/exit0.sh",)
+# Limits on the work done for kernel_modules.yaml at the end of the run
+MAX_LISTED_FOLDERS = 5000
+MAX_DESCRIBE_SECONDS = 10
 
 
 def _same_name(name: str) -> str:
@@ -195,6 +228,12 @@ class KmodTracker(Plugin):
         self.attempts = Counter()
         with open(self.get_arg("outdir") + "/" + KMODS_CSV, "w") as f:
             f.write(KMODS_CSV_HEADER)
+
+        self.modules = ModuleAttempts()
+        # Loaded here so that it is still open in our uninit: plugins are
+        # unloaded in reverse order.
+        self.fs = plugins.static_fs
+        plugins.subscribe(plugins.Execs, "exec_event", self.on_exec)
 
         # Set log level based on quiet mode
         if self.quiet:
@@ -322,6 +361,75 @@ class KmodTracker(Plugin):
                 return
         self.record_outcome(name, "allowed")
 
+    def on_exec(self, event):
+        """Note programs started to load a module, for kernel_modules.yaml."""
+        argv = [str(arg) for arg in event["argv"] or [] if arg]
+        wanted = requested_modules(argv)
+        if not wanted:
+            return
+        pid = event["proc"].pid
+        cwd = None
+        if any("/" in name or name.endswith(".ko") for name in wanted if name[0] != "/"):
+            cwd = yield from plugins.osi.get_cwd()
+        wanted = [os.path.join(cwd, name) if cwd and (
+            "/" in name or name.endswith(".ko")) else name for name in wanted]
+        self.modules.command(pid, argv, wanted, self._does_nothing(event["procname"]))
+
+    def _does_nothing(self, program: Optional[str]) -> bool:
+        """Whether Penguin replaced this program with one that does nothing."""
+        if not program:
+            return False
+        path, _ = self.fs._resolve_path(program)
+        action = (self.get_arg("conf") or {}).get("static_files", {}).get(path) or {}
+        return action.get("type") == "shim" and action.get("target") in DO_NOTHING
+
+    def _module_files(self) -> dict:
+        """The .ko files under /lib/modules, by module name."""
+        found, folders = {}, ["/lib/modules"]
+        for _ in range(MAX_LISTED_FOLDERS):
+            if not folders:
+                break
+            folder = folders.pop()
+            for name, mode in (self.fs.list_mode(folder) or {}).items():
+                if stat.S_ISDIR(mode):
+                    folders.append(f"{folder}/{name}")
+                elif name.endswith(".ko"):
+                    found.setdefault(module_name(name), f"{folder}/{name}")
+        return found
+
+    def _write_modules(self) -> None:
+        files = None
+        deadline = time.monotonic() + MAX_DESCRIBE_SECONDS
+
+        def find(name, path):
+            nonlocal files
+            if path:
+                return path if self.fs.exists(path) else None
+            if files is None:
+                files = self._module_files()
+            return files.get(name)
+
+        def describe(path):
+            if time.monotonic() > deadline:
+                return None
+            f = self.fs.open(path)
+            if f is None:
+                return None
+            with f:
+                return provides(f)
+
+        entries = self.modules.summary(find, describe)
+        with open(os.path.join(self.get_arg("outdir"), KERNEL_MODULES), "w") as f:
+            yaml.safe_dump(entries, f, sort_keys=False)
+        faked = sum("faked" in entry["result"] for entry in entries)
+        if faked:
+            self.logger.info(
+                f"{faked} kernel modules were not loaded, but the firmware got the "
+                f"configured answer (see {KERNEL_MODULES})")
+
+    def uninit(self):
+        self._write_modules()
+
     def track_kmod(self, kmod_path: str):
         """
         Track a kernel module loading attempt by recording it to modules.log.
@@ -344,6 +452,7 @@ class KmodTracker(Plugin):
             retval: The value returned to the guest when the load was skipped,
                 None when the real syscall ran.
         """
+        self.modules.load(kmod_path, action)
         path = kmod_path or ""
         self.attempts[path] += 1
         count = self.attempts[path]
