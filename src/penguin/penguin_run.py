@@ -48,6 +48,48 @@ def _runtime_path(value) -> str | None:
     return str(value) if value is not None else None
 
 
+def cmdline_param(key: str, value) -> str:
+    """
+    One ``key=value`` token of the kernel command line.
+
+    The kernel splits at white space unless it is in double quotes, and takes
+    quotes around a whole value off before it puts the variable in init's
+    environment. It has no way to escape a quote, so a value that has some is
+    passed as written: the config may have quoted it already.
+    """
+    if value is None:
+        return key
+    value = str(value)
+    if '"' not in value and any(c.isspace() for c in value):
+        value = f'"{value}"'
+    return f"{key}={value}"
+
+
+def split_env_values(env: dict) -> list[str]:
+    """The variables of ``env`` whose value the kernel will cut up."""
+    cut = []
+    for key, value in partition_boot_env(env)[0].items():
+        parts = str(value or "").split('"')  # every second one is inside quotes
+        if len(parts) > 1 and (len(parts) % 2 == 0 or any(c.isspace() for c in "".join(parts[::2]))):
+            cut.append(key)
+    return cut
+
+
+def check_env_count(env: dict, append_parts: list[str], logger) -> None:
+    """
+    Warn if ``env`` has more variables than the kernel takes.
+
+    It has room for 31 parameters that aren't its own (``MAX_INIT_ENVS``), and
+    panics at the next one. A warning only: some of ``env`` may be the
+    kernel's own parameters, which don't count.
+    """
+    names = {k for k, v in partition_boot_env(env)[0].items() if v is not None and "." not in k}
+    own = {p.split("=")[0] for p in append_parts if p.startswith(("IGLOO_", "CID="))}
+    if len(names | own) > 31:
+        logger.warning(f"env has {len(names)} variables, but the kernel takes about {31 - len(own - names)}. If it stops with "
+                       "'Too many boot env vars', export the others in a script in the project's source.d folder")
+
+
 def render_kernel_append(append_parts: list[str], env: dict, extra_cmdline: str = "") -> str:
     """Assemble the kernel ``-append`` string.
 
@@ -76,10 +118,9 @@ def render_kernel_append(append_parts: list[str], env: dict, extra_cmdline: str 
     (see :func:`check_cmdline_size`) before it is handed to the kernel.
     """
     cmdline_env, _blob_env = partition_boot_env(env)
-    config_args = [
-        f"{k}" + (f"={v}" if v is not None else "") for k, v in cmdline_env.items()
-    ]
-    extra_args = shlex.split(extra_cmdline) if extra_cmdline else []
+    config_args = [cmdline_param(k, v) for k, v in cmdline_env.items()]
+    extra_args = [cmdline_param(*part.split("=", 1)) if "=" in part else part
+                  for part in shlex.split(extra_cmdline or "")]
 
     root_str = f"root={ROOTFS}"
     critical_args = [root_str, "init=/igloo/boot/preinit", "panic=1"]
@@ -1360,6 +1401,10 @@ def run_config(
     # internal knobs are stripped here and delivered over the portal instead
     # (LiveImage serves igloo_env.sh; preinit.sh sources it).
     append_parts = panda.panda_args[append_idx].split()
+    for name in split_env_values(conf["env"]):
+        logger.warning(f"env.{name} has a double quote, which the kernel command line can't carry: "
+                       "the guest gets another value, and may lose the parameters after it")
+    check_env_count(conf["env"], append_parts, logger)
     rendered_append = render_kernel_append(
         append_parts, conf["env"], conf["core"].get("kernel_cmdline_append") or ""
     )
