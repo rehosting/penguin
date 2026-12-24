@@ -8,6 +8,7 @@ plugins:
 
 env:
   somevar: someval
+  spacevar: "two words"
 
 static_files:
   /tests/env_cmp.sh:
@@ -28,6 +29,11 @@ static_files:
         exit 1
       fi
       
+      if [ "$spacevar" != "two words" ]; then
+        echo "spacevar is '$spacevar'"
+        exit 1
+      fi
+
       echo "tests pass"
       exit 0
     mode: 73

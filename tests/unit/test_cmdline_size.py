@@ -20,6 +20,7 @@ import pytest
 from penguin import arch_registry
 from penguin.penguin_run import (
     render_kernel_append,
+    split_env_values,
     check_cmdline_size,
     timing_cmdline_args,
     watchdog_acpi_cmdline_args,
@@ -200,3 +201,48 @@ def test_idle_guests_halt_unless_the_project_asks_for_polling(pkversion, smp, ac
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def _kernel_split(cmdline):
+    """The kernel's next_arg() (lib/cmdline.c): name -> value."""
+    params, i = {}, 0
+    while i < len(cmdline):
+        if cmdline[i].isspace():
+            i += 1
+            continue
+        start, quoted = i, False
+        while i < len(cmdline) and (quoted or not cmdline[i].isspace()):
+            quoted ^= cmdline[i] == '"'
+            i += 1
+        name, eq, value = cmdline[start:i].partition("=")
+        if value.startswith('"'):
+            value = value[1:-1] if value.endswith('"') else value[1:]
+        params[name] = value if eq else None
+    return params
+
+
+@pytest.mark.parametrize("value,seen", [
+    ("a b", "a b"),                      # was cut to "a", and "b" became a parameter
+    ("x init=/bin/sh", "x init=/bin/sh"),
+    ("line 1\nline 2\t.", "line 1\nline 2\t."),
+    ('"a b"', "a b"),                    # quoted in the config, the way around it until now
+    ("plain", "plain"),
+    ("", ""),
+    ("k=v", "k=v"),
+])
+def test_env_value_arrives_whole(value, seen):
+    params = _kernel_split(render_kernel_append(["console=ttyS0", "quiet"], {"A": value, "B": "2"}))
+    assert params["A"] == seen
+    assert params == {"root": "/dev/vda", "init": "/igloo/boot/preinit", "panic": "1", "console": "ttyS0",
+                      "A": seen, "B": "2", "quiet": None}
+    assert split_env_values({"A": value}) == []
+
+
+def test_quoted_part_of_kernel_cmdline_append():
+    params = _kernel_split(render_kernel_append([], {}, 'a="1 2" b'))
+    assert (params["a"], params["b"]) == ("1 2", None)
+
+
+@pytest.mark.parametrize("value", ['5"', 'say "a b" now', '"a" b'])
+def test_env_value_the_kernel_would_cut_is_reported(value):
+    assert split_env_values({"A": value, "igloo_init": value}) == ["A"]
