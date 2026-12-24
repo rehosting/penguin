@@ -1,14 +1,14 @@
 """In-place harness coverage for the Nvram2 intervention plugin
 (pyplugins/interventions/nvram2.py), driven host-side with no PANDA/guest.
 
-Nvram2's ``__init__`` shells out to ``clang-20`` to compile lib_inject for every
-ABI — host-impossible without the toolchain image — so we load with
-``call_init=False`` (the class still imports, so its class-body
-``@plugins.subscribe`` decorators register) and set the handful of attributes the
-get/set/clear handlers actually use. The event handlers themselves are plain host
+Most tests load with ``call_init=False`` (the class still imports, so its
+class-body ``@plugins.subscribe`` decorators register) and set the handful of
+attributes the get/set/clear handlers actually use. The event handlers themselves are plain host
 logic: normalize the tmpfs key, append a CSV row, and mutate the set-value state.
 """
 from pathlib import Path
+
+import yaml
 
 from penguin.testing import load_pyplugin
 
@@ -27,6 +27,8 @@ def _load(tmp_path, log_mask=3):
     p.logging_enabled = True
     p.log_mask = log_mask
     p.state = {}
+    p.removed = set()
+    p.config_keys = set()
     p.persist = False
     p.persist_path = None
     p.log_write("key,operation,value\n")  # header, as real __init__ does
@@ -71,16 +73,13 @@ def test_logging_enabled_returns_mask(tmp_path):
 
 
 def _boot(tmp_path, monkeypatch, nvram, **args):
-    """Load nvram2 as a run does, __init__ included, minus the lib_inject build.
+    """Load nvram2 as a run does, __init__ included.
     Returns the plugin and the nvram values its guest would start with."""
     lp = load_pyplugin(str(NVRAM2), outdir=tmp_path, call_init=False, args={
         "conf": {"nvram": dict(nvram)}, "proj_dir": str(tmp_path),
         "statedir": str(tmp_path), "persist": True, **args})
-    seen = {}
-    monkeypatch.setitem(type(lp.plugin).__init__.__globals__, "prep_config",
-                        lambda conf, *a, **k: seen.update(conf["nvram"]))
     lp.plugin.__init__()
-    return lp, seen
+    return lp, lp.plugin.get_arg("conf")["nvram"]
 
 
 def test_persisted_sets_reach_the_next_boot(tmp_path, monkeypatch):
@@ -103,3 +102,87 @@ def test_persisted_sets_reach_the_next_boot(tmp_path, monkeypatch):
 def test_persist_without_logging_still_asks_for_sets(tmp_path, monkeypatch):
     lp, _seen = _boot(tmp_path, monkeypatch, {}, logging=False)
     assert lp.dispatch("igloo_nvram_logging_enabled", None) == [2]
+
+
+def _tmpfs(key):
+    return f"/igloo/libnvram_tmpfs/{key}"
+
+
+def _saved(tmp_path):
+    return yaml.safe_load((tmp_path / "nvram_state.yaml").read_text())
+
+
+def test_removed_config_keys_stay_removed(tmp_path, monkeypatch):
+    config = {"wan_proto": "static", "lan_ip": "192.168.1.1", "count": 1}
+    lp, _seen = _boot(tmp_path, monkeypatch, config)
+    lp.dispatch("igloo_nvram_clear", None, KEY)
+    lp.dispatch("igloo_nvram_set", None, _tmpfs("lan_ip"), "10.0.0.1")
+    lp.dispatch("igloo_nvram_clear", None, _tmpfs("lan_ip"))
+    lp.dispatch("igloo_nvram_clear", None, _tmpfs("not_in_config"))
+    lp.plugin.uninit()
+    assert _saved(tmp_path) == {"nvram": {}, "removed": ["lan_ip", "wan_proto"]}
+
+    # A boot that touches neither key keeps the removals; a changed config
+    # value doesn't undo them.
+    lp, seen = _boot(tmp_path, monkeypatch, {**config, "wan_proto": "pppoe"})
+    assert seen == {"count": 1}
+    lp.plugin.uninit()
+
+    # Setting the key again does.
+    lp, seen = _boot(tmp_path, monkeypatch, config)
+    assert seen == {"count": 1}
+    lp.dispatch("igloo_nvram_set", None, KEY, "dhcp")
+    lp.plugin.uninit()
+    assert _saved(tmp_path) == {"nvram": {"wan_proto": "dhcp"}, "removed": ["lan_ip"]}
+
+    _lp, seen = _boot(tmp_path, monkeypatch, config)
+    assert seen == {"wan_proto": "dhcp", "count": 1}
+
+    _lp, seen = _boot(tmp_path, monkeypatch, config, persist=False)
+    assert seen == config
+
+
+def test_state_file_without_removals(tmp_path, monkeypatch):
+    # The only format before removals were saved, and still what a run with
+    # nothing removed writes.
+    text = "nvram:\n  wan_proto: dhcp\n"
+    (tmp_path / "nvram_state.yaml").write_text(text)
+    lp, seen = _boot(tmp_path, monkeypatch, {"wan_proto": "static", "lan_ip": "192.168.1.1"})
+    assert seen == {"wan_proto": "dhcp", "lan_ip": "192.168.1.1"}
+    lp.plugin.uninit()
+    assert (tmp_path / "nvram_state.yaml").read_text() == text
+
+
+def test_hand_edited_state(tmp_path, monkeypatch):
+    # Empty sections, unquoted numeric keys, and a key in both sections.
+    path = tmp_path / "nvram_state.yaml"
+    path.write_text("nvram:\nremoved:\n- 101\n")
+    _lp, seen = _boot(tmp_path, monkeypatch, {"101": "a", "lan_ip": "192.168.1.1"})
+    assert seen == {"lan_ip": "192.168.1.1"}
+    path.write_text("nvram:\n  lan_ip: 10.0.0.1\nremoved:\n- lan_ip\n")
+    _lp, seen = _boot(tmp_path, monkeypatch, {"lan_ip": "192.168.1.1"})
+    assert seen == {"lan_ip": "10.0.0.1"}
+    path.write_text("nvram:\n  lan_ip: 10.0.0.1\nremoved:\n")
+    _lp, seen = _boot(tmp_path, monkeypatch, {"lan_ip": "192.168.1.1"})
+    assert seen == {"lan_ip": "10.0.0.1"}
+
+
+def test_snapshot_carries_removals(tmp_path, monkeypatch):
+    config = {"wan_proto": "static", "lan_ip": "192.168.1.1"}
+    src, _seen = _boot(tmp_path, monkeypatch, config)
+    src.dispatch("igloo_nvram_clear", None, KEY)
+    src.dispatch("igloo_nvram_set", None, _tmpfs("lan_ip"), "10.0.0.1")
+    snap = src.plugin.save_state()
+
+    # The restoring run starts from its own saved state; the snapshot's wins.
+    (tmp_path / "nvram_state.yaml").write_text("nvram:\n  wan_proto: dhcp\nremoved:\n- lan_ip\n")
+    dst, _seen = _boot(tmp_path, monkeypatch, config)
+    dst.plugin.load_state(snap)
+    dst.plugin.uninit()
+    assert _saved(tmp_path) == {"nvram": {"lan_ip": "10.0.0.1"}, "removed": ["wan_proto"]}
+
+    # A snapshot from before removals were saved.
+    dst, _seen = _boot(tmp_path, monkeypatch, config)
+    dst.plugin.load_state({"state": {"wan_proto": "dhcp"}})
+    assert dst.plugin.state == {"wan_proto": "dhcp", "lan_ip": "10.0.0.1"}
+    assert dst.plugin.removed == set()

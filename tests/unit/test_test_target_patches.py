@@ -19,7 +19,9 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TARGET = REPO_ROOT / "tests" / "integration" / "test_target"
 BASE_CONFIG = TARGET / "base_config.yaml"
-TEST_PATCHES = sorted((TARGET / "patches" / "tests").glob("*.yaml"))
+# <test>.state.yaml is a preset nvram_state.yaml (see test.py), not a patch.
+TEST_PATCHES = sorted(p for p in (TARGET / "patches" / "tests").glob("*.yaml")
+                      if not p.name.endswith(".state.yaml"))
 VERIFIER = REPO_ROOT / "pyplugins" / "testing" / "verifier.py"
 
 
