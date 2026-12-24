@@ -16,5 +16,7 @@ fi
 
 # Populate tmpfs with hardcoded libnvram values
 if [ -n "$(/igloo/utils/busybox ls -A /igloo/libnvram 2>/dev/null)" ]; then
-  /igloo/utils/busybox cp /igloo/libnvram/* /igloo/libnvram_tmpfs/ || true
+  # The directory itself, not `*`: keys can start with a dot or have a slash
+  # (pci/1/1/macaddr), and the list of all keys can be too long for a command.
+  /igloo/utils/busybox cp -r /igloo/libnvram/. /igloo/libnvram_tmpfs/ || true
 fi

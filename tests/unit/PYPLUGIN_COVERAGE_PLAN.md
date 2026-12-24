@@ -127,11 +127,9 @@ Ordered most-valuable first. Percentages are current host coverage.
    no-subscription case, plus the `kill` syscall-send **generator** interception
    via the pump + a `_Proto` double with `arg_value`); `nvram2.py` ✅ done
    (`test_nvram2.py`, 18→31% — get-hit/miss, set, clear, tmpfs-key
-   normalization, logging-mask query). Nvram2's `__init__` compiles lib_inject
-   via `clang-20` (host-impossible), so it loads with the new **`call_init=False`**
-   seam and the test sets the handful of attributes the handlers use; the ~140
-   lines of remaining misses are that `add_lib_inject_*`/`prep_config` build
-   machinery, genuinely out of host scope (needs the toolchain image / a
+   normalization, logging-mask query). It loads with the **`call_init=False`**
+   seam and the test sets the handful of attributes the handlers use; the
+   `add_lib_inject_*`/`prep_config` build in `src/penguin/penguin_prep.py` is out of host scope (needs the toolchain image / a
    `tests/integration/` fixture). Note the syscall-**return** hooks (e.g. mount's
    `post_mount`) also run through the pump now via `dispatch_syscall(...,
    on_return=True)`.
@@ -215,7 +213,7 @@ Ordered most-valuable first. Percentages are current host coverage.
 11. ✅ **`src/penguin/stubs.py` — `lib_inject.stubs` codegen** — done
     (`test_stubs.py`, draft 07). The declarative `lib_inject.stubs` section
     (force a library/object symbol to return a constant) compiles to a generated
-    C shim + a `--defsym` alias, reusing the existing `nvram2` lib_inject build.
+    C shim + a `--defsym` alias, reusing the existing `penguin_prep` lib_inject build.
     The codegen is a pure host-side module, so it is fully unit-tested here:
     schema validation (`structure.StubAction`: require `return`/`guard_null_args`,
     guard-index bounds, unknown-key rejection), `generate()` output (plain return,
@@ -228,9 +226,9 @@ Ordered most-valuable first. Percentages are current host coverage.
     (offset+delta, mode/expect passthrough, glob rejection), `_vaddr_to_file_offset`,
     `merge_patches_into_static_files` (create/append/normalize/conflict), and that
     the synthesized `binary_patch` validates against the real `StaticFiles`
-    schema. The `nvram2` glue that writes `lib_inject.d/.generated/`, runs the
+    schema. The `penguin_prep` glue that writes `lib_inject.d/.generated/`, runs the
     `clang-20` cross-compile, and resolves symbol offsets from the rootfs stays
-    out of host scope (same toolchain-image boundary noted for `nvram2.py` above)
+    out of host scope (same toolchain-image boundary noted for `prep_config` above)
     — covered by the generated-C `-fsyntax-only` check and a `tests/integration/`
     boot fixture, not host unit tests.
 
