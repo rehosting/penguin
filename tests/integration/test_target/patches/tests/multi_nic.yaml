@@ -1,0 +1,68 @@
+# Four NICs: core.network, two from core.extra_qemu_args without a PCI slot or
+# MAC, and network.external. Each has a driver and carries traffic, they are in
+# that order, and the root disk, the shared directory and vsock keep working. On
+# MIPS that is more NICs than there are free PCI slots with an interrupt line.
+# Sets the network for the whole guest, so it is NOT in base_config.yaml. Run
+# it on its own (CI does, on one MIPS cell):
+#   test.py -t multi_nic.yaml
+core:
+  network: true
+  extra_qemu_args: >-
+    -netdev user,id=n0,net=10.0.3.0/24 -device virtio-net-pci,netdev=n0
+    -netdev user,id=n1,net=10.0.4.0/24 -device virtio-net-pci,netdev=n1
+network:
+  external: {}
+plugins:
+  verifier:
+    conditions:
+      multi_nic:
+        type: file_contains
+        file: console.log
+        string: "/tests/multi_nic.sh PASS"
+static_files:
+  /tests/multi_nic.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      fail=0
+      bad() { echo "$*"; fail=1; }
+      types=""
+      for d in /sys/bus/virtio/devices/*; do
+        drv=$($BB readlink $d/driver); type=$($BB cat $d/device)
+        echo "${d##*/} type=$type driver=${drv##*/} $($BB readlink -f $d)"
+        [ -n "$drv" ] || bad "no driver bound to ${d##*/}"
+        types="$types $type"
+      done
+      for type in 0x0002 0x0009 0x0013; do   # disk, shared directory, vsock
+        case "$types" in *$type*) ;; *) bad "no virtio device of type $type";; esac
+      done
+      $BB ip addr; $BB ip route
+      $BB ip addr show dev eth3 | $BB grep -q "inet 10.0.2.15/24" || bad "eth3 is not the network.external NIC"
+      rx() { $BB cat /sys/class/net/$1/statistics/rx_packets; }
+      # nic <interface> <network>: DHCP gives it an address of that network, and
+      # a ping to the host is answered through it.
+      nic() {
+        [ -e /sys/class/net/$1 ] || { bad "$1 does not exist"; return; }
+        $BB ip link set $1 up
+        $BB udhcpc -i $1 -n -q -s /tests_dhcp.sh || bad "no DHCP lease on $1"
+        $BB ip addr show dev $1 | $BB grep -q "inet $2.15/24" || bad "$1 has no address in $2.0/24"
+        before=$(rx $1)
+        $BB ping -I $1 -c 2 $2.2 || bad "no ping reply on $1"
+        [ $(rx $1) -ge $((before + 2)) ] || bad "the replies did not come through $1"
+        $BB ip addr flush dev $1
+      }
+      $BB ip addr flush dev eth3
+      nic eth0 10.0.2
+      nic eth1 10.0.3
+      nic eth2 10.0.4
+      nic eth3 10.0.2
+      exit $fail
+  /tests_dhcp.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      [ "$1" = bound ] || exit 0
+      exec /igloo/utils/busybox ip addr add $ip/24 dev $interface

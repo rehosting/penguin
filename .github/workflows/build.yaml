@@ -457,6 +457,12 @@ jobs:
         if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.kernel == '6.13' && (matrix.arch == 'x86_64' || matrix.arch == 'aarch64') && !matrix.fixture }}
         run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t sysfs_race_smp.yaml
 
+      # Four NICs, two of them from core.extra_qemu_args: more than MIPS has
+      # free PCI slots with an interrupt line.
+      - name: Isolated fixture -- multi_nic (mipsel/4.10 only)
+        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'mipsel' && matrix.kernel == '4.10' && !matrix.fixture }}
+        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} --warn-report-only -t multi_nic.yaml
+
       # core.network: true for the whole guest. MIPS is the arch where the extra
       # NIC can leave another virtio device without an interrupt line.
       - name: Isolated fixture -- core_network (mipsel/4.10 only)

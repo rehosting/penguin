@@ -609,7 +609,7 @@ kvm
 |__Patch merge behavior__|Concatenate strings separated by `' '`|
 |__Default__|`null`|
 
-A list of additional QEMU command-line arguments to use when booting the guest
+A list of additional QEMU command-line arguments to use when booting the guest. To add a network card, use `-netdev user,id=n0,net=10.0.3.0/24 -device virtio-net-pci,netdev=n0`, with another `id` and `net` for each further one. A card added with `-nic` may have no driver in the guest, and on MIPS it can stop vsock from working.
 
 ```yaml
 -vnc :0 -vga std -device usb-kbd -device usb-tablet
