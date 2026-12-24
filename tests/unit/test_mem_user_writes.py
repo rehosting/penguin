@@ -82,6 +82,22 @@ def test_user_write_is_queued_while_the_portal_defers(tmp_path, igloo_ko_isf):
     assert m._deferred == [(USER, b"ab")] and m.direct == []
 
 
+def test_write_of_another_vcpu_is_not_queued(tmp_path, igloo_ko_isf):
+    # Each vCPU thread runs its own handler. A write of one whose handler does
+    # not defer must not end up in the queue of the other: the guest would do
+    # it in the other's process.
+    import threading
+    m, hop = _load(tmp_path, igloo_ko_isf)
+    m._deferred = []
+    got = []
+    other = threading.Thread(target=lambda: got.append(_drive(m.write_bytes(USER, b"ab"))))
+    other.start()
+    other.join()
+    (cmds, n), = got
+    assert n == 2 and [(c.op, c.addr, c.data) for c in cmds] == [(hop.HYPER_OP_WRITE, USER, b"ab")]
+    assert m._deferred == []
+
+
 def test_large_user_write_is_queued_whole_while_the_portal_defers(tmp_path, igloo_ko_isf):
     # The portal splits it, or hands it over in the guest's bounce buffer.
     m, _ = _load(tmp_path, igloo_ko_isf)
