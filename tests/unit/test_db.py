@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.event import listen
 from sqlalchemy.orm import Session
 
 from pengutils.events import Base, Event, Exec, Read
@@ -176,6 +177,24 @@ def test_db_keeps_events_while_the_database_is_locked(db, lock, tmp_path):
     warnings = [m for level, m in db.messages if level == "WARNING"]
     assert len(warnings) == 1 and "database is locked" in warnings[0]
     assert not [m for level, m in db.messages if level == "ERROR"]
+
+
+def test_db_keeps_events_while_the_disk_is_full(db, tmp_path):
+    """SQLite's limit on the size of the file gives the error of a full disk."""
+    limit = [12]
+    listen(db.plugin.engine, "connect", lambda conn, _: conn.execute(f"PRAGMA max_page_count = {limit[0]}"))
+    for fd in range(400):
+        db.plugin.add_event(Read, _read(fd, buffer=b"x" * 200))
+        if fd % 50 == 49:
+            db.plugin.flush()
+    assert 0 < len(_fds(tmp_path)) < 400
+    assert (tmp_path / "plugins.db").stat().st_size <= 12 * 4096
+    limit[0] = 2 ** 30  # there is space again
+    db.plugin.engine.dispose()
+    db.finalize()
+    assert _fds(tmp_path) == list(range(400))
+    warnings = [m for level, m in db.messages if level == "WARNING"]
+    assert len(warnings) == 1 and "database or disk is full" in warnings[0]
 
 
 def test_db_reports_events_it_could_not_write(db, lock):
