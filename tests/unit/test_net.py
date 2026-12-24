@@ -464,6 +464,26 @@ def test_report_is_scheduled_at_load_and_after_registrations(igloo_ko_isf):
     assert lp.calls.count(queued) == 2
 
 
+def test_two_guest_processes_can_run_the_handler_at_once(igloo_ko_isf):
+    """Each process that enters the portal can be given the same work: the first
+    one may sleep in register_netdev() while the second one starts."""
+    p = _load(igloo_ko_isf, netdevs=["eth0", "eth1"]).plugin
+    tried = []
+
+    def register(names):
+        tried.append(*names)
+        yield "in the guest"
+
+    p._register_netdevs = register
+    p._list_interfaces = lambda: iter(())
+    p._plan_pending = False
+    first, second = p._netdevs_interrupt_handler(), p._netdevs_interrupt_handler()
+    assert next(first) == next(second) == "in the guest"
+    assert list(first) == ["in the guest"]      # eth1; both are done now
+    assert list(second) == []
+    assert p._pending_netdevs == [] and tried == ["eth0", "eth0", "eth1"]
+
+
 # --- the interface plan ----------------------------------------------------- #
 CORE, EXT = "02:00:00:00:00:aa", "02:00:00:00:00:bb"
 

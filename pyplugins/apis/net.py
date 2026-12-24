@@ -551,15 +551,17 @@ class Netdevs(Plugin):
             for name, row in others.items():
                 if row["provider"] == "qemu" and name in self._configured:
                     yield from self.set_netdev_state(name, True)
-        pending = self._pending_netdevs[:]
-
-        while pending:
-            name = pending.pop(0)
+        # This can run for two guest processes at once, so another run may have
+        # registered a name since the copy was made.
+        for name in self._pending_netdevs[:]:
+            if name not in self._pending_netdevs:
+                continue
             if name in others:
                 self._not_ours(name, others[name]["provider"], others[name]["driver"])
             else:
                 yield from self._register_netdevs([name])
-            self._pending_netdevs.remove(name)
+            if name in self._pending_netdevs:
+                self._pending_netdevs.remove(name)
 
         if check:
             try:
