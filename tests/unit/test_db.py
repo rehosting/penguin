@@ -197,6 +197,21 @@ def test_db_keeps_events_while_the_disk_is_full(db, tmp_path):
     assert len(warnings) == 1 and "database or disk is full" in warnings[0]
 
 
+def test_db_guest_still_running_at_the_end(db, tmp_path):
+    """Events that arrive after the last write are not reported as failed ones."""
+    flush = db.plugin._swap_and_flush
+
+    def flush_then_one_more():
+        done = flush()
+        db.plugin.add_event(Read, _read(2))
+        return done
+    db.plugin.add_event(Read, _read(1))
+    db.plugin._swap_and_flush = flush_then_one_more
+    db.finalize()
+    assert not [m for level, m in db.messages if level == "ERROR"]
+    assert _fds(tmp_path)[0] == 1
+
+
 def test_db_reports_events_it_could_not_write(db, lock):
     take, _ = lock
     db.plugin.flush()

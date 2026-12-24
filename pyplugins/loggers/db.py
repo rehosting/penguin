@@ -425,7 +425,9 @@ class DB(Plugin):
         else:
             if not self.finished_worker.is_set():
                 self._swap_and_flush()
-            if self.queued_events:
+            # Not every event left is one: the guest can still be running, and
+            # what it did after the last write is queued too.
+            if self.queued_events and self._write_failing:
                 self.logger.error(
                     f"{len(self.queued_events)} events could not be written to {self.db_path}.")
         if self.dropped_rows:
