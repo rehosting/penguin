@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import glob
+from contextlib import nullcontext
 from os.path import join
 from pathlib import Path
 import sys
@@ -19,6 +20,7 @@ from penguin import VERSION, getColoredLogger, yaml
 
 from .common import get_inits_from_proj
 from .gen_config import fakeroot_gen_config, fakeroot_refresh
+from .init_force import project_lock, set_aside_generated
 from .manager import GRACEFUL_STOP, PandaRunner, calculate_score, stop_exit_code
 from .run_summary import write_run_summary
 from . import snapshots
@@ -629,7 +631,10 @@ def cli(ctx, verbose, wrapper_help):
 @cli.command()
 @click.argument("rootfs", type=str)
 @click.option("--output", type=str, default=None, help="Optional argument specifying the path where the project will be created. Default is projects/<basename of firmware file>.")
-@click.option("--force", is_flag=True, default=False, help="Forcefully delete project directory if it exists")
+@click.option("--force", is_flag=True, default=False,
+              help="Regenerate an existing project. The old config.yaml, static/, static_patches/ and base/fs.tar.gz are "
+                   "moved to old_init/<n>/, and back if init fails; your own files (patch_*.yaml, plugins.d/, "
+                   "results/, ...) stay where they are.")
 @click.option("--output_base", type=str, default="projects", help="Default project directory base. Default is 'projects'")
 @click.option("--jobs", type=int, default=None, help="Init plugin thread pool size (default: cpu count)")
 @click.option("--init-plugin-path", multiple=True, help="Extra directory to search for init plugins (repeatable)")
@@ -692,36 +697,42 @@ def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable
         output_type = "specified"
     logger.info(f"Creating project at {output_type} path: {output}")
 
-    if os.path.isdir(output) and (
-        os.path.exists(os.path.join(output, "config.yaml"))
-        or os.path.exists(os.path.join(output, "base"))
-    ):
-        if force:
-            logger.info(f"Deleting existing project directory: {output}")
-            shutil.rmtree(output, ignore_errors=True)
-        else:
+    if os.path.lexists(output) and not os.path.isdir(output):
+        raise click.ClickException(f"--output {output} exists and is not a directory")
+    _ensure_parent_dir(output)
+    os.makedirs(output, exist_ok=True)
+
+    with project_lock(output):
+        has_config = os.path.exists(os.path.join(output, "config.yaml"))
+        if not force and has_config:
             raise ValueError(
-                f"Project directory already exists: {output}. Use --force to delete."
+                f"Project directory already exists: {output}. To redo the analyses on "
+                f"the same filesystem, run `penguin refresh {output}`. To start again "
+                "from this rootfs, pass --force: the old generated files are moved to "
+                "old_init/ and your own files are kept."
+            )
+        if not force and os.path.exists(os.path.join(output, "base")):
+            raise ValueError(
+                f"Project directory already exists: {output}, but it has no config.yaml: "
+                "an earlier init probably did not finish. Pass --force to run it again; "
+                "your own files are kept, and old_init/ has any files moved there before."
             )
 
-    _ensure_parent_dir(output)
-
-    out_config_path = Path(output, "config.yaml")
-    config = fakeroot_gen_config(
-        rootfs, out_config_path, output, ctx.obj['VERBOSE'],
-        jobs=jobs,
-        init_plugin_dirs=init_plugin_path,
-        enable=enable,
-        disable=disable,
-        arch=arch,
-    )
-    if config:
-        logger.info(f"Generated config at {config}")
-    else:
-        logger.error(
-            f"Failed to generate config for {rootfs}. See {output}/result for details."
-        )
-        exit(1)
+        with set_aside_generated(output, rootfs) if force else nullcontext(rootfs) as source:
+            config = fakeroot_gen_config(
+                source, Path(output, "config.yaml"), output, ctx.obj['VERBOSE'],
+                jobs=jobs,
+                init_plugin_dirs=init_plugin_path,
+                enable=enable,
+                disable=disable,
+                arch=arch,
+            )
+            if not config:
+                logger.error(
+                    f"Failed to generate config for {rootfs}. See {output}/result for details."
+                )
+                sys.exit(1)
+    logger.info(f"Generated config at {config}")
 
 
 @cli.command()
@@ -758,16 +769,17 @@ def refresh(ctx, project_dir, only, jobs, init_plugin_path, enable, disable, upd
     if not (proj / "base" / "fs.tar.gz").is_file():
         raise ValueError(f"No base/fs.tar.gz in {project_dir} - cannot re-analyze")
 
-    ok = fakeroot_refresh(
-        project_dir,
-        verbose=ctx.obj['VERBOSE'],
-        jobs=jobs,
-        init_plugin_dirs=init_plugin_path,
-        enable=enable,
-        disable=disable,
-        only=only,
-        update_config=update_config,
-    )
+    with project_lock(project_dir):
+        ok = fakeroot_refresh(
+            project_dir,
+            verbose=ctx.obj['VERBOSE'],
+            jobs=jobs,
+            init_plugin_dirs=init_plugin_path,
+            enable=enable,
+            disable=disable,
+            only=only,
+            update_config=update_config,
+        )
     if not ok:
         logger.error(f"Refresh failed for {project_dir}")
         exit(1)
