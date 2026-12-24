@@ -148,7 +148,10 @@ class DB(Plugin):
         received a row yields ``[]`` instead of raising). Call :meth:`flush`
         beforehand if you need events buffered during the run to be visible.
         """
-        self._create_schema()
+        # Not while the worker's first flush is doing the same: the loser of
+        # that race fails with "table already exists".
+        with self.flush_lock:
+            self._create_schema()
         table = table_cls.__table__
         if table.info.get("on_demand") and not inspect(self.engine).has_table(table.name):
             return []
