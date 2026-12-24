@@ -18,6 +18,7 @@ from penguin import penguin_prep
 from penguin.testing import load_pyplugin
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+LIVE_IMAGE = REPO_ROOT / "pyplugins" / "core" / "live_image.py"
 NVRAM2 = REPO_ROOT / "pyplugins" / "interventions" / "nvram2.py"
 
 # Guest passes the full tmpfs path; the plugin keeps what is below the store.
@@ -275,3 +276,23 @@ def test_boot_script_copies_every_key(tmp_path):
             .replace("/igloo/libnvram_tmpfs", str(store)).replace("/igloo/libnvram", str(config)))
     subprocess.run(["sh", "-c", line], check=True)
     assert sorted(str(p.relative_to(store)) for p in store.rglob("*") if p.is_file()) == sorted(keys)
+
+
+def test_odd_keys_do_not_stop_the_run(tmp_path, monkeypatch):
+    """Each of these used to end the run while the guest's files were staged."""
+    nvram = {"": "x", "a/": "x", ".": "x", "../up": "x", "b/../../up": "x", "k" * 256: "x", "lan/ip": "x", "lan": "1",
+             "k" * 255: "1", ".dot": "1", "pci/1/1/macaddr": "1", "a..b": "1", "with space": "", "caf\xe9": "1"}
+    seen = []
+    monkeypatch.setattr(penguin_prep.logger, "warning", seen.append)
+    monkeypatch.setattr(penguin_prep, "add_lib_inject_all_abis", lambda *a, **k: None)
+    conf = {"core": {"arch": "armel"}, "nvram": nvram, "static_files": {}}
+    penguin_prep.prep_config(conf, str(tmp_path))
+    staged = {p.removeprefix("/igloo/libnvram/") for p, a in conf["static_files"].items() if a["type"] == "inline_file"}
+    assert staged == {k for k, v in nvram.items() if v != "x"}
+    assert len(seen) == 7
+
+    lp = load_pyplugin(str(LIVE_IMAGE), outdir=tmp_path, args={"conf": conf, "proj_dir": str(tmp_path)})
+    monkeypatch.setattr(lp.plugin, "_stage_tool_closure", lambda *a: None)
+    lp.plugin._generate_setup_script()
+    store = Path(lp.plugin.staged_dir) / "igloo" / "libnvram"
+    assert {str(p.relative_to(store)) for p in store.rglob("*") if p.is_file()} == staged

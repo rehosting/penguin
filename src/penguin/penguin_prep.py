@@ -12,8 +12,10 @@ import re
 import subprocess
 from pathlib import Path
 
-from penguin import arch_registry
+from penguin import arch_registry, getColoredLogger
 from penguin.abi_info import arch_abi_info, headers_digest
+
+logger = getColoredLogger("penguin.prep")
 
 
 def _lib_inject_dropin_files(proj_dir):
@@ -330,6 +332,27 @@ def add_lib_inject_all_abis(conf, cache_dir, proj_dir=None, build_log_path=None)
             )
 
 
+def unusable_nvram_keys(keys) -> dict:
+    """
+    NVRAM keys that can't be stored, with the reason. The guest's library keeps
+    each key in a file of that name. ``penguin init`` copies keys from files in
+    the firmware, so an odd line in one of those must not stop every run.
+    """
+    unusable = {}
+    names = set(keys)
+    for key in keys:
+        parts = key.split("/")
+        if not key or key.endswith("/") or key == "." or ".." in parts or "\0" in key:
+            unusable[key] = "it is not a file name"
+        elif len(key.encode(errors="surrogatepass")) > 255:
+            unusable[key] = "it is longer than 255 bytes"
+        else:
+            above = {"/".join(parts[:i]) for i in range(1, len(parts))} & names
+            if above:
+                unusable[key] = f"{min(above)!r} is a key too, so it can't be a directory"
+    return unusable
+
+
 def prep_config(conf, cache_dir, proj_dir=None, build_log_path=None):
     config_files = conf["static_files"] if "static_files" in conf else {}
     config_nvram = conf["nvram"] if "nvram" in conf else {}
@@ -339,8 +362,14 @@ def prep_config(conf, cache_dir, proj_dir=None, build_log_path=None):
         "mode": 0o755,
     }
 
+    unusable = unusable_nvram_keys(config_nvram)
+    for k, why in unusable.items():
+        logger.warning(f"Leaving out the NVRAM key {k[:80]!r}: {why}")
+
     # For each key in config_nvram, we'll just add it to the FS
     for k, val in config_nvram.items():
+        if k in unusable:
+            continue
         if isinstance(val, str):
             encoded = val.encode()
         elif isinstance(val, bytes):
