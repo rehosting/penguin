@@ -26,6 +26,11 @@ plugins:
         type: file_contains
         file: nvram.csv
         string: "test_missing,miss,"
+      # A key keeps its path, and a value with a comma stays one column.
+      nvram_slash_key_logged:
+        type: file_contains
+        file: nvram.csv
+        string: 'test_dir/1/key,set,"a,b"'
       nvram_unset_logged:
         type: file_contains
         file: nvram.csv
@@ -59,7 +64,7 @@ plugins:
       nvram_removals_saved:
         type: file_contains
         file: ../../state/nvram_state.yaml
-        string: "removed:\n- test_1\n- test_int_last_boot\n- test_last_boot\n- test_removed_last_boot\n- test_unset\n"
+        string: "removed:\n- .test_dot\n- test_1\n- test_dir/1/key\n- test_int_last_boot\n- test_last_boot\n- test_removed_last_boot\n- test_unset\n"
 nvram:
   test_1: 1
   test_foo: "foo"
@@ -69,6 +74,8 @@ nvram:
   # nvram.state.yaml says an earlier boot removed this one.
   test_removed_last_boot: "from_config"
   test_unset: "from_config"
+  test_dir/1/key: "from_config"
+  .test_dot: "from_config"
 lib_inject:
   aliases:
     nvram_get: libinject_nvram_get
@@ -123,6 +130,15 @@ static_files:
 
       nvram_match test_unset "from_config" || exit 1
       $test_nvram unset test_unset || exit 1
+
+      # Keys with a slash or a leading dot also come from the config.
+      nvram_match .test_dot "from_config" || exit 1
+      nvram_match test_dir/1/key "from_config" || exit 1
+      nvram_set test_dir/1/key "a,b" || exit 1
+      nvram_match test_dir/1/key "a,b" || exit 1
+      $test_nvram unset test_dir/1/key || exit 1
+      $test_nvram unset .test_dot || exit 1
+      /igloo/utils/busybox rmdir -p /igloo/libnvram_tmpfs/test_dir/1 2>/dev/null
 
       # A missing key reads as empty.
       nvram_match test_missing "" || exit 1

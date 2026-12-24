@@ -756,6 +756,8 @@
               # test_run_teardown.py drives the wrapper's `down` against a
               # fake container engine.
               ./penguin
+              # test_nvram2.py runs the copy command of this boot script.
+              ./src/resources/source.d/20_populate_nvram.sh
             ];
           };
           # Self-test for nix/check-built-against.nix, on synthetic manifests

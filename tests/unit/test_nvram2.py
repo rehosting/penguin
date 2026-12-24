@@ -6,6 +6,9 @@ class-body ``@plugins.subscribe`` decorators register) and set the handful of
 attributes the get/set/clear handlers actually use. The event handlers themselves are plain host
 logic: normalize the tmpfs key, append a CSV row, and mutate the set-value state.
 """
+import csv
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -17,8 +20,9 @@ from penguin.testing import load_pyplugin
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NVRAM2 = REPO_ROOT / "pyplugins" / "interventions" / "nvram2.py"
 
-# Guest passes the full tmpfs path; the plugin keeps only the basename.
-KEY = "/igloo/libnvram_tmpfs/wan_proto"
+# Guest passes the full tmpfs path; the plugin keeps what is below the store.
+STORE = "/igloo/libnvram_tmpfs/"
+KEY = STORE + "wan_proto"
 
 
 def _load(tmp_path, log_mask=3):
@@ -33,7 +37,7 @@ def _load(tmp_path, log_mask=3):
     p.config_keys = set()
     p.persist = False
     p.persist_path = None
-    p.log_write("key,operation,value\n")  # header, as real __init__ does
+    p.log_row("key", "operation", "value")  # header, as real __init__ does
     return lp, p
 
 
@@ -231,3 +235,43 @@ def test_a_failed_save_leaves_the_old_state(tmp_path, monkeypatch):
     lp.plugin.state["bad"] = object()   # yaml stops in the middle of the file
     lp.plugin.uninit()
     assert _saved(tmp_path) == {"nvram": {"wan_proto": "dhcp"}}
+
+
+def test_keys_with_a_slash(tmp_path, monkeypatch):
+    """Such as Broadcom's pci/1/1/macaddr: not to be saved as macaddr."""
+    config = {"pci/1/1/macaddr": "a", "pci/2/1/macaddr": "b", "macaddr": "c"}
+    lp, _seen = _boot(tmp_path, monkeypatch, config)
+    lp.dispatch("igloo_nvram_get_hit", None, STORE + "pci/1/1/macaddr")
+    lp.dispatch("igloo_nvram_set", None, STORE + "pci/1/1/macaddr", "new")
+    lp.dispatch("igloo_nvram_clear", None, STORE + "pci/2/1/macaddr")
+    lp.plugin.uninit()
+    assert _rows(tmp_path)[1:] == ["pci/1/1/macaddr,hit,", "pci/1/1/macaddr,set,new", "pci/2/1/macaddr,clear,"]
+
+    _lp, seen = _boot(tmp_path, monkeypatch, config)
+    assert seen == {"pci/1/1/macaddr": "new", "macaddr": "c"}
+
+
+@pytest.mark.parametrize("value", ["1,2", 'say "hi"', "line 1\nline 2\r\n", "", "caf\xe9"])
+def test_each_operation_is_one_csv_row(tmp_path, value):
+    lp, _p = _load(tmp_path)
+    lp.dispatch("igloo_nvram_set", None, KEY, value)
+    with open(tmp_path / "nvram.csv", newline="") as f:
+        assert list(csv.reader(f)) == [["key", "operation", "value"], ["wan_proto", "set", value]]
+
+
+@pytest.mark.skipif(not shutil.which("cp"), reason="needs cp")
+def test_boot_script_copies_every_key(tmp_path):
+    """The guest's boot script fills the store: also from keys that `*` skips or cp leaves out."""
+    script = (REPO_ROOT / "src/resources/source.d/20_populate_nvram.sh").read_text()
+    copy = [line for line in script.splitlines() if " cp " in line]
+    assert len(copy) == 1
+    config, store = tmp_path / "libnvram", tmp_path / "tmpfs"
+    keys = ["plain", ".dot", "with space", "pci/1/1/macaddr"]
+    for key in keys:
+        (config / key).parent.mkdir(parents=True, exist_ok=True)
+        (config / key).write_text(key)
+    store.mkdir()
+    line = (copy[0].replace("/igloo/utils/busybox ", "")
+            .replace("/igloo/libnvram_tmpfs", str(store)).replace("/igloo/libnvram", str(config)))
+    subprocess.run(["sh", "-c", line], check=True)
+    assert sorted(str(p.relative_to(store)) for p in store.rglob("*") if p.is_file()) == sorted(keys)

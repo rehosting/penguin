@@ -52,6 +52,7 @@ If logging is enabled, NVRAM operations are logged to `nvram.csv` in the specifi
 
 from penguin import Plugin, plugins, PluginArgs
 from pydantic import Field
+import csv
 import os
 import shutil
 import yaml
@@ -64,6 +65,9 @@ NVRAM_LOG_SET = 2
 
 persisted_file = "nvram_state.yaml"
 
+# Where the guest keeps its keys (MOUNT_POINT in libnvram/config.h)
+STORE = "/igloo/libnvram_tmpfs/"
+
 # access: 0 = miss get, 1 = hit get, 2 = set, 3 = clear
 
 
@@ -75,6 +79,12 @@ def _guest_bytes(value):
         return value.encode("latin-1") if isinstance(value, str) else value
     except UnicodeEncodeError:
         return value
+
+
+def _key_of(path):
+    """The key in the path a guest reports. A key can have a "/" itself, such
+    as pci/1/1/macaddr."""
+    return path[len(STORE):] if path.startswith(STORE) else path.split("/")[-1]
 
 
 class Nvram2(Plugin):
@@ -160,7 +170,7 @@ class Nvram2(Plugin):
         # Even at debug level, logging every nvram get/clear can be very verbose.
         # As such, we only debug log nvram sets
 
-        self.log_write("key,operation,value\n")
+        self.log_row("key", "operation", "value")
 
     def _load_persisted(self) -> tuple[dict, set]:
         """Return (values the guest set, config keys it removed) from earlier runs."""
@@ -220,22 +230,14 @@ class Nvram2(Plugin):
             self.logger.info("restored %d nvram values and %d removals from snapshot",
                              len(saved), len(removed))
 
-    def log_write(self, entry: str) -> None:
+    def log_row(self, key: str, operation: str, value: str = "") -> None:
         """
-        Write a log entry to the CSV file.
-
-        Parameters
-        ----------
-        entry : str
-            Log entry to write
-
-        Returns
-        -------
-        None
+        Append a row to nvram.csv. A key or value with a comma, quote or line
+        break is quoted, so each operation stays one row.
         """
         if self.logging_enabled:
-            with open(f"{self.outdir}/{log}", "a") as f:
-                f.write(entry)
+            with open(f"{self.outdir}/{log}", "a", newline="") as f:
+                csv.writer(f, lineterminator="\n").writerow([key, operation, value])
 
     @plugins.subscribe(plugins.Events, "igloo_nvram_get_hit")
     def on_nvram_get_hit(self, regs, key: str) -> None:
@@ -292,10 +294,10 @@ class Nvram2(Plugin):
         """
         if "/" not in key:
             return 0
-        key = key.split("/")[-1]  # It's the full /igloo/libnvram_tmpfs/keyname path
+        key = _key_of(key)
 
         status = "hit" if hit else "miss"
-        self.log_write(f"{key},{status},\n")
+        self.log_row(key, status)
         if regs is not None:
             self.panda.arch.set_arg(regs, 1, 0)
         return 0
@@ -321,8 +323,8 @@ class Nvram2(Plugin):
         """
         if "/" not in key:
             return 0
-        key = key.split("/")[-1]  # It's the full /igloo/libnvram_tmpfs/keyname path
-        self.log_write(f"{key},set,{newval}\n")
+        key = _key_of(key)
+        self.log_row(key, "set", newval)
         self.state[key] = newval
         self.removed.discard(key)
         if regs is not None:
@@ -348,8 +350,8 @@ class Nvram2(Plugin):
         """
         if "/" not in key:
             return 0
-        key = key.split("/")[-1]  # It's the full /igloo/libnvram_tmpfs/keyname path
-        self.log_write(f"{key},clear,\n")
+        key = _key_of(key)
+        self.log_row(key, "clear")
         self.state.pop(key, None)
         if key in self.config_keys:
             self.removed.add(key)
