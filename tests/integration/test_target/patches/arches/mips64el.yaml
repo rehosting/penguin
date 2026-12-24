@@ -6,6 +6,11 @@ plugins:
     mmap_base: 0x1f100000
 
 static_files:
+  # The 32-bit program for patches/tests/program_abi.yaml
+  /test_executable32:
+    host_path: /igloo_static/utils.bin/test_executable.mipsel
+    mode: 493
+    type: host_file
   /igloo/utils/*:
     host_path: /igloo_static/mips64el/*
     mode: 493

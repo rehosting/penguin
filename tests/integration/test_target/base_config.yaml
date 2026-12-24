@@ -75,6 +75,7 @@ patches:
   - ./patches/tests/ioctl_interaction.yaml
   - ./patches/tests/portal.yaml
   - ./patches/tests/argv.yaml
+  - ./patches/tests/program_abi.yaml
   - ./patches/tests/kffi.yaml
   - ./patches/tests/uprobes.yaml
   - ./patches/tests/kprobes.yaml
