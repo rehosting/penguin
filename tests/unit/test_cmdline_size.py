@@ -181,7 +181,6 @@ def test_non_x86_default_cmdline_has_no_tsc_arg():
         if arch == "x86_64":
             continue
         args = timing_cmdline_args(arch).split()
-        assert "clocksource=jiffies" in args
         assert not any(a.startswith("tsc=") for a in args), arch
 
 
@@ -196,6 +195,13 @@ def test_idle_guests_halt_unless_the_project_asks_for_polling(pkversion, smp, ac
     parts = ("root=/dev/vda init=/igloo/boot/preinit panic=1" + default).split()
     assert "idle=poll" not in render_kernel_append(parts, {}, "").split()
     assert "idle=poll" in render_kernel_append(parts, {}, "idle=poll").split()
+
+
+def test_clocksource_jiffies_everywhere_but_32_bit_mips():
+    """On MIPS it makes the scheduler's clock fall back when the host is slow."""
+    for arch in arch_registry.canonical_names():
+        args = timing_cmdline_args(arch).split()
+        assert ("clocksource=jiffies" in args) == (arch not in ("mipsel", "mipseb")), arch
 
 
 if __name__ == "__main__":
