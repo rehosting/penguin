@@ -146,7 +146,7 @@ class SyscallTest(Plugin):
         with open(join(self.outdir, "syscall_test.txt"), "a") as f:
             f.write("Syscall ioctl_noret: failure\n")
 
-    @syscalls.syscall("on_sys_getpid_return")
+    @syscalls.syscall("on_sys_getpid_return", comm_filter="send_syscall")
     def getpid(self, regs, proto, syscall, *args):
         # NOTE: We've removed this check because it was causing issues
         # It doesn't seem to indicate anything negative so we're skipping it
@@ -157,16 +157,12 @@ class SyscallTest(Plugin):
         #     self.success_getpid = False
         #     self.report_getpid()
         #     return
-        if "send_syscall" in self.panda.get_process_name(self.panda.get_cpu()):
-            self.success_getpid = True
-            self.report_getpid()
+        self.success_getpid = True
+        self.report_getpid()
 
-    @syscalls.syscall("on_sys_clone_enter")
+    @syscalls.syscall("on_sys_clone_enter", comm_filter="send_syscall")
     def syscall_test(self, regs, proto, syscall, *args):
         if self.reported_clone:
-            return
-        if "send_syscall" not in self.panda.get_process_name(
-                self.panda.get_cpu()):
             return
         self.logger.info(f"Syscall test: {syscall} {args}")
         constants = [SYSCALL_ARG1, SYSCALL_ARG2,
@@ -208,7 +204,7 @@ class SyscallTest(Plugin):
         with open(join(self.outdir, "syscall_test.txt"), "a") as f:
             if self.success_clone is None:
                 self.logger.error("Syscall clone test: not run")
-                f.write("Syscall clone test: no getpid calls\n")
+                f.write("Syscall clone test: no clone calls\n")
                 return
             result = "passed" if self.success_clone else "failed"
             self.logger.info(f"Syscall clone test: {result}")

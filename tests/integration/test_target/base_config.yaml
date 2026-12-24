@@ -70,7 +70,7 @@ patches:
   - ./patches/tests/pseudofile_poll_periodic.yaml
   - ./patches/tests/shared_dir.yaml
   - ./patches/tests/shell_cov.yaml
-  # - ./patches/tests/syscall.yaml
+  - ./patches/tests/syscall.yaml
   - ./patches/tests/indiv_debug.yaml
   - ./patches/tests/ioctl_interaction.yaml
   - ./patches/tests/portal.yaml
@@ -100,6 +100,7 @@ patches:
   - ./patches/tests/sysfs_netdev_delete.yaml
   - ./patches/tests/sysfs_host_failure.yaml
   - ./patches/tests/sysctl_test.yaml
+  - ./patches/tests/sysctl_verify.yaml
   - ./patches/tests/mtd_test.yaml
   - ./patches/tests/anonfs.yaml
   - ./patches/tests/pseudofiles_comprehensive.yaml

@@ -218,8 +218,8 @@ def test_probe_checks_grnd_random_separately():
 # Listed explicitly so the debt is visible and so a NEWLY orphaned fixture
 # fails this test instead of joining them silently.
 #
-# All of these predate the check. Two are commented out in base_config.yaml
-# (syscall, uboot_env_cmp); the rest are simply unreferenced. Tracked as
+# All of these predate the check. uboot_env_cmp is commented out in
+# base_config.yaml; the rest are simply unreferenced. Tracked as
 # rehosting/penguin#940, which is also where the netbinds_announce history is.
 KNOWN_UNRUN = {
     # Open/close storm meant for a KASAN or slab-debug kernel and core.smp > 1,
@@ -228,9 +228,6 @@ KNOWN_UNRUN = {
     # Stress run of portal_mem_pressure.yaml (minutes per cell), run by hand
     # with test.py -t portal_stress.yaml.
     "portal_stress.yaml",
-    "proc_mtd_missing.yaml",
-    "syscall.yaml",
-    "sysctl_verify.yaml",
     "uboot_env_cmp.yaml",
 }
 
