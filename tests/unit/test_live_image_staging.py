@@ -153,3 +153,19 @@ def test_nvram_values_are_copied_without_noise(tmp_path, values):
     assert (proc.returncode, proc.stderr) == (0, "")
     copied = {p.name: p.read_text() for p in (root / "libnvram_tmpfs").iterdir()}
     assert copied == values
+
+
+def test_static_files_are_applied_in_a_working_order(tmp_path):
+    """Whatever the order in the config: deletions first, the deepest path
+    first; then a directory before what goes into it; links last."""
+    lp = _load(tmp_path, {
+        "/a/link": {"type": "symlink", "target": "/a/b/f"},
+        "/a/b/f": {"type": "inline_file", "contents": ""},
+        "/a/b/c": {"type": "dir"},
+        "/a/b": {"type": "dir"},
+        "/old": {"type": "delete"},
+        "/old/sub/file": {"type": "delete"},
+        "/a/moved": {"type": "move", "from": "/b"},
+    })
+    assert [path for path, _ in lp.plugin._plan_actions()] == [
+        "/old/sub/file", "/old", "/a/moved", "/a/b", "/a/b/c", "/a/b/f", "/a/link"]

@@ -333,6 +333,18 @@ def _events(lp):
     return [event for _, event, _, _ in lp.published]
 
 
+@pytest.mark.parametrize("snapshot, events", [
+    ({"save_at": None}, set()),
+    ({"save_at": None, "boot_from": "warm"}, {"snapshot_save", "snapshot_load"}),
+    ({"save_at": "manual"}, {"snapshot_save", "snapshot_load"}),
+    ({"save_at": "readiness"}, {"snapshot_save", "snapshot_load", "ready"}),
+])
+def test_plugin_listens_for_what_the_config_asks_for(qcows, tmp_path, snapshot, events):
+    lp, _out = _plugin(qcows, tmp_path, **snapshot)
+    hypercalls = {args[0] for name, args, _ in lp.calls if name == "plugins.send_hypercall.subscribe"}
+    assert {event for _, event, _ in lp.subscriptions} | hypercalls == events
+
+
 def test_plugin_reports_a_save_only_once_it_is_done(qcows, tmp_path):
     lp, out = _plugin(qcows, tmp_path, stop_after_save=True)
     assert lp.plugin.request_save(when="now")
