@@ -624,7 +624,7 @@ penguin_run() {
         local rewritten=false
 
         # Skip rewriting if this argument is one of our flags
-        if [[ $i -gt 1 && "${cmd[$((i-1))]}" =~ ^--(timeout|name|image|subnet|extra_docker_args)$ ]]; then
+        if [[ $i -gt 1 && "${cmd[$((i-1))]}" =~ ^--(timeout|name|image|subnet|extra_docker_args|section)$ ]]; then
             new_cmd+=("$arg")
             continue
         fi
@@ -1015,9 +1015,13 @@ penguin_run() {
         echo "${BOLD}WARNING:${RESET} using moving image '${image}' (resolves to :latest). Pin a release via --image, PENGUIN_IMAGE, or a .penguin-image file for reproducible runs." >&2
     fi
 
-    # Check if we're in an interactive terminal, if so add -it
+    # Check if we're in an interactive terminal, if so add -it. docs and schema
+    # format their output for a terminal, so they get one only if they write to it.
     if [ -t 0 ]; then
-        docker_cmd+=("-it")
+        case "${cmd[0]:-}" in
+            docs|schema) if [ -t 1 ]; then docker_cmd+=("-it"); fi ;;
+            *) docker_cmd+=("-it") ;;
+        esac
     fi
 
     # Dynamic network
