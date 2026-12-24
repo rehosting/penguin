@@ -165,6 +165,17 @@ def test_unreadable_memory_map_warns_and_carries_on(qm, mtree):
     assert "nothing checked" in [text for level, text in plugin.log if level == "warning"][0]
 
 
+# loongarch64 can have 64 KiB pages too; Penguin's kernel uses 16 KiB.
+@pytest.mark.parametrize("arch,page", [
+    ("powerpc64", 0x10000), ("powerpc64el", 0x10000), ("loongarch64", 0x10000), ("aarch64", 0x1000), ("mipsel", 0x1000)])
+def test_files_do_not_share_a_guest_page(qm, arch, page):
+    plugin = _plugin(qm, core={"arch": arch, "mem": "2G"}, mtree=None)
+    first, second = plugin.allocate_file(_File()), plugin.allocate_file(_File())
+    assert first % page == 0 and second - first == page
+    assert _plugin(qm, {"mmap_alignment": "128K"}, {"arch": arch}).alignment == 0x20000
+
+
 def test_no_test_project_overrides_the_default():
     arches = QEMU_MEM.parents[2] / "tests/integration/test_target/patches/arches"
-    assert [p.name for p in arches.glob("*.yaml") if "mmap_base" in p.read_text()] == []
+    for option in ("mmap_base", "mmap_alignment"):
+        assert [p.name for p in arches.glob("*.yaml") if option in p.read_text()] == []

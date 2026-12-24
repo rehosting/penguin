@@ -40,6 +40,10 @@ _GAPS = {
     "x86_64": ((0x90000000, 0xc0000000), (0xd0000000, 0xf0000000), (0xe0000000, 0xf0000000)),
 }
 
+# The guest maps whole pages, so two files must not share one. These kernels can
+# have pages of up to 64 KiB (the shipped ones: 64 KiB, and 16 KiB on loongarch64).
+_MAX_GUEST_PAGE = {"powerpc64": 0x10000, "powerpc64le": 0x10000, "loongarch64": 0x10000}
+
 # QEMU functions the memory map check binds by name. Both have been in QEMU for
 # years; without them the check is skipped with a warning.
 _MONITOR_CDEF = """
@@ -180,7 +184,7 @@ class QemuMem(Plugin):
     class Args(PluginArgs):
         mmap_alignment: Optional[Union[int, str]] = Field(
             default=None,
-            description="Alignment for mmap allocations within the aperture; page-aligned. Accepts int or size string (e.g. '4K'). Defaults to page size (4096).",
+            description="Alignment for mmap allocations within the aperture; a multiple of the guest's page size. Accepts int or size string (e.g. '4K'). Defaults to 64K on powerpc64, powerpc64le and loongarch64, and to 4K elsewhere.",
         )
         mmap_base: Optional[Union[int, str]] = Field(
             default=None,
@@ -213,7 +217,8 @@ class QemuMem(Plugin):
         self.size = _parse_int(self.get_arg("mmap_size"), DEFAULT_MMAP_SIZE)
         base = self.get_arg("mmap_base")
         self.base = self._default_base() if base is None else _parse_int(base, 0)
-        self.alignment = _parse_int(self.get_arg("mmap_alignment"), PAGE_SIZE)
+        self.alignment = _parse_int(
+            self.get_arg("mmap_alignment"), _MAX_GUEST_PAGE.get(self._arch(), PAGE_SIZE))
         self.byteorder = _guest_byteorder(self)
         if self.base % PAGE_SIZE:
             raise ValueError(
@@ -244,10 +249,13 @@ class QemuMem(Plugin):
         )(self._write)
         self.panda.set_after_guest_init_callback(self._after_guest_init)
 
-    def _default_base(self) -> int:
+    def _arch(self) -> str:
         from penguin.arch_registry import base_arch
+        return base_arch(self.plugins.args["conf"]["core"]["arch"])
+
+    def _default_base(self) -> int:
         core = self.plugins.args["conf"]["core"]
-        return default_mmap_base(base_arch(core["arch"]), _mem_bytes(core.get("mem") or "2G"), self.size)
+        return default_mmap_base(self._arch(), _mem_bytes(core.get("mem") or "2G"), self.size)
 
     def _memory_map(self) -> Optional[str]:
         """The text of `info mtree -f`, or None if this QEMU can't give it."""
