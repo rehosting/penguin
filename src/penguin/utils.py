@@ -400,6 +400,9 @@ def boot_fingerprint(proj_dir: str, conf: Dict[str, Any]) -> str:
     nics = plan_nics(conf, qemu_arch, "").fingerprint
     if nics:
         frozen["nics"] = nics
+    # Only when set, so that snapshots saved before this setting still restore.
+    if core.get("wifi_radios"):
+        frozen["wifi_radios"] = core["wifi_radios"]
     blob = json.dumps(frozen, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()
 

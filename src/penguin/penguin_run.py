@@ -138,6 +138,35 @@ def limit_smp(conf: dict, logger) -> None:
         conf["core"]["smp"] = limit
 
 
+WIFI_RADIOS_PARAM = "mac80211_hwsim.radios"
+
+
+def wifi_radios_cmdline(cmdline: str, conf: dict, pkversion: tuple, logger) -> str:
+    """Return the kernel cmdline with the simulated Wi-Fi radio count added.
+
+    Penguin's 6.13 kernels have mac80211_hwsim built in, which creates two
+    radios (wlan0 and wlan1) before igloo.ko loads unless told otherwise. The
+    older kernels don't have the driver, so their cmdline is left alone. If the
+    parameter is already on the cmdline (from ``env`` or
+    ``core.kernel_cmdline_append``), that value is used.
+    """
+    radios = conf["core"].get("wifi_radios") or 0
+    if pkversion < (6, 13):
+        if radios:
+            version = ".".join(map(str, pkversion))
+            logger.warning(f"core.wifi_radios is {radios}, but the {version} kernel has no "
+                           "simulated Wi-Fi driver; the guest will have no radios")
+        return cmdline
+    # The kernel treats - and _ in parameter names alike
+    names = [arg.split("=", 1)[0].replace("-", "_") for arg in cmdline.split()]
+    if WIFI_RADIOS_PARAM in names:
+        if radios:
+            logger.warning(f"core.wifi_radios is ignored: {WIFI_RADIOS_PARAM} is already "
+                           "set on the kernel command line")
+        return cmdline
+    return f"{cmdline} {WIFI_RADIOS_PARAM}={radios}"
+
+
 def check_cmdline_size(cmdline: str, archend: str, logger) -> None:
     """Guard against silent kernel-cmdline truncation.
 
@@ -1363,6 +1392,7 @@ def run_config(
     rendered_append = render_kernel_append(
         append_parts, conf["env"], conf["core"].get("kernel_cmdline_append") or ""
     )
+    rendered_append = wifi_radios_cmdline(rendered_append, conf, pkversion, logger)
     # Never let the kernel silently truncate an over-long cmdline (MIPS caps it
     # at 256B); warn near the limit and fail loudly past it.
     check_cmdline_size(rendered_append, archend, logger)

@@ -1,0 +1,45 @@
+# core.wifi_radios: simulated Wi-Fi radios (mac80211_hwsim). 6.13 only, and it
+# applies to the whole guest, so this runs on its own: test.py -t wifi_radios.yaml
+# netdevs.yaml checks the default (no radios).
+core:
+  wifi_radios: 3
+
+# Taken by the first radio: Penguin's device is not created.
+netdevs:
+  - wlan0
+
+plugins:
+  verifier:
+    conditions:
+      wifi_radios:
+        type: file_contains
+        file: console.log
+        string: "/tests/wifi_radios.sh PASS"
+
+static_files:
+  /tests/wifi_radios.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      set -ex
+      bb="/igloo/utils/busybox"
+
+      $bb ls -l /sys/class/net /sys/class/ieee80211
+      n=0
+      for phy in /sys/class/ieee80211/*; do
+        [ -e "$phy" ] && n=$((n+1))
+      done
+      if [ "$n" -ne 3 ]; then
+        echo "Expected 3 radios, found $n"
+        exit 1
+      fi
+      for dev in wlan0 wlan1 wlan2; do
+        if [ ! -e /sys/class/net/$dev/phy80211 ]; then
+          echo "$dev is not a radio"
+          exit 1
+        fi
+      done
+
+      echo "/tests/wifi_radios.sh PASS"
+      exit 0
+    mode: 73

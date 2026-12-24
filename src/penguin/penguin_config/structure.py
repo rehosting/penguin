@@ -646,6 +646,27 @@ class Core(PartialModelMixin, BaseModel):
             examples=[1, 2, 4],
         ),
     ]
+    wifi_radios: Annotated[
+        Optional[int],
+        Field(
+            0,
+            title="Number of simulated Wi-Fi radios",
+            description=(
+                "Number of simulated Wi-Fi radios (mac80211_hwsim) in the guest, for "
+                "firmware that needs a real nl80211 device. Each radio is a phy with "
+                "a wlanN interface, numbered from wlan0, and there is nothing for it "
+                "to connect to. The radios exist before Penguin creates `netdevs`, so "
+                "a name in both stays the radio's and Penguin's device is not created. "
+                "The driver's own hwsim0 interface exists whatever the count. "
+                "Only the 6.13 kernels have the driver: on 4.10 this does nothing, "
+                "with a warning. If mac80211_hwsim.radios is set in `env` or "
+                "`core.kernel_cmdline_append`, that value is used instead."
+            ),
+            examples=[0, 1, 2],
+            ge=0,
+            le=100,
+        ),
+    ]
     timeout: Annotated[
         Optional[int],
         Field(
