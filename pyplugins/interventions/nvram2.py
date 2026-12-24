@@ -11,6 +11,23 @@ Purpose
 - Tracks NVRAM get (hit/miss), set, and clear operations.
 - Logs all operations to a CSV file for later analysis.
 - Optionally enables debug logging for set operations.
+- With `persist: true`, carries the guest's changes over to the next run.
+
+Persistence
+-----------
+
+`persist: true` saves the guest's changes to `state/nvram_state.yaml` in the
+project, and the next run applies them on top of the config's `nvram` section:
+
+.. code-block:: yaml
+
+    nvram:            # values the guest set
+      wan_proto: dhcp
+    removed:          # keys from the config that the guest unset or cleared
+    - lan_ip
+
+The state file wins over the config, also if the config changes later. To go
+back to the config's value for a key, delete its line from the state file.
 
 Usage
 -----
@@ -19,6 +36,7 @@ The plugin can be configured with the following arguments:
 - `outdir`: Output directory for logs.
 - `verbose`: Enables debug logging for set operations.
 - `logging`: Enables or disables logging of NVRAM operations (default: True).
+- `persist`: Carries NVRAM changes over to the next run (default: False).
 
 Example
 -------
@@ -444,7 +462,7 @@ class Nvram2(Plugin):
             default=True, description="Enable logging of NVRAM get/set operations to nvram.csv."
         )
         persist: bool = Field(
-            default=False, description="Persist NVRAM set values across runs via nvram_state.yaml."
+            default=False, description="Persist NVRAM changes (sets and removals) across runs via nvram_state.yaml."
         )
 
     def __init__(self):
@@ -486,13 +504,19 @@ class Nvram2(Plugin):
                 except Exception as e:
                     self.logger.warning(f"failed to migrate nvram state from {legacy_path}: {e}")
 
-        self.state = self._load_persisted()
-        if self.persist and self.state:
-            config_nvram = config["nvram"] if "nvram" in config else {}
+        config_nvram = config["nvram"] if "nvram" in config else {}
+        # Only these keys come back on the next run if their removal isn't saved.
+        self.config_keys = set(config_nvram)
+        self.state, self.removed = self._load_persisted()
+        if self.persist and (self.state or self.removed):
             overridden = [k for k in self.state if k in config_nvram]
             if overridden:
                 self.logger.info(f"persisted nvram overrides config.yaml keys: {overridden}")
-            config["nvram"] = {**config_nvram, **self.state}
+            dropped = [k for k in config_nvram if k in self.removed]
+            if dropped:
+                self.logger.info(f"persisted nvram removes config.yaml keys: {dropped}")
+            config["nvram"] = {k: v for k, v in {**config_nvram, **self.state}.items()
+                               if k not in self.removed}
 
         cache_dir = Path(proj_dir).resolve() / "qcows" / "cache" if proj_dir else Path(os.path.dirname(os.path.abspath(__file__))).resolve() / "qcows" / "cache"
         os.makedirs(cache_dir, exist_ok=True)
@@ -503,41 +527,54 @@ class Nvram2(Plugin):
 
         self.log_write("key,operation,value\n")
 
-    def _load_persisted(self) -> dict:
+    def _load_persisted(self) -> tuple[dict, set]:
+        """Return (values the guest set, config keys it removed) from earlier runs."""
         if not (self.persist and self.persist_path):
-            return {}
+            return {}, set()
         if not os.path.exists(self.persist_path):
             self.logger.info(f"no persisted nvram at {self.persist_path} (first run?)")
-            return {}
+            return {}, set()
         try:
             with open(self.persist_path) as f:
-                nvram = (yaml.safe_load(f) or {}).get("nvram", {})
-            self.logger.info(f"loaded {len(nvram)} persisted nvram values from {self.persist_path}")
-            return dict(nvram)
+                saved = yaml.safe_load(f) or {}
+            nvram = dict(saved.get("nvram") or {})
+            # Files from before removals were saved have no "removed". A key in
+            # both, from a hand edit, keeps its value.
+            removed = {str(k) for k in saved.get("removed") or []} - set(nvram)
+            self.logger.info(f"loaded {len(nvram)} persisted nvram values and "
+                             f"{len(removed)} removals from {self.persist_path}")
+            return nvram, removed
         except Exception as e:
             self.logger.warning(f"failed to load persisted nvram from {self.persist_path}: {e}")
-            return {}
+            return {}, set()
 
     def uninit(self) -> None:
         if not (self.persist and self.persist_path):
             return
+        saved = {"nvram": self.state}
+        if self.removed:
+            saved["removed"] = sorted(self.removed)
         try:
             with open(self.persist_path, "w") as f:
-                yaml.safe_dump({"nvram": self.state}, f, sort_keys=True)
-            self.logger.info(f"saved {len(self.state)} nvram values to {self.persist_path}")
+                yaml.safe_dump(saved, f, sort_keys=True)
+            self.logger.info(f"saved {len(self.state)} nvram values and "
+                             f"{len(self.removed)} removals to {self.persist_path}")
         except Exception as e:
             self.logger.warning(f"failed to save persisted nvram to {self.persist_path}: {e}")
 
     def save_state(self):
-        """Snapshot the in-memory NVRAM set-value state for restore continuity."""
-        return {"state": dict(self.state)}
+        """Snapshot the in-memory NVRAM changes for restore continuity."""
+        return {"state": dict(self.state), "removed": sorted(self.removed)}
 
     def load_state(self, data) -> None:
-        """Restore NVRAM set-value state captured at snapshot time."""
+        """Restore the NVRAM changes captured at snapshot time."""
         saved = (data or {}).get("state")
         if isinstance(saved, dict):
-            self.state.update(saved)
-            self.logger.info("restored %d nvram values from snapshot", len(saved))
+            removed = set(data.get("removed") or [])
+            self.state = {k: v for k, v in {**self.state, **saved}.items() if k not in removed}
+            self.removed = (self.removed | removed) - set(saved)
+            self.logger.info("restored %d nvram values and %d removals from snapshot",
+                             len(saved), len(removed))
 
     def log_write(self, entry: str) -> None:
         """
@@ -643,6 +680,7 @@ class Nvram2(Plugin):
         key = key.split("/")[-1]  # It's the full /igloo/libnvram_tmpfs/keyname path
         self.log_write(f"{key},set,{newval}\n")
         self.state[key] = newval
+        self.removed.discard(key)
         if regs is not None:
             self.panda.arch.set_arg(regs, 1, 0)
         self.logger.debug(f"nvram set {key} {newval}")
@@ -669,6 +707,8 @@ class Nvram2(Plugin):
         key = key.split("/")[-1]  # It's the full /igloo/libnvram_tmpfs/keyname path
         self.log_write(f"{key},clear,\n")
         self.state.pop(key, None)
+        if key in self.config_keys:
+            self.removed.add(key)
         if regs is not None:
             self.panda.arch.set_arg(regs, 1, 0)
         return 0
