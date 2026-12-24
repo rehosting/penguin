@@ -39,6 +39,8 @@ penguin init your_fw.rootfs.tar.gz --output projects/your_fw
 
 If a kernel and device trees come with the firmware, the project can keep them too, for
 analyses to read. See [docs/vendor_kernel.md](docs/vendor_kernel.md).
+If the image holds more than one filesystem, `--interactive` lets you choose what goes
+where. See [docs/filesystems.md](docs/filesystems.md).
 
 Once you have created an initial configuration you can view and edit it if necessary.
 

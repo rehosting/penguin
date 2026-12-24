@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from penguin import getColoredLogger
+from penguin import getColoredLogger, layout as fs_layout
 
 logger = getColoredLogger("penguin.firmware")
 
@@ -48,18 +48,25 @@ def tool_env() -> dict:
     return {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")}
 
 
-def fw2tar_finds_kernels(fw2tar: str | None) -> bool:
+def fw2tar_help(fw2tar: str | None) -> str:
     if not fw2tar:
-        return False
-    result = subprocess.run([fw2tar, "--help"], capture_output=True, text=True, env=tool_env())
-    return "--kernel" in result.stdout
+        return ""
+    return subprocess.run(
+        [fw2tar, "--help"], capture_output=True, text=True, env=tool_env()).stdout
 
 
-def extract(firmware: str | Path, dest: str | Path, kernel: bool = True) -> Path:
+def fw2tar_finds_kernels(fw2tar: str | None) -> bool:
+    return "--kernel" in fw2tar_help(fw2tar)
+
+
+def extract(firmware: str | Path, dest: str | Path, kernel: bool = True,
+            interactive: bool = False, layout: str | None = None) -> Path:
     """
     Extract ``firmware`` into the directory ``dest``.
 
     :param kernel: Look for the vendor kernel too, if this fw2tar can.
+    :param interactive: Ask which filesystem is the root and where the others go.
+    :param layout: A file with those answers, or ``suggested`` for fw2tar's own.
     :return: The root filesystem archive. fw2tar's manifest and the kernel
         archive are next to it.
     :raises ExtractionError: if there is no complete root filesystem.
@@ -73,8 +80,23 @@ def extract(firmware: str | Path, dest: str | Path, kernel: bool = True) -> Path
             "fw2tar here to extract one from it")
     base = dest / firmware.stem
     cmd = [fw2tar, "--timeout", str(EXTRACTOR_TIMEOUT), "--output", str(base)]
-    if kernel and fw2tar_finds_kernels(fw2tar):
+    can = fw2tar_help(fw2tar)
+    if kernel and "--kernel" in can:
         cmd.append("--kernel")
+    lists = "--filesystems" in can
+    if lists:
+        cmd.append("--filesystems")
+    elif interactive or layout:
+        raise ExtractionError("This fw2tar cannot list the filesystems of an image")
+    wanted = None
+    if layout and layout != fs_layout.USE_SUGGESTED:
+        try:
+            wanted = fs_layout.read(layout)
+        except fs_layout.LayoutError as e:
+            raise ExtractionError(e) from None
+        if wanted.get("extractor"):
+            # The ids in the layout are from its list.
+            cmd += ["--extractors", str(wanted["extractor"])]
     cmd.append(str(firmware.resolve()))
 
     logger.info(f"Extracting the root filesystem from {firmware}")
@@ -96,7 +118,46 @@ def extract(firmware: str | Path, dest: str | Path, kernel: bool = True) -> Path
         raise ExtractionError(f"fw2tar found no root filesystem in {firmware}. {by_hand}")
     if status != 0:
         raise ExtractionError(f"fw2tar failed on {firmware} (exit status {status})")
+    if lists:
+        try:
+            _apply_layout(fw2tar, base, interactive, wanted, layout is not None)
+        except fs_layout.LayoutError as e:
+            raise ExtractionError(f"Cannot use the layout: {e}") from None
     return archive
+
+
+def _apply_layout(fw2tar: str, base: Path, interactive: bool, wanted: dict | None, given: bool) -> None:
+    filesystems = base.with_name(base.name + ".filesystems")
+    if not filesystems.is_dir():
+        if interactive or given:
+            raise fs_layout.LayoutError("fw2tar wrote no list of the filesystems")
+        return
+    dest = filesystems.parent
+    index = fs_layout.load_index(filesystems)
+    shutil.copyfile(filesystems / fs_layout.INDEX, dest / fs_layout.INDEX)
+
+    if interactive:
+        def try_out(answer):
+            draft = fs_layout.save(answer, dest / "draft.json")
+            return fs_layout.check(fw2tar, filesystems, draft, tool_env())
+        wanted = fs_layout.ask(index, try_out)
+    elif given and wanted is None:
+        wanted = fs_layout.suggested(index)
+
+    if wanted is None:
+        missing = fs_layout.left_out(index)
+        if missing:
+            fs_layout.save(fs_layout.suggested(index), dest / fs_layout.SUGGESTED)
+            logger.warning(
+                "Left out other filesystems that this firmware mounts: "
+                f"{fs_layout.printable(', '.join(missing))}. "
+                "Add --layout suggested to include them, or --interactive to choose")
+        return
+    said = fs_layout.build(
+        fw2tar, filesystems, fs_layout.save(wanted, dest / fs_layout.LAYOUT), base, tool_env())
+    sys.stderr.write(said)
+    with open(dest / LOG, "a") as log:
+        log.write(said)
 
 
 def keep_record(firmware: str | Path, archive: Path, proj_dir: str | Path) -> None:
@@ -104,6 +165,9 @@ def keep_record(firmware: str | Path, archive: Path, proj_dir: str | Path) -> No
     dest = Path(proj_dir, EXTRACTION_DIR)
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(archive.with_name(LOG), dest / LOG)
+    for name in (fs_layout.INDEX, fs_layout.LAYOUT, fs_layout.SUGGESTED):
+        if archive.with_name(name).is_file():
+            shutil.copyfile(archive.with_name(name), dest / name)
     manifest = json.loads(archive.with_name(archive.name + ".manifest.json").read_bytes())
     manifest["file"] = Path(firmware).name
     with open(dest / MANIFEST, "w") as f:

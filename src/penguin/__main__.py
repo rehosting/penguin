@@ -668,10 +668,15 @@ def cli(ctx, verbose, wrapper_help):
                    "Default: <name>.kernel.tar.gz next to <name>.rootfs.tar.gz, if both are from the same firmware.")
 @click.option("--no-vendor-kernel", is_flag=True, default=False,
               help="Do not use a kernel archive that is next to the root filesystem")
+@click.option("--interactive", "-i", is_flag=True, default=False,
+              help="Show every filesystem in the image and ask which one is the root and where the others go")
+@click.option("--layout", type=str, default=None,
+              help="Answers for that from a file, such as base/extraction/layout.json of another project. "
+                   "'suggested' takes every mount point that fw2tar is confident of.")
 @verbose_option
 @click.pass_context
 def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable, disable, arch,
-         vendor_kernel, no_vendor_kernel):
+         vendor_kernel, no_vendor_kernel, interactive, layout):
     """
     Create a project from a firmware image or its root filesystem.
 
@@ -707,6 +712,17 @@ def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable
             raise click.UsageError("--vendor-kernel and --no-vendor-kernel exclude each other")
         if not os.path.isfile(vendor_kernel):
             raise ValueError(f"Vendor kernel file not found: {vendor_kernel}")
+
+    if interactive or layout:
+        if interactive and layout:
+            raise click.UsageError("--interactive and --layout exclude each other")
+        if rootfs.endswith(".tar.gz"):
+            raise click.UsageError(
+                "--interactive and --layout need the firmware image, not its root filesystem")
+        if interactive and not sys.stdin.isatty():
+            raise click.UsageError(
+                "--interactive needs a terminal. Without one, use --layout with a file or 'suggested'. "
+                "Every project has the list of filesystems in base/extraction/filesystems.json")
 
     if "/host_" in rootfs or (output and output.startswith("/host_")):
         logger.info(
@@ -749,7 +765,8 @@ def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable
         ctx.call_on_close(scratch.cleanup)
         try:
             rootfs = str(fw.extract(image, scratch.name,
-                                    kernel=not vendor_kernel and not no_vendor_kernel))
+                                    kernel=not vendor_kernel and not no_vendor_kernel,
+                                    interactive=interactive, layout=layout))
         except fw.ExtractionError as e:
             logger.error(e)
             sys.exit(1)
