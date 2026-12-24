@@ -1,0 +1,29 @@
+# When the firmware moves to another root, /igloo and the NVRAM values come along
+# (root_change plugin). The script pivots in its own mount namespace, so the rest
+# of the guest keeps its root.
+plugins:
+  root_change: {}
+  verifier:
+    conditions:
+      root_change:
+        type: file_contains
+        file: shared/tests/root_change.sh/stdout
+        string: "/tests/root_change.sh PASS"
+
+static_files:
+  /tests/root_change.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      B=/igloo/utils/busybox
+      echo kept > /igloo/libnvram_tmpfs/root_change_key
+      $B unshare -m /igloo/utils/sh -c '
+        B=/igloo/utils/busybox
+        $B mkdir -p /tmp/new_root
+        $B mount -t tmpfs tmpfs /tmp/new_root
+        cd /tmp/new_root && $B mkdir old && $B pivot_root . old && cd / || exit 1
+        [ -d /old/igloo ] && [ "$($B cat /igloo/libnvram_tmpfs/root_change_key)" = kept ]
+      ' && echo "/tests/root_change.sh PASS" || echo "/tests/root_change.sh FAIL"
+      $B rm -f /igloo/libnvram_tmpfs/root_change_key
+      exit 0

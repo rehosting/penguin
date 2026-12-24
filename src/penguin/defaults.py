@@ -82,6 +82,7 @@ default_plugins: dict[str, dict] = {
     "lifeguard": {
     },
     "core_pattern_guard": {},
+    "root_change": {},
     "interfaces": {
     },
     "send_hypercall": {
