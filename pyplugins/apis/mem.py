@@ -407,10 +407,18 @@ class Mem(Plugin):
             f"write_bytes: deferred write of {size} bytes at {addr:#x} was "
             f"refused by the guest after write_bytes had returned")
 
+    def _check_cpu(self, cpu) -> None:
+        """QEMU dereferences ``cpu`` unchecked: a NULL one kills the process."""
+        if not cpu:
+            raise RuntimeError(
+                "guest memory access without a CPU: panda.get_cpu() is NULL outside "
+                "a guest callback; use panda.lib.qemu_get_cpu(0) from other threads")
+
     def write_bytes_panda(self, cpu, addr: Union[int, Ptr], data: bytes) -> None:
         '''
         Write a bytearray into memory at the specified physical/virtual address
         '''
+        self._check_cpu(cpu)
         if isinstance(addr, Ptr):
             addr = addr.address
 
@@ -523,7 +531,11 @@ class Mem(Plugin):
     def read_bytes_panda(self, cpu, addr: Union[int, Ptr], size: int) -> bytes:
         """
         Optimized PANDA read.
+
+        Raises ValueError for an address the host cannot read, RuntimeError
+        for a missing ``cpu`` (see :meth:`_check_cpu`).
         """
+        self._check_cpu(cpu)
         if isinstance(addr, Ptr):
             addr = addr.address
 

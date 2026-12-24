@@ -13,6 +13,7 @@ The following penguin plugins are currently supported. Each is documented below.
 * [Nmap](#nmap): Network scanning for guest applications that bind to TCP ports
 * [Pseudofiles](#pseudofiles): Model and monitor interactions to devices in `/dev` `/proc` and `/sys`
 * [Shell](#shell): Track behavior of shell scripts including lines executed
+* [TaskReport](#taskreport): Record what every process was doing when the run ended
 * [VPNguin](#vpnguin): Bridge network connections to networked guest processes
 * [Zap](#zap): **Currently disabled** Network scanning of guest web applications
 
@@ -224,6 +225,50 @@ add custom models in Python via `@register_model`.
 
 ## Shell
 This plugin tracks the behavior of shell scripts, capturing coverage in `shell_cov.csv`, environment variable values in `shell_env.csv` and a combined trace in `shell_cov_trace.csv`.
+
+## TaskReport
+When a run ends, `tasks.yaml` lists every guest task and what it was doing, to
+answer "what is each process waiting for?". The host reads this from guest
+memory while the guest is paused, so it also works when the guest kernel is
+stuck. It adds about 0.6 seconds to the end of a run. New projects have the
+`task_report` plugin on; add `task_report: {}` under `plugins` in older ones.
+
+```yaml
+incomplete: null        # or why the list is cut short
+missing: {}             # fields this guest cannot give, and why
+sample_seconds: 0.51    # time between the two samples
+timer_ticks: 128        # kernel timer ticks in that time
+scheduler_clock_seconds: 0.512  # how far the clock behind the CPU times moved
+tasks:
+- {name: httpd, pid: 80, tgid: 80, parent: 1, state: sleeping, cpu_ms: 0.0, cpu_total_ms: 31.2, syscall: accept, file: 'socket:[213] TCP'}
+- {name: spin, pid: 97, tgid: 97, parent: 1, state: running, cpu_ms: 498.1, cpu_total_ms: 6120.4, on_cpu: true}
+```
+
+- `pid` is the thread's id and `tgid` its process. Threads get their own rows.
+- `state` is `running` (or ready to run), `sleeping`, `uninterruptible`,
+  `stopped`, `traced`, `idle`, `zombie` or `dead`.
+- `cpu_ms` is the CPU time used between the two samples: a busy loop shows
+  here. `cpu_total_ms` is the time since the task started. The kernel updates
+  both on timer ticks and task switches. `cpu_ms` is null, with the reason
+  under `missing`, when the guest stopped before the second sample or the
+  kernel's scheduler clock stood still, so that CPU time was not counted.
+  That happens on MIPS, where the clock is a 32-bit counter that wraps after 27
+  seconds: on 64-bit 6.13 kernels, and on others when the host is so busy that
+  the guest gets less than half of its timer ticks. `cpu_total_ms` is then too
+  low.
+- `on_cpu: true` marks a task that was on a CPU. Only a `timer_ticks` of 0 says
+  something (reading the report can delay the guest's timer): if it is 0 and a
+  task is on a CPU, the kernel has halted, or is stuck in that task with
+  interrupts off. (An idle guest can also show 0 ticks, but then no task is on
+  a CPU.)
+- `syscall` is the system call the task is in, and `file` the file that call
+  works on. They are known for x86_64 and for 32-bit ARM and MIPS. Calls that
+  wait on several files (`poll`, `select`) show no `file`, and 32-bit programs
+  on an x86_64 kernel show neither.
+- `kernel: true` marks a kernel thread.
+
+A plugin can write such a report at any time with
+`plugins.task_report.write("name.yaml")`, from its own thread.
 
 ## VPNguin
 This plugin detects network binds and configures a custom VPN to bridge

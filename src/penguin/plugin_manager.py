@@ -1521,7 +1521,8 @@ class IGLOOPluginManager:
             return
         self._drain_thread = threading.get_ident()
         try:
-            for plugin in ordered:
+            # drain_first: needs the guest running (log_records' drain may stop it)
+            for plugin in sorted(ordered, key=lambda p: not getattr(type(p), "drain_first", False)):
                 if callable(getattr(type(plugin), "drain_before_unload", None)):
                     try:
                         plugin.drain_before_unload()

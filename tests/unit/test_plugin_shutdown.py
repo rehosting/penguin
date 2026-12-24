@@ -222,6 +222,27 @@ def test_drain_finishes_before_unload_and_never_retries_after_cleanup(manager):
     assert order == ["start", "finish", "unload"]
 
 
+def test_drain_first_drains_before_a_plugin_loaded_later(manager):
+    order = []
+
+    class Report(plugin_manager.Plugin):
+        load_time = 1
+        drain_first = True
+
+        def drain_before_unload(self):
+            order.append("report")
+
+    class Ring(plugin_manager.Plugin):
+        load_time = 2
+
+        def drain_before_unload(self):
+            order.append("ring")
+
+    manager.plugins = dict(report=Report(), ring=Ring())
+    manager.unload_all()
+    assert order == ["report", "ring"]
+
+
 def test_concurrent_unload_all_waits_for_the_drain_then_unloads(manager):
     """A second shutdown path on another thread (PANDA pre-shutdown, the
     signal watcher) must not return before the final files exist."""

@@ -174,6 +174,7 @@ rehosting continues to running.
 
 * Examine the console output by looking at `./projects/stride/results/0/console.log`. To view the output as it is updated you can run `tail -f ./projects/stride/results/0/console.log`.
 * Examine dynamically-traced shell script execution at `./projects/stride/results/0/shell_cov_trace.csv` and note that concrete values for each variable are included in the trace.
+* To see what each process was waiting for when the run ended, look at `./projects/stride/results/0/tasks.yaml` ([details](plugins.md#taskreport)).
 * After the run completes, `./projects/stride/results/0/summary.json` holds a single machine-readable digest of the run (total and per-metric scores, network binds, unmodeled pseudofile count and suggested starting models for the highest-impact ones, panic state, whether init exited and its exit code, wallclock, and how the run ended in `end_reason`: `timeout`, `plugin_request`, `plugin_error`, `guest_exit`, or the stop signal `sigterm`, `sigint` or `sigusr1`) aggregated from the other output files — handy for scripting and CI, e.g. `jq .score results/latest/summary.json`. Fields backed by an optional producer are `null` when that producer did not run, which is not the same as it running and finding nothing (`0`/`[]`/`false`) — so check for `null` before reading a field as good news.
 
 Note that some files will not be created or populated until the emulation terminates. To learn

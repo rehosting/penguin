@@ -90,6 +90,8 @@ default_plugins: dict[str, dict] = {
     "snapshot": {},
     "indiv_debug": {},
     "scope": {},
+    # What every guest process was doing when the run ended (tasks.yaml).
+    "task_report": {},
     # Host bridge for the guest `penguest` binding (guest -> host logging, etc.).
     "penguest": {},
     # Host vsock endpoint for the guest `penguest.vsock` client (no-op without vsock).

@@ -1,0 +1,63 @@
+# task_report: what each process is doing, read from guest memory by the host.
+# The script starts processes that wait on a FIFO, on a listening socket and on
+# a timer, and one that spins; task_report_test (pyplugins/testing) checks the
+# report against them. tasks.yaml itself is written when the run ends, here
+# because init exits.
+plugins:
+  task_report: {}
+  send_hypercall: {}
+  task_report_test: {}
+  verifier:
+    conditions:
+      task_report:
+        type: file_contains
+        file: task_report_test.txt
+        string: "TASK_REPORT=PASS"
+      task_report_at_end:
+        type: file_contains
+        file: tasks.yaml
+        strings:
+          - "incomplete: null"
+          - "name: kthreadd"
+
+static_files:
+  /tests/task_report.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      B=/igloo/utils/busybox
+      H=/igloo/utils/send_hypercall
+      $B mkdir -p /tmp
+      $B rm -f /tmp/task_report.fifo
+      $B mkfifo /tmp/task_report.fifo
+      $B sleep 1000 > /tmp/task_report.fifo &
+      writer=$!
+      $B cat < /tmp/task_report.fifo &
+      reader=$!
+      $B nc -l -p 4499 &
+      listener=$!
+      $B sleep 1000 &
+      sleeper=$!
+      $B sleep 1    # let them get to their waits before the busy loop starts
+      # Real-time priority for this script, not for the busy loop: on MIPS the
+      # scheduler clock can stand still, and then a busy process keeps all
+      # others of its priority off the CPU. It is a 32-bit counter that wraps
+      # after 27 s. 64-bit 6.13 kernels don't handle the wrap; others miss it
+      # if they get less than half of their timer ticks. Kernels with
+      # CONFIG_RT_GROUP_SCHED may refuse; they are not affected.
+      $B chrt -f -p 1 $$ || echo "no real-time priority"
+      # not a shell loop: Penguin's shell makes system calls to trace each line
+      $B chrt -o 0 $B awk 'BEGIN { while (1) ; }' &
+      spinner=$!
+      $B sleep 2
+      $H task_report_check $$ $reader $listener $sleeper $spinner
+      n=0
+      while [ $n -lt 60 ]; do
+        $H task_report_done
+        [ $? -eq 1 ] && break
+        $B sleep 1; n=$((n+1))
+      done
+      # Not SIGTERM: lifeguard.yaml, in the same suite, blocks it for everyone.
+      kill -9 $writer $reader $listener $sleeper $spinner
+      exit 0

@@ -3,6 +3,7 @@ import os
 import re
 import shlex
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -573,6 +574,12 @@ class QemuCompat:
             "bool penguin_save_snapshot(const char *name);",
             "bool penguin_load_snapshot(const char *name);",
             "void penguin_schedule_snapshot(const char *name, bool load);",
+            "bool cpu_is_stopped(CPUState *cpu);",
+            "bool qemu_in_vcpu_thread(void);",
+            "void pause_all_vcpus(void);",
+            "void resume_all_vcpus(void);",
+            "void main_loop_wait(int nonblocking);",
+            "void qemu_notify_event(void);",
         ):
             if declaration not in cdef_source:
                 cdef_source += f"\n{declaration}\n"
@@ -1032,6 +1039,68 @@ class QemuCompat:
         finally:
             if locked_here:
                 bql_unlock()
+
+    def run_paused(self, fn):
+        """
+        Return ``fn(was_running)``, called with every vCPU paused and the BQL
+        held, then let the guest run on. A guest that is already stopped stays
+        stopped (``was_running`` is False). Waits without limit for vCPUs that
+        are busy in a callback: call it through :meth:`run_bounded`.
+        """
+        lib = self.lib
+        cpu = lib.qemu_get_cpu(0)
+        if cpu == self.ffi.NULL:
+            raise RuntimeError("the machine is not running")
+
+        def paused():
+            running = not lib.cpu_is_stopped(cpu)
+            if not running:
+                return fn(False)
+            try:
+                lib.pause_all_vcpus()
+                return fn(True)
+            finally:
+                lib.resume_all_vcpus()
+
+        return self._call_with_bql(paused)
+
+    def run_bounded(self, fn, timeout):
+        """
+        Run ``fn()`` on a helper thread and wait at most ``timeout`` seconds.
+        Returns whether it finished; what it raises is raised here. After the
+        guest's main loop has returned (the pre-shutdown callback), this
+        keeps the main loop turning meanwhile, so the guest's timers still
+        run and the helper can take the BQL.
+        """
+        if self.lib.qemu_in_vcpu_thread():
+            raise RuntimeError("cannot wait on a vCPU thread")
+        failed, done = [], threading.Event()
+        in_main_loop = self.lib.bql_locked()
+
+        def target():
+            try:
+                fn()
+            except Exception as e:
+                failed.append(e)
+            done.set()
+            if in_main_loop:
+                self.lib.qemu_notify_event()
+
+        deadline = time.monotonic() + timeout
+        threading.Thread(target=target, name="run-bounded", daemon=True).start()
+        if in_main_loop:
+            # Each wait releases the BQL until a guest timer or a notify.
+            alarm = threading.Timer(timeout, self.lib.qemu_notify_event)
+            alarm.daemon = True
+            alarm.start()
+            while not done.is_set() and time.monotonic() < deadline:
+                self.lib.main_loop_wait(0)
+            alarm.cancel()
+        else:
+            done.wait(timeout)
+        if failed:
+            raise failed[0]
+        return done.is_set()
 
     def _cpu_memory_rw_debug(self, cpu, addr, ptr, length, is_write):
         vaddr = self._guest_addr(addr)
