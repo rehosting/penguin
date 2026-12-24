@@ -11,36 +11,34 @@ file that you can examine and edit as necessary.
 Implementation philosophy, details, and experiments with Penguin can found in our
 [NDSS BAR 2025 paper](https://www.ndss-symposium.org/wp-content/uploads/bar2025-final10.pdf).
 
-There are typically four phases to rehosting a system with Penguin:
-
-### Obtain target filesystem
-
-Before you start with Penguin, you'll need an archive of a firmware root filesystem. This is a tarball of the root
-filesystem with permissions and ownership preserved. You can generate this with the [fw2tar](https://github.com/rehosting/fw2tar) utility or by hand. [Installing Penguin](#installation) will also install fw2tar without requiring an additional container. Updating from an old penguin version may require rerunning the installation script to install fw2tar.
-
-To use fw2tar:
-```
-fw2tar your_fw.bin
-```
+There are typically three phases to rehosting a system with Penguin:
 
 ### Generate initial configuration
 
-Once you have a root filesystem, you can generate an initial rehosting configuration
-based on a static analysis of the filesystem. This initial configuration is stored
-within a "project directory" which will hold the config, static analysis results, and
-the output from every dynamic analysis you run.
-
-To generate your initial configuration you'll use the `init` subcommand to `penguin`. This
-will generate a configuration for the provided firmware root filesystem. By default the
-configuration will be stored in `./projects/<firmware_name>/config.yaml`. You can specify
-a different output directory with the `--output` flag.
+Give Penguin a firmware image. The `init` subcommand extracts the root filesystem and
+generates an initial rehosting configuration based on a static analysis of it. The
+configuration is stored within a "project directory" which will hold the config, static
+analysis results, and the output from every dynamic analysis you run. By default this is
+`./projects/<firmware_name>`. You can specify a different output directory with the
+`--output` flag.
 
 ```
+penguin init your_fw.bin --output projects/your_fw
+```
+
+You can also start from the root filesystem. This is a `.tar.gz` archive with permissions
+and ownership preserved. Make it with the [fw2tar](https://github.com/rehosting/fw2tar)
+utility, which gives you more control over the extraction, or by hand.
+[Installing Penguin](#installation) also installs fw2tar without requiring an additional
+container.
+
+```
+fw2tar your_fw.bin
 penguin init your_fw.rootfs.tar.gz --output projects/your_fw
 ```
 
-If you run `fw2tar --kernel`, the project also keeps the kernel and device trees of the
-firmware, for analyses to read. See [docs/vendor_kernel.md](docs/vendor_kernel.md).
+If a kernel and device trees come with the firmware, the project can keep them too, for
+analyses to read. See [docs/vendor_kernel.md](docs/vendor_kernel.md).
 
 Once you have created an initial configuration you can view and edit it if necessary.
 

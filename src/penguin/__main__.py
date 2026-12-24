@@ -269,7 +269,7 @@ def _add_vendor_kernel(vendor_kernel, rootfs, output):
             sys.exit(1)
         logger.warning(e)
         return
-    logger.info(f"Kept the vendor kernel from {source}: {vk.describe(index)}")
+    logger.info(f"Kept the vendor kernel from {Path(source).name}: {vk.describe(index)}")
 
 
 def _startup_checks(verbose):
@@ -593,19 +593,20 @@ LOGO = f"""
 Configuration based firmware rehosting. Penguin can generate a project with a configuration for a firmware and
 run a rehosting as specified in a config.
 
-Before you start with PENGUIN, you'll need an archive of a firmware root filesystem. This is a tarball of the root
-filesystem with permissions and ownership preserved. You can generate this with the 'fw2tar' utility or by hand.
-
-    fw2tar your_fw.bin
-
-Once you have a root filesystem, you can generate an initial rehosting configuration based on a static analysis
-of the filesystem. This initial configuration is stored within a "project directory" which will hold the config,
+PENGUIN starts from a firmware image. It extracts the root filesystem and generates an initial rehosting configuration
+based on a static analysis of it. This initial configuration is stored within a "project directory" which will hold the config,
 static analysis results, and the output from every dynamic analysis you run.
 
 To generate your initial configuration you'll use the "init" subcommand to penguin. This will generate a configuration
-for the provided firmware root filesystem. By default the configuration will be stored in
+for the provided firmware. By default the configuration will be stored in
 ./projects/<firmware_name>/config.yaml. You can specify a different output directory with the --output flag.
 
+    penguin init your_fw.bin --output projects/your_fw
+
+You can also extract the root filesystem yourself, with the 'fw2tar' utility or by hand, and start from that. This is a
+.tar.gz archive with permissions and ownership preserved.
+
+    fw2tar your_fw.bin
     penguin init your_fw.rootfs.tar.gz --output projects/your_fw
 
 Once you have created an initial configuration you can view and edit it if necessary.
@@ -650,7 +651,7 @@ def cli(ctx, verbose, wrapper_help):
 
 
 @cli.command()
-@click.argument("rootfs", type=str)
+@click.argument("rootfs", metavar="FIRMWARE", type=str)
 @click.option("--output", type=str, default=None, help="Optional argument specifying the path where the project will be created. Default is projects/<basename of firmware file>.")
 @click.option("--force", is_flag=True, default=False, help="Forcefully delete project directory if it exists")
 @click.option("--output_base", type=str, default="projects", help="Default project directory base. Default is 'projects'")
@@ -672,9 +673,11 @@ def cli(ctx, verbose, wrapper_help):
 def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable, disable, arch,
          vendor_kernel, no_vendor_kernel):
     """
-    Create project from firmware root filesystem archive.
+    Create a project from a firmware image or its root filesystem.
 
-    ROOTFS is the rootfs path. (e.g. path/to/fw_rootfs.tar.gz)
+    FIRMWARE is the image (e.g. path/to/fw.bin), which is extracted with fw2tar, or
+    an archive of its root filesystem, which must be a .tar.gz
+    (e.g. path/to/fw.rootfs.tar.gz).
     """
     _startup_checks(ctx.obj['VERBOSE'])
 
@@ -728,17 +731,32 @@ def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable
         output_type = "specified"
     logger.info(f"Creating project at {output_type} path: {output}")
 
-    if os.path.isdir(output) and (
+    exists = os.path.isdir(output) and (
         os.path.exists(os.path.join(output, "config.yaml"))
         or os.path.exists(os.path.join(output, "base"))
-    ):
-        if force:
-            logger.info(f"Deleting existing project directory: {output}")
-            shutil.rmtree(output, ignore_errors=True)
-        else:
-            raise ValueError(
-                f"Project directory already exists: {output}. Use --force to delete."
-            )
+    )
+    if exists and not force:
+        raise ValueError(
+            f"Project directory already exists: {output}. Use --force to delete."
+        )
+
+    # Extract before the old project is deleted, since that can fail.
+    from penguin import firmware as fw
+    image = None
+    if not fw.is_rootfs_archive(rootfs):
+        image = rootfs
+        scratch = tempfile.TemporaryDirectory(prefix="penguin-init-")
+        ctx.call_on_close(scratch.cleanup)
+        try:
+            rootfs = str(fw.extract(image, scratch.name,
+                                    kernel=not vendor_kernel and not no_vendor_kernel))
+        except fw.ExtractionError as e:
+            logger.error(e)
+            sys.exit(1)
+
+    if exists:
+        logger.info(f"Deleting existing project directory: {output}")
+        shutil.rmtree(output, ignore_errors=True)
 
     _ensure_parent_dir(output)
 
@@ -755,9 +773,12 @@ def init(ctx, rootfs, output, force, output_base, jobs, init_plugin_path, enable
         logger.info(f"Generated config at {config}")
     else:
         logger.error(
-            f"Failed to generate config for {rootfs}. See {output}/result for details."
+            f"Failed to generate config for {image or rootfs}. See {output}/result for details."
         )
         exit(1)
+
+    if image:
+        fw.keep_record(image, Path(rootfs), output)
 
     if not no_vendor_kernel:
         _add_vendor_kernel(vendor_kernel, rootfs, output)

@@ -8,6 +8,9 @@ project without one works as before.
 
 ## Adding it
 
+`penguin init your_fw.bin` looks for the kernel while it extracts the root filesystem, if
+the fw2tar in Penguin's image has `--kernel`. With a separate extraction:
+
 ```sh
 fw2tar --kernel your_fw.bin
 penguin init your_fw.rootfs.tar.gz

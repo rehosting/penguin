@@ -24,6 +24,7 @@ import tempfile
 from pathlib import Path
 
 from penguin import getColoredLogger
+from penguin.firmware import fw2tar_finds_kernels, tool_env
 
 logger = getColoredLogger("penguin.vendor_kernel")
 
@@ -180,9 +181,7 @@ def _is_archive(path: Path) -> bool:
 def _find_with_fw2tar(source: Path, scratch: Path) -> Path:
     """Let fw2tar look for a kernel in ``source``, which can be anything."""
     fw2tar = shutil.which("fw2tar")
-    help_text = subprocess.run([fw2tar, "--help"], capture_output=True, text=True).stdout \
-        if fw2tar else ""
-    if "--kernel" not in help_text:
+    if not fw2tar_finds_kernels(fw2tar):
         raise VendorKernelError(
             "it is not an archive from 'fw2tar --kernel', and there is no fw2tar here "
             "that can look for a kernel in it")
@@ -193,7 +192,8 @@ def _find_with_fw2tar(source: Path, scratch: Path) -> Path:
         subprocess.run(
             [fw2tar, "--kernel", "--scratch-dir", str(scratch), "--output", str(base),
              str(source.resolve())],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=FW2TAR_TIMEOUT)
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=tool_env(),
+            timeout=FW2TAR_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise VendorKernelError("the search for a kernel in it took too long") from None
     archive = base.with_name(base.name + ".kernel.tar.gz")
