@@ -12,6 +12,8 @@ Socket Protocol
 ---------------
 
 - **Socket Path**: Defaults to ``<outdir>/remotectrl.sock`` (e.g., ``/tmp/remotectrl.sock``).
+  Only the user that Penguin runs as (and root) can connect. The ``penguin`` wrapper
+  runs it as you, so this works from the host too. Otherwise use ``docker exec``.
 - **Input**: JSON-formatted string representing a command.
 - **Output**: JSON-formatted string containing a ``status`` ("success" or "error") and relevant data.
 
@@ -76,6 +78,7 @@ import asyncio
 import threading
 import json
 import os
+import socket
 import traceback
 
 hooklogger = plugins.hooklogger
@@ -162,9 +165,26 @@ class RemoteCtrl(Plugin):
         for task in asyncio.all_tasks(self.loop):
             task.cancel()
 
+    def _bind(self):
+        """
+        Create the socket so that only its owner can connect.
+
+        Linux gives the file the mode that the socket has when it is bound, so
+        it never exists with a wider one. The umask would do that too, but it
+        is shared by all threads.
+        """
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            os.fchmod(sock.fileno(), 0o600)
+            sock.bind(self.socket_path)
+        except BaseException:
+            sock.close()
+            raise
+        return sock
+
     async def _socket_server_loop(self):
         try:
-            self.server = await asyncio.start_unix_server(self._handle_client, self.socket_path)
+            self.server = await asyncio.start_unix_server(self._handle_client, sock=self._bind())
             async with self.server:
                 await self.server.serve_forever()
         except asyncio.CancelledError:

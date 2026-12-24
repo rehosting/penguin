@@ -181,7 +181,8 @@ def _validate_config_version(config, path):
             for version in changes:
                 version.auto_fix(config)
                 config["core"]["version"] = version.num
-            dump_config(config, path)
+            # config is already rendered; loading the file renders it again.
+            dump_config(templating.escape_literals(config), path)
             logger.info(
                 "Config updated."
                 f" Backup saved to '{path_old}'."

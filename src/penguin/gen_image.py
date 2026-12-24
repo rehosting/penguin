@@ -10,6 +10,7 @@ and handling image creation via CLI or programmatically.
 
 import logging
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -247,13 +248,13 @@ def make_image(fs: str, out: str, artifacts: str | None, config: dict) -> None:
     MODIFIED_TARBALL = Path(ARTIFACTS, f"fs_out_{suffix}.tar")
     with tempfile.TemporaryDirectory() as TMP_DIR:
         uncompressed_tar = Path(TMP_DIR, f"uncompressed_{suffix}.tar")
-        check_output(f"pigz -dc '{str(IN_TARBALL)}' > '{uncompressed_tar}'", shell=True)
+        check_output(f"pigz -dc {shlex.quote(str(IN_TARBALL))} > {shlex.quote(str(uncompressed_tar))}", shell=True)
         # Add files directly to the tar
         tar_add_min_files(uncompressed_tar, config)
         # Bake the debugging-tool closure into the base image (cached, reused
         # across configs) so live_image no longer re-ships ~300MB every boot.
         tar_add_tool_closure(uncompressed_tar, config)
-        check_output(f"pigz -c '{uncompressed_tar}' > '{MODIFIED_TARBALL}'", shell=True)
+        check_output(f"pigz -c {shlex.quote(str(uncompressed_tar))} > {shlex.quote(str(MODIFIED_TARBALL))}", shell=True)
         TARBALL = MODIFIED_TARBALL
         # 1GB of padding. XXX is this a good amount - does it slow things down if it's too much?
         # Our disk images are sparse, so this doesn't actually take up any space?
@@ -261,7 +262,7 @@ def make_image(fs: str, out: str, artifacts: str | None, config: dict) -> None:
         BLOCK_SIZE = 4096
 
         # Calculate image and filesystem size
-        UNPACKED_SIZE = int(check_output(f'zcat "{TARBALL}" | wc -c', shell=True))
+        UNPACKED_SIZE = int(check_output(f"zcat {shlex.quote(str(TARBALL))} | wc -c", shell=True))
         UNPACKED_SIZE = UNPACKED_SIZE + 1024 * 1024 * PADDING_MB
         REQUIRED_BLOCKS = int((UNPACKED_SIZE + BLOCK_SIZE - 1) / BLOCK_SIZE + 4096)  # Was +1024
         FILESYSTEM_SIZE = int(REQUIRED_BLOCKS * BLOCK_SIZE)

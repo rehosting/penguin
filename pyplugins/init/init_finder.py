@@ -8,6 +8,7 @@ import stat
 
 from penguin import getColoredLogger
 from penguin.init_plugin import InitPlugin, cached_analysis
+from penguin.static_analyses import resolve_in_root
 
 logger = getColoredLogger("penguin.init.init_finder")
 
@@ -42,46 +43,9 @@ def _fallback_only(rel: str) -> bool:
     return not _START_LEGACY.search(name)
 
 
-def _resolve_in_root(fsroot: str, rel: str) -> str | None:
-    """
-    Resolve ``rel`` (a path inside the extracted filesystem) to a host path the
-    way the guest kernel would, with ``fsroot`` as "/". Every component is
-    resolved here, so a symlink anywhere on the path (a directory link such as
-    ``bin -> /usr/bin`` included) is followed inside ``fsroot``, never on the
-    host: an absolute target starts again at ``fsroot``, and ".." stops at
-    ``fsroot`` as it stops at "/" in the guest. The returned path contains no
-    symlinks. Returns None for a missing path or a symlink loop.
-    """
-    resolved: list[str] = []
-    todo = [c for c in rel.split("/") if c]
-    links = 0
-    while todo:
-        comp = todo.pop(0)
-        if comp == ".":
-            continue
-        if comp == "..":
-            if resolved:
-                resolved.pop()
-            continue
-        full = os.path.join(fsroot, *resolved, comp)
-        if os.path.islink(full):
-            links += 1
-            if links > 40:          # the kernel's limit (ELOOP)
-                return None
-            target = os.readlink(full)
-            if target.startswith("/"):
-                resolved = []
-            todo = [c for c in target.split("/") if c] + todo
-            continue
-        if not os.path.lexists(full):
-            return None
-        resolved.append(comp)
-    return os.path.join(fsroot, *resolved)
-
-
 def _is_executable_in_root(fsroot: str, rel: str) -> bool:
     """True if ``rel`` is (or links, within ``fsroot``, to) an executable file."""
-    full = _resolve_in_root(fsroot, rel)
+    full = resolve_in_root(fsroot, rel)
     if full is None or not os.path.isfile(full):
         return False
     return bool(os.stat(full).st_mode & _EXEC_BITS)
@@ -207,7 +171,7 @@ class InitFinder(InitPlugin):
             # Handle symlinks: make sure the link target exists, resolving
             # inside the firmware root (not on the host).
             if os.path.islink(filepath):
-                if _resolve_in_root(fsroot, os.path.relpath(filepath, fsroot)) is None:
+                if resolve_in_root(fsroot, os.path.relpath(filepath, fsroot)) is None:
                     logger.warning(
                         f"Potential init '{filepath}' is a symlink to '{os.readlink(filepath)}' which does not exist in the filesystem"
                     )

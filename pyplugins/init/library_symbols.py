@@ -9,7 +9,6 @@ import subprocess
 import tempfile
 
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from subprocess import check_output, CalledProcessError, STDOUT
 
 from elftools.common.exceptions import ELFError, ELFParseError
@@ -80,26 +79,26 @@ class LibrarySymbols(InitPlugin):
         # subprocesses and ELF parsing - while results merge in input order so
         # output stays deterministic.
         candidates = [
-            Path(entry.path)
+            entry
             for entry in self.ctx.file_index.entries
             if entry.is_file and (entry.path.endswith(".so") or ".so." in entry.path)
         ]
 
-        def analyze(file_path):
+        def analyze(entry):
             try:
-                return self._analyze_library(file_path, self.archend)
+                return self._analyze_library(entry.real, self.archend)
             except Exception as e:  # noqa: BLE001 - one bad lib shouldn't kill the scan
                 logger.error(
-                    f"Unhandled exception in _analyze_library for {file_path}: {e}"
+                    f"Unhandled exception in _analyze_library for {entry.path}: {e}"
                 )
                 return None
 
         with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
-            for file_path, analyzed in zip(candidates, pool.map(analyze, candidates)):
+            for entry, analyzed in zip(candidates, pool.map(analyze, candidates)):
                 if analyzed is None:
                     continue
                 found_nvram, found_syms = analyzed
-                tmpless_path = str(file_path).replace(str(self.extract_dir), "")
+                tmpless_path = entry.rel
                 sym_paths[tmpless_path] = found_syms
                 for symname, offset in found_syms.items():
                     symbols[(tmpless_path, symname)] = offset
@@ -322,7 +321,10 @@ class LibrarySymbols(InitPlugin):
         except CalledProcessError as e:
             logger.error(f"Error processing archive {elf_path}: {e.output.decode('utf-8', errors='ignore')}")
 
-        # Handle ELF files
+        # Handle ELF files. nm also reads thin archives, whose members are paths
+        # of other files, so give it nothing else.
+        if not LibrarySymbols._is_elf(elf_path):
+            return nvram_data, symbols
         try:
             if nm_out := check_output(["nm", "-D", "--defined-only", elf_path],
                                       stderr=STDOUT):
@@ -341,8 +343,7 @@ class LibrarySymbols(InitPlugin):
                         else:
                             logger.warning(f"Unexpected nm output format: {line}")
         except CalledProcessError as e:
-            if LibrarySymbols._is_elf(elf_path):
-                logger.error(f"Error running nm on {elf_path}: {e.output.decode('utf-8', errors='ignore')}")
+            logger.error(f"Error running nm on {elf_path}: {e.output.decode('utf-8', errors='ignore')}")
             return nvram_data, symbols
 
         if any(sym in symbols for sym in LibrarySymbols.NVRAM_KEYS):
