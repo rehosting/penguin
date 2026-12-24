@@ -85,7 +85,12 @@ class StaticFS(Plugin):
             fileInfo = self._fileinfo_cache[norm_path]
 
             if fileInfo is None:
-                return None, None
+                # Neither knows this path, but a directory on the way to it
+                # may be a symlink (/var -> /tmp/var).
+                norm_path = self._follow_dir_symlink(norm_path)
+                if norm_path is None:
+                    return None, None
+                continue
 
             # If the file is a ratarmountcore symlink, resolve the target
             if stat.S_ISLNK(fileInfo.mode) and fileInfo.linkname:
@@ -99,6 +104,25 @@ class StaticFS(Plugin):
                 return norm_path, fileInfo
 
         return None, None  # Symlink loop detected
+
+    def _follow_dir_symlink(self, norm_path: str) -> Optional[str]:
+        """``norm_path`` with the first of its parent directories that is a
+        symlink replaced by the link's target; None if there is none."""
+        parts = norm_path.strip("/").split("/")
+        for i in range(1, len(parts)):
+            parent = "/" + "/".join(parts[:i])
+            action = self._config.get("static_files", {}).get(parent)
+            if action:
+                target = action.get("target") if action.get("type") == "symlink" else None
+            else:
+                try:
+                    info = self._fs.lookup(parent)
+                except Exception:
+                    info = None
+                target = info.linkname if info is not None and stat.S_ISLNK(info.mode) else None
+            if target:
+                return self._normalize_path(os.path.join(os.path.dirname(parent), target, *parts[i:]))
+        return None
 
     def exists(self, path: str) -> bool:
         norm_path = self._normalize_path(path)
@@ -194,6 +218,11 @@ class StaticFS(Plugin):
                     return None
             return None
         if fileInfo is not None:
+            # The archive reader doesn't stop at the end of the file: what
+            # follows is padding, then the next file.
+            size = min(size, fileInfo.size - offset)
+            if size <= 0:
+                return b""
             try:
                 return self._fs.read(fileInfo, size, offset)
             except Exception:
@@ -237,17 +266,20 @@ class StaticFS(Plugin):
         except Exception:
             return {"f_bsize": 512, "f_namemax": 255}
 
+    def _static_children(self, path: str, target_path: str):
+        """(name, action) of the static files under a directory, given by the
+        path asked for and by the path it resolves to."""
+        prefixes = {p if p.endswith("/") else p + "/"
+                    for p in (self._normalize_path(path), target_path)}
+        for p, action in self._config.get("static_files", {}).items():
+            for prefix in prefixes:
+                if p.startswith(prefix) and p != prefix:
+                    yield p[len(prefix):].split("/", 1)[0], action
+
     def list(self, path: str) -> Optional[list[str]]:
         resolved_path, _ = self._resolve_path(path)
         target_path = resolved_path if resolved_path else self._normalize_path(path)
-        static_entries = []
-        prefix = target_path if target_path.endswith("/") else target_path + "/"
-        plen = len(prefix)
-        for p in self._config.get("static_files", {}):
-            if p.startswith(prefix):
-                sub = p[plen:].split("/", 1)[0]
-                if sub and sub not in static_entries:
-                    static_entries.append(sub)
+        static_entries = [name for name, _ in self._static_children(path, target_path)]
         # Fallback to ratarmountcore
         try:
             fs_entries = self._fs.list(target_path)
@@ -267,15 +299,9 @@ class StaticFS(Plugin):
         target_path = resolved_path if resolved_path else self._normalize_path(path)
         result: Dict[str, int] = {}
         # Static files
-        prefix = target_path if target_path.endswith("/") else target_path + "/"
-        plen = len(prefix)
-        for p, action in self._config.get("static_files", {}).items():
-            if p.startswith(prefix):
-                sub = p[plen:].split("/", 1)[0]
-                if sub and sub not in result:
-                    # Try to get mode from action, fallback to 0
-                    mode = action.get("mode", 0)
-                    result[sub] = mode
+        for name, action in self._static_children(path, target_path):
+            # Try to get mode from action, fallback to 0
+            result.setdefault(name, action.get("mode", 0))
         # Fallback to ratarmountcore
         try:
             fs_modes = self._fs.list_mode(target_path)
