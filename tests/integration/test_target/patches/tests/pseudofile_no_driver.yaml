@@ -1,0 +1,65 @@
+# A device node that exists but has no driver is reported like a missing path,
+# and marked. Opens that fail with the same error for ordinary reasons are not:
+# a socket, a FIFO without a reader, a terminal that the process does not have.
+plugins:
+  verifier:
+    conditions:
+      pseudofile_no_driver+console:
+        type: file_contains
+        file: console.log
+        string: "/tests/pseudofile_no_driver.py PASS"
+      pseudofile_no_driver+recorded:
+        type: file_contains
+        file: pseudofiles_failures.yaml
+        strings:
+          - "/dev/nodriver_c:"
+          - "/dev/nodriver_b:"
+          - "state: node exists, no driver"
+          - "type: char"
+          - "type: block"
+          - "major: 200"
+          - "minor: 77"
+          - "ENXIO: 2"
+      pseudofile_no_driver+socket: {type: file_not_contains, file: pseudofiles_failures.yaml, string: "/dev/ordinary_sock"}
+      pseudofile_no_driver+fifo: {type: file_not_contains, file: pseudofiles_failures.yaml, string: "/dev/ordinary_fifo"}
+      pseudofile_no_driver+tty: {type: file_not_contains, file: pseudofiles_failures.yaml, string: "/dev/tty:"}
+
+static_files:
+  /tests/pseudofile_no_driver.py:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/python3
+      import errno
+      import os
+      import socket
+      import stat
+      import sys
+
+      def error(path, flags=os.O_RDONLY, **kw):
+          try:
+              os.close(os.open(path, flags, **kw))
+          except OSError as e:
+              return errno.errorcode[e.errno]
+          return "opened"
+
+      def expect(what, got, want="ENXIO"):
+          print(what, got)
+          if got != want:
+              sys.exit("FAIL %s: %s, want %s" % (what, got, want))
+
+      os.mknod("/dev/nodriver_c", stat.S_IFCHR | 0o666, os.makedev(200, 77))
+      os.mknod("/dev/nodriver_b", stat.S_IFBLK | 0o666, os.makedev(200, 77))
+      expect("char", error("/dev/nodriver_c"))
+      expect("char, relative to /dev", error("nodriver_c", os.O_RDWR, dir_fd=os.open("/dev", os.O_RDONLY)))
+      expect("block", error("/dev/nodriver_b"))
+
+      s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+      s.bind("/dev/ordinary_sock")
+      expect("socket", error("/dev/ordinary_sock"))
+      os.mkfifo("/dev/ordinary_fifo")
+      expect("fifo", error("/dev/ordinary_fifo", os.O_WRONLY | os.O_NONBLOCK))
+      if os.fork() == 0:
+          os.setsid()
+          os._exit(0 if error("/dev/tty") == "ENXIO" else 1)
+      expect("no terminal", os.wait()[1], 0)
+    mode: 73

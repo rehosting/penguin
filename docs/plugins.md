@@ -216,6 +216,10 @@ ranked by impact (`crashing_callers` >> `distinct_callers` > `hits`), with the
 observed calling processes and a suggested starting model per path that can be
 pasted directly into the `pseudofiles` config section.
 
+An entry with a `node` block is a device node that exists but that no driver of
+the guest kernel answers: firmware often ships such nodes in its own `/dev`. The
+block gives the node's type and number and the failed calls with their errors.
+
 Users can add pseudofiles and configure models for reads, writes, and IOCTLs on
 these files by adding entries into the `pseudofiles` config section. See the
 [pseudofile model catalog](pseudofile_models.md) for every available model

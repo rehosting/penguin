@@ -61,6 +61,7 @@ patches:
   - ./patches/tests/pseudofile_ioctl.yaml
   - ./patches/tests/pseudofile_dev_compat.yaml
   - ./patches/tests/pseudofile_missing.yaml
+  - ./patches/tests/pseudofile_no_driver.yaml
   - ./patches/tests/pseudofile_mmap_shared.yaml
   - ./patches/tests/native_mmap.yaml
   - ./patches/tests/pseudofile_readdir.yaml
