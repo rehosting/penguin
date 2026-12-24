@@ -166,3 +166,40 @@ def test_move_a_directory_onto_an_existing_one_stops(guest):
 def test_move_into_itself_is_refused(guest):
     with pytest.raises(ValueError, match="into itself"):
         guest({"old/new": {"type": "move", "from": "old"}})
+
+
+@pytest.mark.parametrize("entry,left", [
+    ({"type": "move", "from": "new"}, "new\n"),
+    ({"type": "inline_file", "contents": "inline\n"}, None),   # the tarball puts it there
+    ({"type": "dir"}, None),
+])
+def test_moving_a_file_away_that_another_entry_replaces(guest, entry, left):
+    """The move must take the firmware's file, and leave the other entry's alone."""
+    _file(guest.root / "app", text="firmware\n")
+    _file(guest.root / "new", text="new\n")
+    plugin, proc, _ = guest({"app.orig": {"type": "move", "from": "app"}, "app": entry})
+    assert proc.returncode == 0, proc.stderr
+    assert (guest.root / "app.orig").read_text() == "firmware\n"
+    assert ((guest.root / "app").read_text() if (guest.root / "app").exists() else None) == left
+    script = plugin._get_gen_live_image_script_bytes().decode()
+    assert script.index(f"{guest.root}/app.orig") < script.index("tar x")
+
+
+def test_moving_a_copy_of_a_shimmed_program_away(guest):
+    """The shim needs the program, and its symlink must not be removed again."""
+    _file(guest.root / "app")
+    plugin, _, _ = guest({"app.orig": {"type": "move", "from": "app"}, "app": {"type": "shim", "target": "/igloo/x"}})
+    script = plugin._get_gen_live_image_script_bytes().decode()
+    assert script.index("copy_moved " + str(guest.root)) < script.index(f"mv {guest.root}/app ")
+    assert f"rm -rf {guest.root}/app" not in script and f"rm -f {guest.root}/app" not in script
+
+
+def test_chain_and_circle_of_moves(guest):
+    for name in "abc":
+        _file(guest.root / name, text=name)
+    _, proc, _ = guest({"b": {"type": "move", "from": "a"}, "c": {"type": "move", "from": "b"},
+                        "long": {"type": "move", "from": "c"}})
+    assert proc.returncode == 0, proc.stderr
+    assert {p.name: p.read_text() for p in guest.root.iterdir()} == {"b": "a", "c": "b", "long": "c"}
+    with pytest.raises(ValueError, match="in a circle"):
+        guest({"a": {"type": "move", "from": "b"}, "b": {"type": "move", "from": "a"}})

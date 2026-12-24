@@ -45,7 +45,7 @@ import json
 import shutil
 import stat
 import os
-from typing import Iterator, Dict, Tuple, Optional, Callable
+from typing import Iterator, Dict, List, Tuple, Optional, Callable
 from pathlib import Path
 import tempfile
 try:
@@ -239,8 +239,8 @@ class LiveImage(Plugin):
         needed_parent_dirs = set()
         path_modes = {}  # path -> mode (octal digits); a later entry wins
         self._symlink_lines = {}  # line of the guest script -> (path, target)
-        # Moved paths that get a symlink instead: removed before that is made
-        moved_and_linked = []
+        # Moves from a path that another entry fills: done before anything else
+        moves_to_do_first = {}  # source -> destinations
 
         def record_mode(path: str, mode_val: int):
             if mode_val is None:
@@ -261,6 +261,7 @@ class LiveImage(Plugin):
             if parent != '/' and parent != '.':
                 needed_parent_dirs.add(parent)
 
+        static_files = self.get_arg("conf")["static_files"]
         shim_orig_names = set()
         shim_orig_counts = {}
         libnvram = staging_dir / "igloo" / "libnvram"
@@ -393,8 +394,6 @@ class LiveImage(Plugin):
                 paths_to_delete.append(file_path)
             elif action_type == "symlink":
                 record_parent_dirs(file_path)
-                post_tar_commands.extend(
-                    f"rm -rf {shlex.quote(p)}" for p in moved_and_linked if p == file_path)
                 post_tar_commands.append((
                     f"make_symlink {shlex.quote(action['target'])} {shlex.quote(file_path)}",
                     (file_path, action['target'])))
@@ -423,23 +422,15 @@ class LiveImage(Plugin):
                 post_tar_commands.append(
                     f"ln -sf {shlex.quote(action['target'])} {shlex.quote(file_path)}")
             elif action_type == "move":
-                post_tar_commands.append(
-                    "sh -c "
-                    + shlex.quote(
-                        f"test -e {shlex.quote(action['from'])} || "
-                        f"{{ echo {shlex.quote('ERROR: static_files move source missing: ' + action['from'])} >&2; exit 1; }}"
-                    ))
                 if Path(action['from']) in Path(file_path).parents:
                     raise ValueError(f"cannot move {action['from']} into itself ({file_path})")
-                post_tar_commands.append(
-                    f"copy_moved {shlex.quote(action['from'])} {shlex.quote(file_path)}")
                 if action.get('mode') is not None:
                     record_mode(file_path, action['mode'])
-                # At the end, as several entries can have the same source
-                source = self.get_arg("conf")["static_files"].get(action['from'], {})
-                if source.get("type") == "symlink":
-                    moved_and_linked.append(action['from'])
+                if action['from'] in static_files:
+                    moves_to_do_first.setdefault(action['from'], []).append(file_path)
                 else:
+                    post_tar_commands.extend(self._move_commands(action['from'], file_path))
+                    # At the end, as several entries can have the same source
                     move_sources_to_remove.append(action['from'])
             elif action_type == "dev":
                 # Ensure parent directory exists in the tarball
@@ -571,6 +562,8 @@ class LiveImage(Plugin):
                 )
             )
 
+        for cmd in self._commands_to_do_first(moves_to_do_first, static_files):
+            add_run_or_report(cmd)
         if paths_to_delete:
             add_run_or_report(f"rm -rf {' '.join([shlex.quote(p) for p in paths_to_delete])}")
         # Use hyp_file_op to get the tarball and extract
@@ -633,6 +626,39 @@ class LiveImage(Plugin):
             add_run_or_report(f"rm -rf {' '.join([shlex.quote(p) for p in move_sources_to_remove])}")
         add_run_or_report(f"/igloo/boot/send_portalcall {GEN_LIVE_IMAGE_ACTION_FINISHED:#x}")
         return "\n".join(script_lines) + "\n"
+
+    @staticmethod
+    def _move_commands(source: str, dest: str) -> List[str]:
+        """Copy ``source`` to ``dest``. Removing it is up to the caller."""
+        missing = shlex.quote(f"ERROR: static_files move source missing: {source}")
+        check = f"test -e {shlex.quote(source)} || {{ echo {missing} >&2; exit 1; }}"
+        return [f"sh -c {shlex.quote(check)}", f"copy_moved {shlex.quote(source)} {shlex.quote(dest)}"]
+
+    def _commands_to_do_first(self, moves: Dict[str, List[str]], static_files: Dict) -> Iterator[str]:
+        """
+        Move away the firmware's files whose path another entry fills, e.g. with
+        a new file or a symlink. Later, the move would take the new file.
+        """
+        done, begun = set(), set()
+
+        def move(source):
+            if source in done:
+                return
+            if source in begun:
+                raise ValueError(f"static_files entries move {source} in a circle")
+            begun.add(source)
+            for dest in moves[source]:
+                if dest in moves:  # move that one's old file away first
+                    yield from move(dest)
+            for dest in moves[source]:
+                yield from self._move_commands(source, dest)
+            # These change the file that is there, so it is a copy that moves
+            if static_files[source].get("type") not in ("shim", "binary_patch"):
+                yield f"rm -rf {shlex.quote(source)}"
+            done.add(source)
+
+        for source in moves:
+            yield from move(source)
 
     @staticmethod
     def _parse_hex(s: str) -> bytes:
