@@ -12,6 +12,7 @@ The following penguin plugins are currently supported. Each is documented below.
 * [Netbinds](#netbinds): Track network listening guest processes
 * [Nmap](#nmap): Network scanning for guest applications that bind to TCP ports
 * [Pseudofiles](#pseudofiles): Model and monitor interactions to devices in `/dev` `/proc` and `/sys`
+* [RootChange](#rootchange): Keep `/igloo` and NVRAM values in place when the firmware changes its root filesystem
 * [Shell](#shell): Track behavior of shell scripts including lines executed
 * [VPNguin](#vpnguin): Bridge network connections to networked guest processes
 * [Zap](#zap): **Currently disabled** Network scanning of guest web applications
@@ -221,6 +222,14 @@ these files by adding entries into the `pseudofiles` config section. See the
 [pseudofile model catalog](pseudofile_models.md) for every available model
 (read/write/ioctl/poll/seek/mmap/open/release), copy-paste snippets, and how to
 add custom models in Python via `@register_model`.
+
+## RootChange
+Some firmware builds a new root filesystem at boot and moves to it with
+`pivot_root`, or its first process does so with `chroot`. The `root_change`
+plugin mounts `/igloo` in the new root just before that, so `lib_inject` and
+configured NVRAM values keep working. It does nothing in other guests, and
+leaves daemons alone that lock themselves in with `chroot`. It warns when the
+mount fails.
 
 ## Shell
 This plugin tracks the behavior of shell scripts, capturing coverage in `shell_cov.csv`, environment variable values in `shell_env.csv` and a combined trace in `shell_cov_trace.csv`.
