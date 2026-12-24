@@ -1412,14 +1412,20 @@ def _scaffold_compose_from_project_dirs(
 
 
 def _run_compose_target(ctx, target: str, output: str | None, force: bool, timeout: int | None) -> dict:
-    compose_file = _compose_file_from_target(target)
-    return run_compose(
-        compose_file,
-        output,
-        timeout=timeout,
-        force=force,
-        verbose=ctx.obj['VERBOSE'],
-    )
+    return _run_compose_file(ctx, _compose_file_from_target(target), output, force, timeout)
+
+
+def _run_compose_file(ctx, compose_file: str, output: str | None, force: bool, timeout: int | None) -> dict:
+    try:
+        return run_compose(
+            compose_file,
+            output,
+            timeout=timeout,
+            force=force,
+            verbose=ctx.obj['VERBOSE'],
+        )
+    except ValueError as e:  # compose.yaml is not valid
+        raise click.ClickException(f"{compose_file}: {e}")
 
 
 def _run_compose_shortcut(ctx, targets, output, force, timeout) -> dict:
@@ -1430,13 +1436,7 @@ def _run_compose_shortcut(ctx, targets, output, force, timeout) -> dict:
             compose_file = scaffold_compose(list(targets))
         except (ValueError, RuntimeError) as e:
             raise click.ClickException(str(e))
-        return run_compose(
-            compose_file,
-            output,
-            timeout=timeout,
-            force=force,
-            verbose=ctx.obj['VERBOSE'],
-        )
+        return _run_compose_file(ctx, compose_file, output, force, timeout)
     elif len(targets) == 1:
         return _run_compose_target(ctx, targets[0], output, force, timeout)
     else:

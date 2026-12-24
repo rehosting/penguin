@@ -82,7 +82,7 @@ version: 1
 
 networks:
   lan:
-    subnet: 192.168.1.0/24       # optional; informational only
+    subnet: 192.168.1.0/24       # optional; addresses are checked against it
 
 devices:
   server:
@@ -92,7 +92,7 @@ devices:
         iface: eth0              # guest interface name (required)
         ip: 192.168.1.1/24       # optional: static IP via startup script
         mac: "52:54:00:aa:01:01" # optional: auto-generated if omitted
-    config_overrides:            # optional: merged as a final patch layer
+    config_overrides:            # optional: a patch for this device
       core:
         guest_cmd_timeout: 120
 
@@ -107,21 +107,40 @@ output:
   base_dir: ./results            # optional; default ./results next to compose.yaml
 ```
 
+Mistakes stop the run before any device starts, with a message that names the
+device and the key: an unknown key, an address or MAC that is not valid or
+that two devices of a network share, one `iface` or `mac` for two networks of
+a device, or an `ip` outside the network's `subnet`.
+
 Field notes:
 
 - **`project`** — path to a device project directory containing `config.yaml`,
   resolved relative to `compose.yaml`.
+- **`config`** — optional: a config file to use instead of the project's
+  `config.yaml`. Give an absolute path; a relative one is looked up from the
+  current directory.
 - **`iface`** — the Linux interface name the guest is expected to use for
-  this attachment. The compose-generated NIC's MAC is set so the firmware
-  can pin the interface; verify your firmware actually names it as
-  declared (typically `eth0` for a single attachment).
-- **`ip`** — if set, compose writes `ip link set <iface> up; ip addr add
-  <ip> dev <iface>` into `/igloo/init.d/zz_compose_net` so traffic flows
-  at boot.
-- **`mac`** — if omitted, a stable locally-administered MAC is derived
-  from `(compose path, device name, network name)`.
-- **`config_overrides`** — merged as the final patch layer on top of the
-  device project's own `config.yaml` and any `patch_*.yaml` files.
+  this attachment. Penguin gives the compose-generated NIC this name before
+  the firmware starts. If another QEMU NIC would have the name (for example
+  the `core.network` one), that NIC moves to a free name. Names of interfaces
+  that firmware creates itself (`br0`, `bond0`, `vlan1`, `eth0.100`) are left
+  to the firmware. The order in which a device lists its networks does not
+  matter, and the firmware may rename the interface later.
+- **`ip`** — if set, `/igloo/init.d/zz_compose_net` brings the interface up
+  and adds this address before the firmware starts. The script finds the
+  interface by its MAC, so the address never goes to one that is not on this
+  network. If no interface has the MAC (the guest kernel has no driver for the
+  NIC, for example), it prints `[IGLOO COMPOSE] ERROR` on the console, and
+  `interfaces.yaml` in the device's results lists the problem.
+  The address needs its prefix length (`192.168.1.1/24`).
+- **`mac`** — put it in quotes: YAML reads some MACs as a number. If omitted, a stable locally-administered MAC is derived
+  from `(compose path, device name, network name)`. `instance.yaml` in the
+  results records the MAC each NIC has.
+- **`config_overrides`** — a patch for this device, applied after the
+  network's patch and merged by the same rules as any patch. An option that
+  patches add to keeps what was there: `core.extra_qemu_args` here does not
+  remove the device's networks. The project's own `patch_*.yaml` and
+  `patches/*.yaml` files, which Penguin finds by itself, are applied later.
 - **`output.base_dir`** — base directory for numbered runs, resolved
   relative to `compose.yaml`.
 
@@ -150,6 +169,7 @@ The authoritative schema lives in `src/penguin/compose.py` (`load_compose`,
         server/
           derived_config.yaml       # device config + injected compose patch
           patch_compose_net.yaml    # auto-generated net patch
+          patch_config_overrides.yaml  # the device's config_overrides, if any
           instance.yaml             # planned metadata (endpoints, networks)
           runtime.yaml              # actual runtime metadata from the runner
           qemu_stdout.txt
@@ -226,18 +246,23 @@ device attached to that network gets matching QEMU args injected via
 `core.extra_qemu_args`:
 
 ```
--netdev socket,id=compose.0,mcast=230.0.0.1:<port>
--device virtio-net-pci,netdev=compose.0,mac=<mac>
+-netdev socket,id=compose.0,mcast=<group>:<port>,localaddr=127.0.0.1
+-device virtio-net-pci,netdev=compose.0,id=compose.0.eth0,mac=<mac>
 ```
 
 All QEMU processes that join the same `mcast=<group>:<port>` share one L2
 broadcast domain — ARP, DHCP, and link-local discovery all work because
-QEMU just wraps raw Ethernet frames in UDP. The kernel inside each guest
-enumerates the injected NIC normally (typically as `eth0` for a single
-attachment), and the compose-generated `/igloo/init.d/zz_compose_net`
-script brings it up and assigns the static IP. The multicast plumbing is
+QEMU just wraps raw Ethernet frames in UDP. Penguin names the injected NIC
+after `iface`, and the compose-generated `/igloo/init.d/zz_compose_net`
+script finds it by its MAC, brings it up and assigns the static IP. The multicast plumbing is
 internal to the QEMU processes; the host does not need any privileges or
 network configuration.
+
+The frames stay on the loopback interface of the Penguin container, so other
+containers cannot see or send them, whatever `--subnet` is. Each session also
+picks its own multicast group, which keeps sessions apart when they run in
+one container or on the host's network. The group is in the log and in
+`instance.yaml`.
 
 ## Caveats
 

@@ -3,6 +3,7 @@ Unit tests for penguin.compose — pure logic only, no QEMU required.
 """
 import os
 import signal
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -12,16 +13,15 @@ from penguin.compose import (
     DEFAULT_TELNET_PORT_BLOCK_SIZE,
     DEFAULT_VSOCK_CID_BASE,
     MCAST_BASE_PORT,
-    MCAST_GROUP,
     ComposeConfig,
     DeviceConfig,
     DeviceNetAttachment,
     NetworkSpec,
     _build_compose_patch,
-    _deep_merge,
     _generate_mac,
     _prepare_device_run,
     _runtime_endpoint_spec,
+    _write_instance_yaml,
     load_compose,
     run_compose,
     scaffold_compose,
@@ -102,23 +102,6 @@ class TestGenerateMac(unittest.TestCase):
         self.assertNotEqual(a, b)
 
 
-class TestDeepMerge(unittest.TestCase):
-    def test_simple_override(self):
-        base = {"a": 1, "b": 2}
-        result = _deep_merge(base, {"b": 99, "c": 3})
-        self.assertEqual(result, {"a": 1, "b": 99, "c": 3})
-
-    def test_nested_merge(self):
-        base = {"core": {"arch": "mipsel", "timeout": 60}}
-        result = _deep_merge(base, {"core": {"timeout": 120}})
-        self.assertEqual(result["core"], {"arch": "mipsel", "timeout": 120})
-
-    def test_non_dict_replaces(self):
-        base = {"a": [1, 2, 3]}
-        result = _deep_merge(base, {"a": [4, 5]})
-        self.assertEqual(result["a"], [4, 5])
-
-
 class TestRuntimeEndpointSpec(unittest.TestCase):
     def test_default_endpoint_blocks_are_unique(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -147,7 +130,7 @@ class TestRuntimeEndpointSpec(unittest.TestCase):
 
 
 class TestBuildComposePatch(unittest.TestCase):
-    def _make_device(self, name="router", ip=None, mac=None):
+    def _make_device(self, name="router", ip=None, mac="52:54:00:aa:01:01"):
         return DeviceConfig(
             name=name,
             proj_dir="/proj",
@@ -161,69 +144,118 @@ class TestBuildComposePatch(unittest.TestCase):
         )
 
     def _make_networks(self):
-        return {"lan": NetworkSpec(name="lan", port=MCAST_BASE_PORT)}
+        return {"lan": NetworkSpec(name="lan", mcast=f"239.192.0.1:{MCAST_BASE_PORT}")}
 
     def test_qemu_args_present(self):
         device = self._make_device(mac="52:54:00:aa:01:01")
-        patch = _build_compose_patch(device, self._make_networks(), "/compose.yaml")
+        patch = _build_compose_patch(device, self._make_networks())
         args = patch["core"]["extra_qemu_args"]
-        self.assertIn("-netdev socket,id=compose.0", args)
-        self.assertIn(f"mcast={MCAST_GROUP}:{MCAST_BASE_PORT}", args)
+        self.assertIn("-netdev socket,id=compose.0,", args)
+        self.assertIn(" -device virtio-net-pci,netdev=compose.0,id=compose.0.eth0,mac=", args)
+        self.assertIn(f",mcast=239.192.0.1:{MCAST_BASE_PORT},localaddr=127.0.0.1 ", args)
         self.assertIn("-device virtio-net-pci", args)
         self.assertIn("52:54:00:aa:01:01", args)
 
-    def test_auto_mac_when_none(self):
-        device = self._make_device()
-        patch = _build_compose_patch(device, self._make_networks(), "/compose.yaml")
-        args = patch["core"]["extra_qemu_args"]
-        self.assertIn("-device virtio-net-pci", args)
-        # MAC auto-generated — just check it's plausible (xx:xx:xx:xx:xx:xx)
+    def test_a_capture_option_names_an_existing_netdev(self):
+        # A project's own core.extra_qemu_args can refer to compose's netdevs.
         import re
-        self.assertTrue(re.search(r'mac=[0-9a-f]{2}(:[0-9a-f]{2}){5}', args))
+        import shlex
+        from penguin.guest_nics import plan_nics
+        capture = "-object filter-dump,id=x,netdev=compose.0,file=/tmp/x.pcap"
+        patch = _build_compose_patch(self._make_device(), self._make_networks())
+        args = f"{capture} {patch['core']['extra_qemu_args']}"
+        plan = plan_nics({"core": {"extra_qemu_args": args}}, "mips", "p")
+        self.assertEqual(plan.extra_args[:2], shlex.split(capture))
+        netdevs = re.findall(r"-netdev socket,id=([^,]+)", " ".join(plan.extra_args))
+        self.assertEqual(netdevs, ["compose.0"])
+        # The NIC still gets its name.
+        self.assertEqual([(i.name, i.nic) for i in plan.interfaces], [("eth0", "compose.0.eth0")])
 
-    def test_no_static_files_without_ip(self):
-        device = self._make_device()
-        patch = _build_compose_patch(device, self._make_networks(), "/compose.yaml")
-        self.assertNotIn("static_files", patch)
-
-    def test_static_files_with_ip(self):
-        device = self._make_device(ip="192.168.1.1/24")
-        patch = _build_compose_patch(device, self._make_networks(), "/compose.yaml")
-        self.assertIn("static_files", patch)
+    def _script(self, patch):
         sf = patch["static_files"]["/igloo/init.d/zz_compose_net"]
-        self.assertEqual(sf["type"], "inline_file")
-        self.assertIn("ip link set eth0 up", sf["contents"])
-        self.assertIn("ip addr add 192.168.1.1/24 dev eth0", sf["contents"])
-        self.assertIn("#!/igloo/utils/sh", sf["contents"])
+        self.assertEqual((sf["type"], sf["mode"]), ("inline_file", 0o755))
+        self.assertTrue(sf["contents"].startswith("#!/igloo/utils/sh\n"))
+        return sf["contents"]
 
-    def test_config_overrides_applied(self):
-        device = self._make_device()
-        device.config_overrides = {"core": {"timeout": 999}}
-        patch = _build_compose_patch(device, self._make_networks(), "/compose.yaml")
-        self.assertEqual(patch["core"]["timeout"], 999)
-        # extra_qemu_args should still be present alongside timeout
-        self.assertIn("extra_qemu_args", patch["core"])
+    def test_script_connects_by_mac(self):
+        patch = _build_compose_patch(self._make_device(ip="192.168.1.1/24"), self._make_networks())
+        self.assertIn("\nconnect lan eth0 52:54:00:aa:01:01 192.168.1.1/24\n", self._script(patch))
+
+    def test_script_checks_a_nic_without_an_address(self):
+        patch = _build_compose_patch(self._make_device(), self._make_networks())
+        self.assertTrue(self._script(patch).endswith("\nconnect lan eth0 52:54:00:aa:01:01\n"))
 
     def test_multiple_networks(self):
         networks = {
-            "lan": NetworkSpec(name="lan", port=MCAST_BASE_PORT),
-            "mgmt": NetworkSpec(name="mgmt", port=MCAST_BASE_PORT + 1),
+            "lan": NetworkSpec(name="lan", mcast=f"239.192.0.1:{MCAST_BASE_PORT}"),
+            "mgmt": NetworkSpec(name="mgmt", mcast=f"239.192.0.1:{MCAST_BASE_PORT + 1}"),
         }
         device = DeviceConfig(
             name="router",
             proj_dir="/proj",
             config_path="/proj/config.yaml",
             networks=[
-                DeviceNetAttachment("lan", "eth0", ip=None, mac="52:54:00:aa:01:01"),
-                DeviceNetAttachment("mgmt", "eth1", ip=None, mac="52:54:00:aa:01:02"),
+                DeviceNetAttachment("lan", "eth0", "52:54:00:aa:01:01"),
+                DeviceNetAttachment("mgmt", "eth1", "52:54:00:aa:01:02"),
             ],
         )
-        patch = _build_compose_patch(device, networks, "/compose.yaml")
+        patch = _build_compose_patch(device, networks)
         args = patch["core"]["extra_qemu_args"]
         self.assertIn("compose.0", args)
         self.assertIn("compose.1", args)
         self.assertIn(f":{MCAST_BASE_PORT}", args)
         self.assertIn(f":{MCAST_BASE_PORT + 1}", args)
+
+
+class TestGuestScript(unittest.TestCase):
+    """Runs the generated guest script against a made-up /sys/class/net."""
+    MACS = {"one": "02:00:00:00:00:01", "two": "02:00:00:00:00:02"}
+
+    def _run(self, attachments, guest):
+        """``guest`` is {interface: MAC}. Returns (`ip` commands, console)."""
+        device = DeviceConfig("dev", "/proj", "/proj/config.yaml", networks=[
+            DeviceNetAttachment(net, iface, self.MACS[net], ip) for net, iface, ip in attachments])
+        patch = _build_compose_patch(device, {n: NetworkSpec(n, mcast="239.192.0.1:1") for n in self.MACS})
+        with tempfile.TemporaryDirectory() as tmp:
+            for iface, mac in guest.items():
+                os.makedirs(f"{tmp}/net/{iface}")
+                with open(f"{tmp}/net/{iface}/address", "w") as f:
+                    f.write(mac + "\n")
+            busybox = f"{tmp}/busybox"
+            with open(busybox, "w") as f:
+                f.write(f'#!/bin/sh\n[ "$1" = ip ] || exec "$@"\necho "$@" >> {tmp}/ip\n')
+            os.chmod(busybox, 0o755)
+            open(f"{tmp}/ip", "w").close()
+            script = patch["static_files"]["/igloo/init.d/zz_compose_net"]["contents"]
+            script = script.replace("/igloo/utils/busybox", busybox).replace("/sys/class/net", f"{tmp}/net")
+            done = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True)
+            self.assertEqual(done.stderr, "")
+            with open(f"{tmp}/ip") as f:
+                return f.read().splitlines(), done.stdout
+
+    def test_listed_in_another_order(self):
+        ip, console = self._run(
+            [("two", "eth1", "10.2.0.2/24"), ("one", "eth0", "10.1.0.2/24")],
+            {"eth0": self.MACS["one"], "eth1": self.MACS["two"]})
+        self.assertEqual(ip, ["ip link set eth1 up", "ip addr add 10.2.0.2/24 dev eth1",
+                              "ip link set eth0 up", "ip addr add 10.1.0.2/24 dev eth0"])
+        self.assertEqual(console, "")
+
+    def test_a_placeholder_does_not_get_the_address(self):
+        ip, console = self._run([("one", "eth0", "10.1.0.2/24")], {"eth0": "02:aa:00:00:00:00", "lo": ""})
+        self.assertEqual(ip, [])
+        self.assertIn("ERROR: this device is not connected to network 'one'", console)
+        self.assertIn(self.MACS["one"], console)
+
+    def test_a_nic_with_another_name_is_used_and_reported(self):
+        ip, console = self._run([("one", "br0", "10.1.0.2/24")], {"eth0": self.MACS["one"]})
+        self.assertEqual(ip, ["ip link set eth0 up", "ip addr add 10.1.0.2/24 dev eth0"])
+        self.assertIn("WARNING: the interface on network 'one' is 'eth0', not 'br0'", console)
+
+    def test_without_an_address_it_only_checks(self):
+        self.assertEqual(self._run([("one", "eth0", None)], {"eth0": self.MACS["one"]}), ([], ""))
+        ip, console = self._run([("one", "eth0", None)], {"eth0": "02:aa:00:00:00:00"})
+        self.assertIn("ERROR", console)
 
 
 class TestLoadCompose(unittest.TestCase):
@@ -257,7 +289,14 @@ class TestLoadCompose(unittest.TestCase):
             router_dir=self.router_dir, client_dir=self.client_dir
         ))
         cfg = load_compose(self.compose_path)
-        self.assertEqual(cfg.networks["lan"].port, MCAST_BASE_PORT)
+        self.assertEqual(cfg.networks["lan"].mcast.split(":")[1], str(MCAST_BASE_PORT))
+
+    def test_sessions_do_not_share_a_group(self):
+        self._write_compose(MINIMAL_COMPOSE.format(
+            router_dir=self.router_dir, client_dir=self.client_dir))
+        with patch("random.randrange", side_effect=[1, 2, 1, 3]):
+            groups = [load_compose(self.compose_path).networks["lan"].mcast for _ in range(2)]
+        self.assertEqual(groups, [f"239.192.1.2:{MCAST_BASE_PORT}", f"239.192.1.3:{MCAST_BASE_PORT}"])
 
     def test_ports_unique_across_networks(self):
         content = f"""\
@@ -279,7 +318,7 @@ devices:
 """
         self._write_compose(content)
         cfg = load_compose(self.compose_path)
-        ports = [cfg.networks[n].port for n in cfg.networks]
+        ports = [cfg.networks[n].mcast for n in cfg.networks]
         self.assertEqual(len(ports), len(set(ports)), "ports must be unique")
 
     def test_missing_project_raises(self):
@@ -344,7 +383,8 @@ devices:
         ))
         cfg = load_compose(self.compose_path)
         client_net = cfg.devices["client"].networks[0]
-        self.assertIsNone(client_net.mac)  # auto-generated later
+        # Derived here, so that every user of it sees the MAC the NIC gets.
+        self.assertEqual(client_net.mac, _generate_mac(self.compose_path, "client", "lan"))
 
     def test_relative_project_path(self):
         """project: path is relative to compose.yaml location."""
@@ -362,6 +402,98 @@ devices:
         self._write_compose(content)
         cfg = load_compose(self.compose_path)
         self.assertEqual(cfg.devices["router"].proj_dir, self.router_dir)
+
+
+class TestComposeMistakes(unittest.TestCase):
+    """load_compose refuses these, and says where the mistake is."""
+
+    def _load(self, change, *expected):
+        """Load a valid file after ``change(data)``."""
+        import yaml as _yaml
+        with tempfile.TemporaryDirectory() as tmp:
+            _make_project_dir(tmp, "proj")
+            data = {
+                "networks": {"lan": {"subnet": "10.1.0.0/24"}, "wan": None},
+                "devices": {
+                    "a": {"project": "proj", "networks": {
+                        "lan": {"iface": "eth0", "ip": "10.1.0.1/24", "mac": "02:00:00:00:00:01"},
+                        "wan": {"iface": "eth1"}}},
+                    "b": {"project": "proj", "networks": {
+                        "lan": {"iface": "eth0", "ip": "10.1.0.2/24", "mac": "02:00:00:00:00:02"},
+                        "wan": {"iface": "eth1", "ip": "10.1.0.1/24"}}}},
+            }
+            change(data)
+            path = os.path.join(tmp, "compose.yaml")
+            with open(path, "w") as f:
+                _yaml.safe_dump(data, f)
+            if not expected:
+                return load_compose(path)
+            with self.assertRaises(ValueError) as cm:
+                load_compose(path)
+            for text in expected:
+                self.assertIn(text, str(cm.exception))
+
+    def test_unknown_keys(self):
+        def put(*path):
+            def change(data):
+                for key in path[:-1]:
+                    data = data[key]
+                data[path[-1]] = {}
+            return change
+        self._load(put("timeout"), "compose.yaml", "unknown key 'timeout'", "Valid keys: version,")
+        self._load(put("network"), "Did you mean 'networks'?")
+        self._load(put("networks", "lan", "cidr"), "Network 'lan'", "unknown key 'cidr'")
+        self._load(put("devices", "b", "config_override"), "Device 'b'", "Did you mean 'config_overrides'?")
+        self._load(put("devices", "b", "networks", "lan", "ipaddr"), "Device 'b', network 'lan'",
+                   "unknown key 'ipaddr'")
+        self._load(lambda d: d.update(output={"dir": "x"}), "output", "unknown key 'dir'")
+
+    def test_wrong_types(self):
+        self._load(lambda d: d["devices"]["a"].update(networks=["lan"]), "Device 'a', networks must be a mapping")
+        self._load(lambda d: d.update(networks=["lan"]), "networks must be a mapping")
+        self._load(lambda d: d["devices"]["a"].update(config_overrides="x"), "Device 'a', config_overrides")
+        self._load(lambda d: d["devices"].update({1: {}}), "devices", "1 must be a string")
+        self._load(lambda d: d["devices"]["a"].update(project=5), "Device 'a'", "project")
+
+    def _attachment(self, expected, device="b", network="lan", **values):
+        self._load(lambda d: d["devices"][device]["networks"][network].update(values),
+                   *([f"Device '{device}', network '{network}'", *expected] if expected else []))
+
+    def test_duplicates(self):
+        self._attachment(["ip 10.1.0.1", "device 'a'"], ip="10.1.0.1/16")
+        self._attachment(["mac 02:00:00:00:00:01", "device 'a'"], mac="02-00-00-00-00-01")
+        self._attachment(["iface eth0", "network 'lan'"], network="wan", iface="eth0")
+        self._attachment(["mac 02:00:00:00:00:02", "network 'lan'"], network="wan", mac="02:00:00:00:00:02")
+
+    def test_the_same_address_on_another_network_is_fine(self):
+        self._load(lambda d: None)                      # ip: b on wan has a's on lan
+        self._attachment([], network="wan", mac="02:00:00:00:00:01")
+
+    def test_addresses(self):
+        for ip in ("10.1.0.9", "10.1.0.300/24", "10.1.0.9/33", "router", 5):
+            self._attachment(["ip", str(ip)], ip=ip)
+        for ip in ("10.1.0.0/24", "10.1.0.255/24", "224.0.0.1/24", "0.0.0.0/0"):
+            self._attachment([ip, "cannot be the address of an interface"], ip=ip)
+        self._attachment(["10.2.0.9/24", "subnet, 10.1.0.0/24"], ip="10.2.0.9/24")
+        self._attachment([], ip="fd00::9/64")
+        self._load(lambda d: d["networks"].update(lan={"subnet": "10.1.0/24"}), "Network 'lan'", "10.1.0/24")
+
+    def test_macs(self):
+        for mac in ("02:00:00:00:00", "02:00:00:00:00:0g", "", "02:00:00:00:00:01,x=y"):
+            self._attachment(["is not a MAC address"], mac=mac)
+        for mac in ("01:00:00:00:00:01", "00:00:00:00:00:00"):
+            self._attachment([mac, "cannot be the address"], mac=mac)
+        # What YAML makes of an unquoted 52:54:00:12:34:56.
+        self._attachment(["put the mac in quotes"], mac=41135053496)
+
+    def test_interface_names(self):
+        for iface in ("a" * 16, "eth0; reboot", "eth0\n", "..", "lo", 5):
+            self._attachment(["is not a valid interface name"], iface=iface)
+
+    def test_device_names(self):
+        for name in ("a/b", "..", ".compose", "compose.yaml", "a\nb"):
+            self._load(lambda d: d["devices"].update({name: d["devices"].pop("a")}), "Device '", "directory")
+        self._load(lambda d: d["devices"].update({"my device": d["devices"].pop("a")}))
 
 
 class TestComposeOutputDirs(unittest.TestCase):
@@ -537,6 +669,18 @@ class TestComposeCli(unittest.TestCase):
         def interrupted(*a, **kw):
             raise KeyboardInterrupt
         self.assertEqual(self._compose_run_status(interrupted), 130)
+
+    def test_a_mistake_in_compose_yaml_is_an_error_without_a_traceback(self):
+        from click.testing import CliRunner
+        from penguin.__main__ import cli
+        path = os.path.join(self.tmpdir, "compose.yaml")
+        with open(path, "w") as f:
+            f.write("devices: {router: {project: router, confg: x}}")
+        with patch("penguin.__main__._startup_checks"), patch("penguin.manager.GRACEFUL_STOP", self.stop):
+            result = CliRunner().invoke(cli, ["compose", "run", path])
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("Device 'router': unknown key 'confg'. Did you mean 'config'?", result.output)
+        self.assertFalse(os.path.exists(os.path.join(self.tmpdir, "results")))
 
     def test_compose_shortcut_exits_143_when_stopped(self):
         from click.testing import CliRunner
@@ -788,7 +932,7 @@ class TestFlattenedDeviceLayout(unittest.TestCase):
                 mac="52:54:00:aa:01:01",
             )],
         )
-        networks = {"lan": NetworkSpec(name="lan", port=MCAST_BASE_PORT)}
+        networks = {"lan": NetworkSpec(name="lan", mcast=f"239.192.0.1:{MCAST_BASE_PORT}")}
 
         run_dir = os.path.join(self.tmpdir, "run0")
         device_meta_dir = os.path.join(run_dir, ".compose", "router")
@@ -796,7 +940,7 @@ class TestFlattenedDeviceLayout(unittest.TestCase):
         os.makedirs(device_out_dir)
 
         derived = _prepare_device_run(
-            device, networks, "/compose.yaml", device_meta_dir,
+            device, networks, device_meta_dir,
         )
 
         # Bookkeeping must be in .compose/router/, not in router/
@@ -816,6 +960,44 @@ class TestFlattenedDeviceLayout(unittest.TestCase):
         self.assertFalse(os.path.exists(
             os.path.join(device_out_dir, "derived_config.yaml")
         ))
+
+    def _config(self, overrides):
+        """The device's config as Penguin loads it."""
+        from penguin.penguin_config import load_config
+        device = DeviceConfig(
+            "router", self.proj_dir, os.path.join(self.proj_dir, "config.yaml"),
+            networks=[DeviceNetAttachment("lan", "eth0", "52:54:00:aa:01:01", "192.168.1.1/24")],
+            config_overrides=overrides)
+        derived = _prepare_device_run(device, {"lan": NetworkSpec("lan", mcast=f"239.192.0.1:{MCAST_BASE_PORT}")},
+                                      os.path.join(self.tmpdir, "meta"))
+        return load_config(self.proj_dir, derived, validate=False, resolved_kernel="vmlinux")
+
+    def test_config_overrides_add_to_the_qemu_args(self):
+        config = self._config({"core": {"extra_qemu_args": "-name test", "guest_cmd": True}})
+        args = config["core"]["extra_qemu_args"]
+        self.assertIn("-device virtio-net-pci,netdev=compose.0,id=compose.0.eth0,", args)
+        self.assertTrue(args.endswith(" -name test"), args)
+        self.assertIs(config["core"]["guest_cmd"], True)
+
+    def test_config_overrides_replace_and_extend_other_options(self):
+        config = self._config({
+            "core": {"mem": "512M"},
+            "static_files": {"/x": {"type": "inline_file", "contents": "x", "mode": 0o644}}})
+        self.assertEqual(config["core"]["mem"], "512M")
+        self.assertEqual({"/x", "/igloo/init.d/zz_compose_net"} - config["static_files"].keys(), set())
+
+    def test_instance_yaml_records_a_generated_mac(self):
+        import yaml as _yaml
+        compose_path = os.path.join(self.tmpdir, "compose.yaml")
+        with open(compose_path, "w") as f:
+            f.write("networks: {lan: }\ndevices: {router: {project: router, networks: {lan: {iface: eth0}}}}")
+        cfg = load_compose(compose_path)
+        with patch.dict(os.environ, {}, clear=True):
+            _write_instance_yaml(cfg.devices["router"], cfg.networks, "out", self.tmpdir,
+                                 _runtime_endpoint_spec(0), "runtime.yaml")
+        with open(os.path.join(self.tmpdir, "instance.yaml")) as f:
+            net, = _yaml.safe_load(f)["networks"]
+        self.assertEqual(net["mac"], _generate_mac(compose_path, "router", "lan"))
 
     def test_utils_list_instances_reads_flattened_meta_dir(self):
         import yaml as _yaml

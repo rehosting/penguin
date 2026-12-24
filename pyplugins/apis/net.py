@@ -2,7 +2,18 @@ from penguin import Plugin, plugins, getColoredLogger
 from typing import Optional, List, Iterator, Generator, Set, Dict, Type
 from hyper.portal import PortalCmd
 from hyper.consts import HYPER_OP as hop
+import os
 import re
+
+import yaml
+
+from penguin.guest_nics import COMPOSE_NIC, RUNTIME_CREATED_IFACE, plan_renames, rename_steps
+
+INTERFACES_YAML = "interfaces.yaml"
+# Buses that only carry devices QEMU emulates.
+QEMU_BUSES = ("pci", "virtio", "vio", "usb")
+LINK_STATE_NOCARRIER = 2  # bit number in net_device.state, all kernels
+MAX_INTERFACES = 4096     # bound on the walk of a list the guest can change
 
 
 class Netdev:
@@ -51,9 +62,33 @@ class Netdevs(Plugin):
         plugins.portal.register_interrupt_handler(
             "netdevs", self._netdevs_interrupt_handler)
 
-        netdevs = self.get_arg("conf").get("netdevs", [])
+        conf = self.get_arg("conf")
+        declared = conf.get("interfaces") or {}
+        self._configured = {*(conf.get("netdevs") or []), *declared}
+        # Who provides which interface (penguin.guest_nics). None: leave the
+        # guest's interfaces as they are, because it is a restored snapshot.
+        self._table = self.get_arg("interface_table")
+        self._plan_pending = self._table is not None
+        self._problems = {}  # interface name -> why it is not as planned
+        if self._table is None:
+            netdevs = [n for n in dict.fromkeys([*(conf.get("netdevs") or []), *declared])
+                       if n not in declared or declared[n]["provider"] == "igloo"]
+        else:
+            netdevs = [i.name for i in self._table if i.provider == "igloo"]
         for nd in netdevs:
             self.register_netdev(nd)
+        if self._plan_pending:
+            plugins.portal.queue_interrupt("netdevs")
+
+        # interfaces.yaml: written in the first portal window, which is before
+        # the firmware's init, and again after every change the driver reports.
+        # Never at shutdown, so a crashed or killed run still has it.
+        self._last_report = None
+        self._report_failed = False
+        plugins.portal.register_interrupt_handler(
+            "interfaces_report", self._interfaces_report_handler)
+        plugins.portal.subscribe_netdev_events("interfaces_report")
+        plugins.portal.queue_interrupt("interfaces_report")
 
         self._packet_queue = []  # List of (name, buf)
 
@@ -229,21 +264,241 @@ class Netdevs(Plugin):
 
             # Pass flag_size in the 'size' parameter (which maps to mem_region->header.size in C)
             result = yield PortalCmd(hop.HYPER_OP_REGISTER_NETDEV, 0, flag_size, None, buf)
-            is_up = yield from self.set_netdev_state(name, True)
-            if not is_up:
-                self.logger.error(f"Failed to set netdev '{name}' UP state")
-
-            if result == 0 or result is None:
-                if self._exist_ok.get(name, False) or self._exist_ok.get("*", False):
-                    result = yield from self.lookup_netdev(name)
-                    if result == 0 or result is None:
-                        self.logger.error(f"Failed to register or look up '{name}'")
-                        return
-                else:
-                    self.logger.info(f"Failed to register netdev '{name}' (kernel returned 0)")
+            if not result:
+                # Another driver's device may have the name. Leave that one as
+                # it is: no UP, no setup().
+                result = yield from self._existing_igloonet(name)
+                if not result:
                     return
+            else:
+                is_up = yield from self.set_netdev_state(name, True)
+                if not is_up:
+                    self.logger.error(f"Failed to set netdev '{name}' UP state")
             self._netdev_structs[name] = result
             yield from self._net_setup(name, result)
+
+    def _existing_igloonet(self, name: str) -> Generator[PortalCmd, Optional[int], Optional[int]]:
+        """
+        After a failed registration: the existing device called ``name``, if
+        the caller accepts one (``exist_ok``) and it is an igloonet device.
+        Otherwise log why there is none and return None.
+        """
+        exist_ok = self._exist_ok.get(name, False) or self._exist_ok.get("*", False)
+        existing = yield from self.lookup_netdev(name)
+        if not existing:
+            if exist_ok:
+                self.logger.error(f"Failed to register or look up '{name}'")
+            else:
+                self.logger.warning(f"Failed to register netdev '{name}' (kernel returned 0)")
+            return None
+        dev = yield from self._read_struct(existing, "net_device")
+        provider, driver = "unknown", None
+        if dev is not None:
+            provider, driver = yield from self._provider(existing, dev)
+        if provider != "igloo":
+            self._not_ours(name, provider, driver)
+        elif exist_ok:
+            return existing
+        else:
+            self.logger.info(f"netdev '{name}' already exists and is Penguin's")
+        return None
+
+    def _problem(self, name: str, why: str) -> None:
+        """An interface that is not as the config asks: warn, and keep it for
+        interfaces.yaml."""
+        self._problems[name] = why
+        self.logger.warning(why)
+
+    def _not_ours(self, name: str, provider: str, driver: Optional[str]) -> None:
+        """Say that ``name``, which Penguin was to create, is someone else's."""
+        if name in self._netdev_instances or "*" in self._netdev_instances:
+            self._problem(name, f"netdev '{name}' is not Penguin's device: not running its "
+                                "plugin's setup()")
+        elif provider == "qemu":
+            # As planned: a QEMU NIC keeps its name unless the config says otherwise.
+            self.logger.info(f"netdev '{name}' is QEMU's NIC")
+        elif not (self._exist_ok.get(name, False) or self._exist_ok.get("*", False)):
+            self._problem(name, f"netdev '{name}' was not created: the guest kernel already has an "
+                                f"interface with that name (driver: {driver or 'unknown'}), and the "
+                                "firmware will use that one")
+
+    # --- the interface plan ------------------------------------------------- #
+    def _rename(self, addr: int, new: str) -> Generator:
+        """Rename a net_device. Returns whether it worked."""
+        kffi = plugins.kffi
+        if (yield from kffi.call("rtnl_lock")) is None:
+            return False
+        try:
+            err = yield from kffi.call("dev_change_name", addr, new.encode("latin-1") + b"\0")
+        finally:
+            yield from kffi.call("rtnl_unlock")
+        return err == 0
+
+    def _apply_renames(self) -> Generator:
+        """
+        Give QEMU's NICs their planned names. This runs in the first portal
+        window: after the kernel named them, before Penguin creates its own
+        interfaces and before any firmware code runs.
+        """
+        found, _ = yield from self._list_interfaces()
+        renames = plan_renames(self._table, [
+            (row["name"], row["mac"], movable) for _, movable, row in found])
+        addrs = {row["name"]: addr for addr, _, row in found}
+        for cur, new in rename_steps(renames, addrs):
+            if not (yield from self._rename(addrs[cur], new)):
+                self._problem(cur, f"could not rename interface '{cur}' to '{new}'")
+                return
+            addrs[new] = addrs.pop(cur)
+        for cur, new in renames.items():
+            self.logger.info(f"Renamed interface '{cur}' to '{new}'")
+
+    def _check_plan(self) -> Generator:
+        """Record what the interface table promised and the guest doesn't have."""
+        found, _ = yield from self._list_interfaces()
+        rows = [row for _, _, row in found]
+        providers = {row["name"]: row["provider"] for row in rows}
+        by_mac = {row["mac"]: row["name"] for row in rows if row["provider"] == "qemu"}
+        for want in self._table:
+            if want.nic and COMPOSE_NIC.fullmatch(want.nic) and want.mac not in by_mac:
+                # Also if the name was left to the firmware (br0).
+                self._problem(want.nic, f"compose network NIC '{want.nic}' (MAC {want.mac}) has no "
+                                        "interface in the guest, so the device is not connected to that "
+                                        "network. Its kernel may have no driver for that NIC model")
+                continue
+            if not want.explicit or want.name in self._problems:
+                continue
+            if want.provider == "igloo":
+                if providers.get(want.name) != "igloo":
+                    self._problem(want.name, f"interface '{want.name}' is not Penguin's as configured")
+            elif want.mac not in by_mac:
+                self._problem(want.name, f"interface '{want.name}' does not exist: the guest has no "
+                                         f"interface for QEMU's NIC '{want.nic}' (MAC {want.mac}). "
+                                         "Its kernel may have no driver for that NIC model")
+            elif by_mac[want.mac] != want.name:
+                self._problem(want.name, f"QEMU's NIC '{want.nic}' is '{by_mac[want.mac]}', not "
+                                         f"'{want.name}' as configured")
+
+    # --- reading the guest's interfaces ------------------------------------- #
+    def _read_struct(self, addr: int, type_: str) -> Generator:
+        """Like kffi.read_type, but None instead of zeros if the read fails."""
+        if not addr:
+            return None
+        ffi = plugins.kffi.ffi
+        buf = yield from plugins.mem.read_bytes(addr, ffi.sizeof(type_), required=True)
+        return ffi.from_buffer(type_, bytearray(buf), address=addr) if buf else None
+
+    def _link_kind(self, dev) -> Generator:
+        """rtnl_link_ops.kind ("dummy", "bridge", "igloonet", ...) or None."""
+        ops = yield from self._read_struct(dev.rtnl_link_ops.address, "rtnl_link_ops")
+        if ops is None:
+            return None
+        return (yield from plugins.mem.read_str(ops.kind.address, required=True)) or None
+
+    def _is_igloonet(self, addr: int, dev) -> Generator:
+        """
+        Whether this net_device is one igloo.ko created. Read from the guest
+        rather than remembered, so it also holds for a restored snapshot and
+        for a device the firmware deleted and made again.
+        """
+        # igloonet keeps a private copy of its ops inside the net_device
+        # allocation. A device userspace may not delete has only this mark.
+        size = plugins.kffi.ffi.sizeof("net_device")
+        if addr < dev.netdev_ops.address < addr + size + 4096:
+            return True
+        return (yield from self._link_kind(dev)) == "igloonet"
+
+    def _provider(self, addr: int, dev) -> Generator:
+        """(provider, driver) of a net_device."""
+        if (yield from self._is_igloonet(addr, dev)):
+            return "igloo", "igloonet"
+        parent = dev.dev.parent.address
+        if not parent:
+            # A software device: loopback, tunnel, bridge, ...
+            return "kernel", (yield from self._link_kind(dev))
+        parent = yield from self._read_struct(parent, "device")
+        if parent is None:
+            return "unknown", None
+        driver = yield from self._read_struct(parent.driver.address, "device_driver")
+        if driver is not None:
+            driver = yield from plugins.mem.read_str(driver.name.address, required=True)
+        bus = yield from self._read_struct(parent.bus.address, "bus_type")
+        if bus is not None:
+            bus = yield from plugins.mem.read_str(bus.name.address, required=True)
+        elif parent.bus.address:
+            return "unknown", driver or None
+        return "qemu" if bus in QEMU_BUSES else "kernel", driver or None
+
+    def _describe_interface(self, addr: int, dev) -> Generator:
+        name = plugins.kffi.ffi.string(dev.name).decode("latin-1")
+        provider, driver = yield from self._provider(addr, dev)
+        mac = None
+        if int(dev.addr_len) == 6:
+            mac = yield from plugins.mem.read_bytes(dev.dev_addr.address, 6, required=True)
+        return {
+            "name": name,
+            "provider": provider,
+            "ifindex": int(dev.ifindex),
+            "mac": ":".join(f"{b:02x}" for b in mac) if mac else None,
+            "driver": driver,
+            "carrier": not int(dev.state) & (1 << LINK_STATE_NOCARRIER),
+            "configured": name in self._configured,
+        }
+
+    def _list_interfaces(self) -> Generator:
+        """
+        Walk the initial network namespace's device list in guest memory.
+        Returns ([(address, whether it is a real or emulated device,
+        description)], whether the walk reached the end of the list).
+        """
+        ffi = plugins.kffi.ffi
+        link = ffi.get_type("net_device").fields["dev_list"].offset
+        found = []
+        addr = yield from self.lookup_netdev("lo")
+        dev = yield from self._read_struct(addr, "net_device")
+        if dev is None:
+            return found, False
+        # The list is a ring through every device and its head in struct net.
+        head = dev.nd_net.net.address + ffi.get_type("net").fields["dev_base_head"].offset
+        first = node = addr + link
+        for _ in range(MAX_INTERFACES):
+            if node != head:
+                dev = yield from self._read_struct(node - link, "net_device")
+                if dev is None:
+                    return found, False
+                row = yield from self._describe_interface(node - link, dev)
+                found.append((node - link, bool(dev.dev.parent.address), row))
+                node = dev.dev_list.next.address
+            else:
+                head_node = yield from self._read_struct(head, "list_head")
+                if head_node is None:
+                    return found, False
+                node = head_node.next.address
+            if node == first:
+                return found, True
+        return found, False
+
+    def _interfaces_report_handler(self) -> Iterator[bool]:
+        """Write interfaces.yaml. A failure costs the report, never the run."""
+        try:
+            found, complete = yield from self._list_interfaces()
+            if not found:
+                raise RuntimeError("could not read the guest's interface list")
+            report = {
+                "complete": complete,
+                "problems": list(self._problems.values()),
+                "interfaces": sorted((row for _, _, row in found), key=lambda i: i["ifindex"]),
+            }
+            if report != self._last_report:
+                path = os.path.join(self.get_arg("outdir"), INTERFACES_YAML)
+                with open(path + ".tmp", "w") as f:
+                    yaml.safe_dump(report, f, sort_keys=False, width=1000)
+                os.replace(path + ".tmp", path)
+                self._last_report = report
+        except Exception as e:
+            log = self.logger.debug if self._report_failed else self.logger.warning
+            self._report_failed = True
+            log(f"Could not update {INTERFACES_YAML}: {type(e).__name__}: {e}")
+        return False
 
     def _netdevs_interrupt_handler(self) -> Iterator[bool]:
         """
@@ -251,15 +506,46 @@ class Netdevs(Plugin):
         """
         # Process pending network device registrations. Generator-style like _uprobe_interrupt_handler.
         # Processes each pending (name, backing_class) and attempts kernel registration.
-        if not self._pending_netdevs:
+        check = self._plan_pending
+        if check:
+            self._plan_pending = False
+            try:
+                yield from self._apply_renames()
+            except Exception as e:
+                self._problem("", f"could not set up the guest's interface names: {type(e).__name__}: {e}")
+        if not self._pending_netdevs and not check:
             return False
 
+        # Don't try the names that other devices have: it can only fail.
+        try:
+            found, _ = yield from self._list_interfaces()
+        except Exception as e:
+            self.logger.debug(f"Could not list the guest's interfaces: {e}")
+            found = []
+        others = {row["name"]: row for _, _, row in found if row["provider"] in ("qemu", "kernel")}
+        if check:
+            # QEMU's NICs start up like Penguin's own, if the config names them.
+            for name, row in others.items():
+                if row["provider"] == "qemu" and name in self._configured:
+                    yield from self.set_netdev_state(name, True)
         pending = self._pending_netdevs[:]
 
         while pending:
             name = pending.pop(0)
-            yield from self._register_netdevs([name])
+            if name in others:
+                self._not_ours(name, others[name]["provider"], others[name]["driver"])
+            else:
+                yield from self._register_netdevs([name])
             self._pending_netdevs.remove(name)
+
+        if check:
+            try:
+                yield from self._check_plan()
+            except Exception as e:
+                self.logger.warning(f"Could not check the guest's interfaces: {type(e).__name__}: {e}")
+
+        # The driver reports new devices itself; this is for drivers that don't.
+        plugins.portal.queue_interrupt("interfaces_report")
 
         # No more pending registrations or packets
         return False
@@ -312,13 +598,10 @@ class Netdevs(Plugin):
     # listed in the `netdevs` config is unaffected (that path calls
     # register_netdev directly, not through here), which is the escape hatch for
     # a target that genuinely needs a pre-created stub.
-    RUNTIME_CREATED_IFACE = re.compile(r"^(?:br|bridge|bond|vlan)\d|^br-")
+    # The names are in penguin.guest_nics.
 
     def _is_runtime_created_iface(self, iface: str) -> bool:
-        # Dotted VLAN sub-interface, e.g. eth0.100 / eth0.1
-        if "." in iface:
-            return True
-        return bool(self.RUNTIME_CREATED_IFACE.match(iface))
+        return bool(RUNTIME_CREATED_IFACE.search(iface))
 
     def ensure_netdev_from_path(self, filepath: str):
         """
