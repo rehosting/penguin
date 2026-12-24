@@ -40,6 +40,12 @@ MARK = "RESIL_MARK_42"
 # and the final normal command would hang -- the definitive no-leak / no-wedge
 # check.
 CHURN = 80
+# Connects closed before the guest answers. A few hit the window; stay well under
+# the session cap, since the agent holds each accepted one for a while.
+EARLY_CLOSES = 20
+# Lines printed for the slow reader, about 3.4 MB: well over the socket buffers
+# plus the vsock helper's 64 KiB one.
+SLOW_LINES = 500000
 
 
 class ResilienceProbe(Plugin):
@@ -241,6 +247,68 @@ class ResilienceProbe(Plugin):
         self.logger.info("garbage-survival: normal command %s", "works" if ok else "WEDGED")
         return ok
 
+    def _helper_files(self):
+        """Open files of the vsock helper, which runs beside this process."""
+        for cmdline in glob.glob("/proc/[0-9]*/cmdline"):
+            try:
+                with open(cmdline, "rb") as f:
+                    if f.read().startswith(b"vhost-device-vsock"):
+                        return len(os.listdir(os.path.dirname(cmdline) + "/fd"))
+            except OSError:
+                pass
+        return None
+
+    def _scenario_survives_early_close(self):
+        """Clients that leave before the guest answers their connect must not
+        take the vsock helper down for everyone else, or stay open in it."""
+        path = self._vsocket()
+        before = self._helper_files()
+        if not path or before is None:
+            return False
+        for _ in range(EARLY_CLOSES):
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(5)
+                    s.connect(path)
+                    s.sendall(f"CONNECT {VSOCK_PORT}\n".encode())
+            except OSError:
+                pass
+        ok = self._normal_command_works()
+        end = time.time() + 10
+        while (after := self._helper_files()) is None or after > before:
+            if time.time() > end:
+                break
+            time.sleep(0.5)
+        self.logger.info("early-close: normal command %s, helper files %s -> %s",
+                         "works" if ok else "WEDGED", before, after)
+        return ok and after is not None and after <= before
+
+    def _scenario_slow_reader_intact(self):
+        """Output must arrive unchanged when the host reads it late: the vsock
+        helper then has to buffer it."""
+        s = self._connect()
+        if s is None:
+            return False
+        want = "".join(f"{i}\n" for i in range(1, SLOW_LINES + 1)).encode()
+        got = b""
+        try:
+            self._wf(s, FRAME_REQUEST, self._exec_req(f"/busybox seq 1 {SLOW_LINES}", 60))
+            self._wf(s, FRAME_STDIN_EOF)
+            time.sleep(3)
+            while (fr := self._rf(s)) is not None:
+                if fr[0] == FRAME_STDOUT:
+                    got += fr[1]
+                    time.sleep(0.002)
+                elif fr[0] in (FRAME_EXIT, FRAME_ERROR):
+                    break
+        except OSError:
+            pass
+        finally:
+            s.close()
+        ok = got == want
+        self.logger.info("slow-reader: %d of %d bytes, %s", len(got), len(want), "intact" if ok else "CORRUPT")
+        return ok
+
     # -- driver ----------------------------------------------------------- #
     def _probe(self) -> None:
         # Wait for the guest agent to come up (boot is slow under emulation).
@@ -265,6 +333,8 @@ class ResilienceProbe(Plugin):
             "disconnect_reap": safe("disconnect_reap", self._scenario_disconnect_reaps_orphan),
             "churn_no_leak": safe("churn_no_leak", self._scenario_churn_no_permit_leak),
             "garbage_survival": safe("garbage_survival", self._scenario_survives_garbage),
+            "slow_reader_intact": safe("slow_reader_intact", self._scenario_slow_reader_intact),
+            "early_close": safe("early_close", self._scenario_survives_early_close),
         }
         # Final liveness: the agent still serves after everything above.
         results["still_serving"] = self._normal_command_works()

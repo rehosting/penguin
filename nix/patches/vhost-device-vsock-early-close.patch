@@ -1,0 +1,132 @@
+Tell the guest when a host client leaves early
+
+A client that closed before the guest answered its connect panicked the thread
+that serves every vsock connection. One that closed without reading the "OK"
+line gave ECONNRESET on the next read, which was ignored, so the guest kept the
+connection.
+
+rust-vmm/vhost-device#1007, which is not merged, covers both. Drop this patch
+when moving to a release that has it.
+
+diff --git a/vhost-device-vsock/src/vsock_conn.rs b/vhost-device-vsock/src/vsock_conn.rs
+index 6f095bc..2e73c64 100644
+--- a/vhost-device-vsock/src/vsock_conn.rs
++++ b/vhost-device-vsock/src/vsock_conn.rs
+@@ -163,7 +163,16 @@ impl<S: AsRawFd + ReadVolatile + Write + WriteVolatile + IsHybridVsock> VsockCon
+                     .subslice(0, max_read_len)
+                     .expect("subslicing should work since length was checked");
+                 // Read data from the stream directly into the buffer
+-                if let Ok(read_cnt) = self.stream.read_volatile(&mut buf) {
++                let read = match self.stream.read_volatile(&mut buf) {
++                    // The host-side application closed without reading all it was sent
++                    Err(vm_memory::VolatileMemoryError::IOError(err))
++                        if err.kind() == ErrorKind::ConnectionReset =>
++                    {
++                        Ok(0)
++                    }
++                    res => res,
++                };
++                if let Ok(read_cnt) = read {
+                     if read_cnt == 0 {
+                         // If no data was read then the stream was closed down unexpectedly.
+                         // Send a shutdown packet to the guest-side application.
+@@ -233,9 +242,13 @@ impl<S: AsRawFd + ReadVolatile + Write + WriteVolatile + IsHybridVsock> VsockCon
+             VSOCK_OP_RESPONSE => {
+                 if self.stream.is_hybrid_vsock() {
+                     // Confirmation for a host initiated connection
+-                    // TODO: Handle stream write error in a better manner
+                     let response = format!("OK {}\n", self.peer_port);
+-                    self.stream.write_all(response.as_bytes()).unwrap();
++                    if let Err(err) = self.stream.write_all(response.as_bytes()) {
++                        // The host-side application closed before the guest accepted
++                        info!("Error writing confirmation to stream: {err:?}");
++                        self.rx_queue.enqueue(RxOps::Reset);
++                        return Ok(());
++                    }
+                 }
+                 self.connect = true;
+                 if VhostUserVsockThread::epoll_register(
+@@ -412,6 +425,7 @@ mod tests {
+         collections::VecDeque,
+         io::{Read, Result as IoResult},
+         ops::Deref,
++        os::unix::net::UnixStream,
+         sync::{Arc, Mutex},
+     };
+ 
+@@ -428,7 +442,10 @@ mod tests {
+     };
+ 
+     use super::*;
+-    use crate::vhu_vsock::{VSOCK_HOST_CID, VSOCK_OP_RW, VSOCK_TYPE_STREAM};
++    use crate::{
++        thread_backend::StreamType,
++        vhu_vsock::{VSOCK_HOST_CID, VSOCK_OP_RW, VSOCK_TYPE_STREAM},
++    };
+ 
+     const CONN_TX_BUF_SIZE: u32 = 64 * 1024;
+ 
+@@ -912,4 +929,63 @@ mod tests {
+         shutdown_response.unwrap();
+         assert!(conn_local.rx_queue.contains(RxOps::Reset.bitmask()));
+     }
++
++    #[test]
++    fn test_vsock_conn_host_closed_before_response() {
++        let head_params = HeadParams::new(PKT_HEADER_SIZE, 0);
++        let (host_socket, backend_socket) = UnixStream::pair().unwrap();
++        let mut conn_local = VsockConnection::new_local_init(
++            StreamType::Unix(backend_socket),
++            VSOCK_HOST_CID,
++            5000,
++            3,
++            5001,
++            -1,
++            CONN_TX_BUF_SIZE,
++        );
++
++        let (mem, mut descr_chain) = prepare_desc_chain_vsock(false, &head_params, 0, 0);
++        let mem = mem.memory();
++        let mut pkt =
++            VsockPacket::from_tx_virtq_chain(mem.deref(), &mut descr_chain, CONN_TX_BUF_SIZE)
++                .unwrap();
++        pkt.set_op(VSOCK_OP_RESPONSE);
++
++        // The host-side application goes away before the guest accepts: only
++        // this connection is reset.
++        drop(host_socket);
++        conn_local.send_pkt(&pkt).unwrap();
++        assert!(!conn_local.connect);
++        assert_eq!(conn_local.rx_queue.peek(), Some(RxOps::Reset));
++    }
++
++    #[test]
++    fn test_vsock_conn_host_closed_with_unread_data() {
++        let head_params = HeadParams::new(PKT_HEADER_SIZE, 10);
++        let (host_socket, mut backend_socket) = UnixStream::pair().unwrap();
++        backend_socket.write_all(b"OK 5001\n").unwrap();
++        let mut conn_local = VsockConnection::new_local_init(
++            StreamType::Unix(backend_socket),
++            VSOCK_HOST_CID,
++            5000,
++            3,
++            5001,
++            -1,
++            CONN_TX_BUF_SIZE,
++        );
++        conn_local.connect = true;
++        conn_local.peer_buf_alloc = 65536;
++        conn_local.rx_queue.enqueue(RxOps::Rw);
++
++        let (mem, mut descr_chain) = prepare_desc_chain_vsock(true, &head_params, 2, 10);
++        let mem = mem.memory();
++        let mut pkt =
++            VsockPacket::from_rx_virtq_chain(mem.deref(), &mut descr_chain, CONN_TX_BUF_SIZE)
++                .unwrap();
++
++        // The read fails with ECONNRESET. The guest is told, as for an end of file.
++        drop(host_socket);
++        conn_local.recv_pkt(&mut pkt).unwrap();
++        assert_eq!(pkt.op(), VSOCK_OP_SHUTDOWN);
++    }
+ }
