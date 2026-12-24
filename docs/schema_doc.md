@@ -2771,6 +2771,36 @@ nvram_init
 
 Custom source code for library functions to intercept and model
 
+### `lib_inject.link_programs` Make programs load the injected library themselves
+
+|||
+|-|-|
+|__Type__|boolean or null|
+|__Default__|`false`|
+
+For firmware whose loader ignores LD_PRELOAD ('penguin init' says so). Adds the injected library to the libraries that each dynamic program needs, as the first one. The programs are changed in the guest at boot, not in the firmware archive. Programs of other loaders are not touched.
+
+```yaml
+false
+```
+
+```yaml
+true
+```
+
+### `lib_inject.link_programs_except` Programs that link_programs leaves alone
+
+|||
+|-|-|
+|__Type__|list of string or null|
+|__Default__|`null`|
+
+Guest paths, for example of programs that check their own file.
+
+```yaml
+- /usr/sbin/updater
+```
+
 ### `lib_inject.stubs` Declarative symbol stubs
 
 |||

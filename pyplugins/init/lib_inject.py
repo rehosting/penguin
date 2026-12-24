@@ -18,6 +18,7 @@ from penguin.defaults import (
     default_libinject_string_introspection,
 )
 from penguin.init_plugin import InitContext, InitPlugin
+from penguin.loader_preload import ignores_preload, is_uclibc_loader
 from penguin.static_analyses import isfile_in_root, resolve_in_root
 
 logger = getColoredLogger("penguin.init.lib_inject")
@@ -35,6 +36,8 @@ class LibInjectSymlinks(InitPlugin):
         self.filesystem_root_path = str(ctx.extracted_fs)
         libc_paths = []
         result = defaultdict(dict)
+
+        self.warn_about_loaders(ctx)
 
         # Find all "libc.so" files in the shared file index
         for entry in ctx.file_index.entries:
@@ -76,6 +79,18 @@ class LibInjectSymlinks(InitPlugin):
             result["env"] = {"LD_PRELOAD": "lib_inject.so"}
 
         return result
+
+    def warn_about_loaders(self, ctx: InitContext) -> None:
+        """Say so if the firmware's loader ignores LD_PRELOAD."""
+        loaders = {resolve_in_root(self.filesystem_root_path, e.rel)
+                   for e in ctx.file_index.entries if e.is_file and is_uclibc_loader(e.path)}
+        for path in sorted(p for p in loaders if p and os.path.isfile(p)):
+            with open(path, "rb") as f:
+                if not ignores_preload(f.read()):
+                    continue
+            logger.warning(
+                f"The firmware's loader /{os.path.relpath(path, self.filesystem_root_path)} ignores LD_PRELOAD, so configured "
+                "NVRAM values and everything under lib_inject have no effect. lib_inject.link_programs can work around it")
 
 
 class LibInjectStringIntrospection(InitPlugin):
