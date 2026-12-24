@@ -69,6 +69,7 @@ default_plugins: dict[str, dict] = {
     },
     "crashes": {
     },
+    "loader_failures": {},
     "vpn": {
     },
     "shell": {},

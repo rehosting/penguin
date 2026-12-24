@@ -106,6 +106,7 @@ patches:
   - ./patches/tests/pseudofile_ext_ops.yaml
   - ./patches/tests/signal_interception.yaml
   - ./patches/tests/crashes.yaml
+  - ./patches/tests/loader_failures.yaml
   - ./patches/tests/vfs_read.yaml
   - ./patches/tests/proctree.yaml
   - ./patches/tests/entropy.yaml

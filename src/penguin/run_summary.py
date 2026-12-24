@@ -37,6 +37,11 @@ Schema (``schema_version`` 4)
   while the reporter rewrote it at the end).
   The reporter is off in most runs, so ``[]`` must not be read as "nothing
   crashed" without first establishing that something was watching.
+- ``cannot_start`` (list|null): programs the guest ran that could not start
+  because a library or their loader is missing, from ``cannot_start.yaml``:
+  ``{program, missing, loader, needed_by, preload, exit_status, count,
+  firmware}``. ``[]`` if none was seen, ``null`` if the loader_failures plugin
+  didn't run or its file is unusable.
 - ``unmodeled_pseudofiles`` (int|null): number of distinct paths in
   ``pseudofiles_failures.yaml``; ``null`` if the tracker didn't run or its
   file is empty or unparseable.
@@ -228,6 +233,13 @@ def load_crash_records(result_dir: str):
         logger.warning(f"{path} is empty or not a crash report; crashes unknown")
         return None
     return data
+
+
+def _load_cannot_start(result_dir: str):
+    """Entries of cannot_start.yaml (loader_failures plugin), or None."""
+    data = _load_yaml(os.path.join(result_dir, "cannot_start.yaml"))
+    entries = data.get("cannot_start") if isinstance(data, dict) else None
+    return entries if isinstance(entries, list) else None
 
 
 _INIT_EXIT = re.compile(r"Attempted to kill init!?\s*exitcode=(0x[0-9a-fA-F]+)")
@@ -427,6 +439,7 @@ def build_run_summary(
         "scores": scores,
         "binds": _load_binds(result_dir),
         "crashes": load_crash_records(result_dir),
+        "cannot_start": _load_cannot_start(result_dir),
         "unmodeled_pseudofiles": _count(failures),
         "default_answers": _default_answers(result_dir),
         "devfs_failures": _count(_load_path_map(result_dir, "devfs_failures.yaml")),
