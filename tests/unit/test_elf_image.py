@@ -135,6 +135,7 @@ def test_stubs():
             call(io.BytesIO(library(count=None)))
 
 
-@pytest.mark.parametrize("flags,abi", [(0x5000400, "hard_float"), (0x5000200, "soft_float"), (0x5000000, "soft_float")])
+@pytest.mark.parametrize("flags,abi", [(0x5000400, "hard_float"), (0x5000200, "soft_float"), (0x5000000, "soft_float"),
+                                       (0x602, "soft_float")])  # before EABI, 0x400 has another meaning
 def test_arm_float_abi_without_sections(flags, abi):
     assert arch_filter(ELFFile(io.BytesIO(library(machine=40, flags=flags)))).abi == abi

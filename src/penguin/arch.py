@@ -110,6 +110,8 @@ def _elf_bits(header):
 
 
 EF_ARM_ABI_FLOAT_HARD = 0x400
+EF_ARM_EABIMASK = 0xff000000
+EF_ARM_EABI_VER5 = 0x05000000
 
 
 def _identify_arm_arch(elf):
@@ -118,8 +120,11 @@ def _identify_arm_arch(elf):
     """
     attrs = elf.get_section_by_name(".ARM.attributes")
     hf = (
-        # No section headers: go by the flag that linkers set in the ELF header
-        bool(elf.header["e_flags"] & EF_ARM_ABI_FLOAT_HARD)
+        # No section headers: go by the flag that linkers set in the ELF header.
+        # Only EABI version 5 has it. In older files, which have no attributes
+        # section either, the bit says that soft-float values are in VFP order.
+        elf.header["e_flags"] & (EF_ARM_EABIMASK | EF_ARM_ABI_FLOAT_HARD)
+        == (EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD)
         if attrs is None
         else any(
             (attr.tag, attr.value) == ("TAG_ABI_VFP_ARGS", 1)
