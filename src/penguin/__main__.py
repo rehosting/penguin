@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import click
+import json
 import logging
 import os
 import shutil
@@ -918,6 +919,88 @@ def validate(ctx, project_dir, config, effective, explain_key):
     click.echo(f"  kernel: {cfg['core'].get('kernel')}")
     plugin_names = sorted((cfg.get("plugins") or {}).keys())
     click.echo(f"  plugins: {', '.join(plugin_names) if plugin_names else '(none)'}")
+
+
+def _results_dirs(paths):
+    """Check that each path is a run's results folder; exit with a clear error if not."""
+    from penguin.run_compare import is_results_dir
+
+    for path in paths:
+        if not os.path.isdir(path):
+            raise click.ClickException(f"no results folder at {path}")
+        if not is_results_dir(path):
+            hint = ""
+            if os.path.isdir(os.path.join(path, "results")):
+                hint = " It looks like a project: add /results/latest."
+            raise click.ClickException(f"{path} doesn't hold the results of a run.{hint}")
+
+
+def _print_result(ctx, as_json, work):
+    """Print work()'s result. With as_json, nothing but the JSON: under a terminal
+    the container's stderr arrives on the same stream."""
+    from penguin.run_compare import to_text
+
+    if not as_json:
+        _startup_checks(ctx.obj['VERBOSE'])
+        click.echo(to_text(work()))
+        return
+    logging.disable(logging.CRITICAL)
+    try:
+        click.echo(json.dumps(work(), indent=1))
+    finally:
+        logging.disable(logging.NOTSET)
+
+
+@cli.command()
+@click.argument("before", type=str)
+@click.argument("after", type=str)
+@click.option("-b", "--before", "more_before", multiple=True, metavar="DIR",
+              help="Another run of the same config as BEFORE (repeatable).")
+@click.option("-a", "--after", "more_after", multiple=True, metavar="DIR",
+              help="Another run of the same config as AFTER (repeatable).")
+@click.option("--json", "as_json", is_flag=True, help="Print the full result as JSON.")
+@verbose_option
+@click.pass_context
+def compare(ctx, before, after, more_before, more_after, as_json):
+    """
+    Show what changed between two runs.
+
+    BEFORE and AFTER are results folders, such as projects/fw/results/0. Lists
+    the config changes, and the services, programs, crashes and missing files
+    that came or went.
+
+    Two runs of one config can differ by chance. Give repeats with --before and
+    --after, and only what is in every run of one side and in none of the other
+    is listed:
+
+    \b
+        penguin compare results/0 results/3 -b results/1 -b results/2 -a results/4
+    """
+    from penguin.run_compare import compare_runs
+
+    before, after = [before, *more_before], [after, *more_after]
+    _results_dirs(before + after)
+    _print_result(ctx, as_json, lambda: compare_runs(before, after))
+
+
+@cli.command()
+@click.argument("results", type=str)
+@click.option("--limit", type=click.IntRange(min=1), default=8, show_default=True, help="Most leads to list.")
+@click.option("--json", "as_json", is_flag=True, help="Print the result as JSON.")
+@verbose_option
+@click.pass_context
+def triage(ctx, results, limit, as_json):
+    """
+    List what most likely blocks the firmware in one run.
+
+    RESULTS is a results folder, such as projects/fw/results/latest. Each lead
+    says where in that folder the evidence is. Files the run didn't leave are
+    named, so "no leads found" doesn't hide that nobody looked.
+    """
+    from penguin.run_compare import next_steps
+
+    _results_dirs([results])
+    _print_result(ctx, as_json, lambda: next_steps(results, limit))
 
 
 @cli.command()

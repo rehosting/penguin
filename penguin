@@ -593,6 +593,24 @@ penguin_run() {
             local host_path=$(dirname "$abspath")
             local guest_path="/host_$(basename "$host_path")"
 
+            # One mount per host directory, and two host directories with the
+            # same name (a/results, b/results) need two places in the container.
+            local n=2 state=free map
+            while :; do
+                state=free
+                for map in ${maps[@]+"${maps[@]}"}; do
+                    if [[ "$map" == "$host_path:$guest_path" ]]; then
+                        state=mounted
+                    elif [[ "${map#*:}" == "$guest_path" ]]; then
+                        state=taken
+                    fi
+                done
+                [[ $state == taken ]] || break
+                guest_path="/host_$(basename "$host_path")_$n"
+                n=$((n + 1))
+            done
+            [[ $state == mounted ]] && continue
+
             maps+=("$host_path:$guest_path")
         fi
     done
@@ -1307,13 +1325,16 @@ penguin_run() {
     # path below; output-file ownership is handled by -u like any other run.
     d=""
     if $dev; then
-        echo "Running in Python development mode (--dev): overlaying live source via PYTHONPATH (edits apply without a rebuild)."
-        echo "  source root: $dev_root"
-        echo "  live (edit -> just re-run): src/ (incl. resources/), pengutils/, pyplugins/"
-        echo "  NOT live: guest-side artifacts baked into the image. For /igloo_static contents"
-        echo "    (kernels, igloo_driver, busybox/console/guesthopper/vpnguin/libnvram) overlay a"
-        echo "    built fragment with --dev-static <dist> -- no rebuild. The qemu fork still needs"
-        echo "    ./penguin --build --override-input <input> path:/abs/checkout."
+        # On stderr: `--json` output on stdout stays parseable.
+        {
+            echo "Running in Python development mode (--dev): overlaying live source via PYTHONPATH (edits apply without a rebuild)."
+            echo "  source root: $dev_root"
+            echo "  live (edit -> just re-run): src/ (incl. resources/), pengutils/, pyplugins/"
+            echo "  NOT live: guest-side artifacts baked into the image. For /igloo_static contents"
+            echo "    (kernels, igloo_driver, busybox/console/guesthopper/vpnguin/libnvram) overlay a"
+            echo "    built fragment with --dev-static <dist> -- no rebuild. The qemu fork still needs"
+            echo "    ./penguin --build --override-input <input> path:/abs/checkout."
+        } >&2
 
         # penguin opens penguin/version.txt at import; it is build-generated and
         # absent from the worktree, so mount a placeholder over the mounted /pkg.
