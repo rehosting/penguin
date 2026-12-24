@@ -11,6 +11,7 @@ Covers the host side of busybox shell coverage:
 * ``apis/static_fs.py``: a relative ``host_path`` resolves against the project
   directory, so the trace can show lines of scripts added that way.
 """
+import importlib.util
 import io
 import os
 import subprocess
@@ -228,8 +229,13 @@ def test_scoped_preinit_has_marker_in_its_own_environment(tmp_path, monkeypatch)
 
 # --- static_fs: relative host_path ----------------------------------------- #
 
+@pytest.fixture
+def ratarmount(missing_package):
+    if importlib.util.find_spec("ratarmountcore") is None:
+        missing_package("ratarmountcore")
+
+
 def _static_fs(tmp_path, static_files, proj_dir):
-    pytest.importorskip("ratarmountcore")
     tar_path = tmp_path / "fs.tar.gz"
     with tarfile.open(tar_path, "w:gz") as tf:
         data = b"in the archive\n"
@@ -243,7 +249,7 @@ def _static_fs(tmp_path, static_files, proj_dir):
     }).plugin
 
 
-def test_static_fs_relative_host_path_is_relative_to_project(tmp_path, monkeypatch):
+def test_static_fs_relative_host_path_is_relative_to_project(tmp_path, monkeypatch, ratarmount):
     proj = tmp_path / "proj"
     (proj / "scripts").mkdir(parents=True)
     (proj / "scripts" / "run.sh").write_bytes(b"#!/bin/sh\nexit 0\n")
@@ -257,7 +263,7 @@ def test_static_fs_relative_host_path_is_relative_to_project(tmp_path, monkeypat
     assert sfs.read("/run.sh", 4, 2) == b"/bin"
 
 
-def test_static_fs_absolute_host_path_unchanged(tmp_path):
+def test_static_fs_absolute_host_path_unchanged(tmp_path, ratarmount):
     host = tmp_path / "abs.sh"
     host.write_bytes(b"abs\n")
     sfs = _static_fs(tmp_path, {"/abs.sh": {"type": "host_file",

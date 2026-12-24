@@ -11,13 +11,15 @@ The flake runs this suite (``checks.<system>.unit-tests``) in ``testPythonEnv``,
 which is the image's ``pythonEnv`` dependency set plus pytest. So importing each
 module here exercises the same third-party packages the image ships, and a
 plugin whose imports cannot be satisfied fails this test instead of failing at
-the first run that enables it.
+the first run that enables it. Elsewhere, a package that is not installed skips
+the test and is named, so that any failure here is a real one.
 
 Modules are imported with :func:`penguin.testing.load_module`: the real
 ``plugins`` manager is replaced by the null backend, and ``hyper.consts`` is
 built against the real ``igloo.ko`` ISF, so module-level code that needs those
 runs as it would in a live run.
 """
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -45,6 +47,12 @@ OTHER_IMAGE_DEPS = {
     "docgen/doc_generator.py": "sphinx",
 }
 
+# Modules that catch the ImportError of this package, then fail at import all
+# the same, on a name they expected from it.
+FAIL_LATER_WITHOUT = {
+    "apis/unwind.py": "capstone",
+}
+
 MODULES = sorted(
     p.relative_to(PYPLUGINS).as_posix()
     for p in PYPLUGINS.rglob("*.py")
@@ -57,7 +65,8 @@ def test_found_plugin_modules():
     assert len(MODULES) > 50, MODULES
 
 
-@pytest.mark.parametrize("rel", sorted(SCRIPTING_PLUGINS) + sorted(OTHER_IMAGE_DEPS))
+@pytest.mark.parametrize("rel", sorted(SCRIPTING_PLUGINS) + sorted(OTHER_IMAGE_DEPS)
+                         + sorted(FAIL_LATER_WITHOUT))
 def test_exemptions_still_exist(rel):
     # An exemption for a file that is gone would hide nothing but should not linger.
     assert (PYPLUGINS / rel).is_file(), f"stale exemption: {rel}"
@@ -88,15 +97,23 @@ def isolated_imports():
 
 
 @pytest.mark.parametrize("rel", MODULES)
-def test_pyplugin_module_imports(rel, real_kffi, isolated_imports):
+def test_pyplugin_module_imports(rel, real_kffi, isolated_imports, missing_package):
     if rel in SCRIPTING_PLUGINS:
         pytest.skip("scripting plugin: needs its configured args injected")
     path = PYPLUGINS / rel
     expected_missing = OTHER_IMAGE_DEPS.get(rel)
+    needed = FAIL_LATER_WITHOUT.get(rel)
+    if needed and importlib.util.find_spec(needed) is None:
+        missing_package(needed)
     try:
         load_module(str(path), pyplugins_dir=str(PYPLUGINS),
                     doubles={"kffi": real_kffi})
     except ModuleNotFoundError as e:
-        if expected_missing and (e.name or "").split(".")[0] == expected_missing:
+        package = (e.name or "").split(".")[0]
+        if expected_missing and package == expected_missing:
             pytest.skip(f"{expected_missing} ships in another image")
-        raise
+        # Ours, or a submodule missing from an installed package: a broken import.
+        if not package or (PYPLUGINS / package).exists() or (PYPLUGINS / f"{package}.py").exists() \
+                or importlib.util.find_spec(package) is not None:
+            raise
+        missing_package(package)

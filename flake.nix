@@ -831,7 +831,17 @@
               test -f "$PENGUIN_TEST_IGLOO_KO_ISF" \
                 || { echo "ISF missing: $PENGUIN_TEST_IGLOO_KO_ISF" >&2; exit 1; }
               mkdir -p "$out"
-              python3 -m pytest tests/unit pengutils -q \
+              # This environment has every Python package the image has, so a
+              # test may not skip because one is missing.
+              export PENGUIN_TEST_IMAGE_DEPS=1
+              # The image's own QEMU: test_log_ring.py checks what it exports
+              # (with nm), test_snapshots.py runs its qemu-img. test_fetch_web.py runs wget.
+              qemu=${penguin-qemu.packages.${system}.penguin-qemu}
+              export PENGUIN_QEMU_LIB="$qemu/lib/libqemu-system-armel.so"
+              test -f "$PENGUIN_QEMU_LIB" || { echo "missing: $PENGUIN_QEMU_LIB" >&2; exit 1; }
+              PATH="$PATH:$qemu/bin:${pkgs.wget}/bin:${pkgs.binutils-unwrapped}/bin"
+              # -rs: print why each skipped test did not run
+              python3 -m pytest tests/unit pengutils -q -rs \
                 --junitxml="$out/unit-test-results.xml"
             '';
         }
