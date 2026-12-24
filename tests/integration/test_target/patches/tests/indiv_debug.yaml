@@ -29,5 +29,17 @@ static_files:
 
       /trace_me &
 
+      # The run can end right after the last test. gdbserver is started by the
+      # host, through guest_cmd, so wait until it listens (0x04D2 is 1234).
+      i=0
+      until /igloo/utils/busybox grep -q ':04D2 00000000:0000 0A' /proc/net/tcp; do
+        i=$((i + 1))
+        if [ $i -gt 60 ]; then
+          echo "gdbserver does not listen on port 1234 after 60 s"
+          exit 1
+        fi
+        /igloo/utils/busybox sleep 1
+      done
+
       echo "/tests/indiv_debug.sh PASS"
       exit 0
