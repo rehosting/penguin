@@ -39,6 +39,9 @@ a different output directory with the `--output` flag.
 penguin init your_fw.rootfs.tar.gz --output projects/your_fw
 ```
 
+If you run `fw2tar --kernel`, the project also keeps the kernel and device trees of the
+firmware, for analyses to read. See [docs/vendor_kernel.md](docs/vendor_kernel.md).
+
 Once you have created an initial configuration you can view and edit it if necessary.
 
 ### Run rehosting specified by configuration
