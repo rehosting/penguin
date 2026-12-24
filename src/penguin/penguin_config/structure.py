@@ -172,16 +172,15 @@ class Snapshot(PartialModelMixin, BaseModel):
     model_config = ConfigDict(title="Snapshot configuration", extra="forbid")
 
     backend: Annotated[
-        Literal["internal", "file"],
+        Literal["internal"],
         Field(
             "internal",
             title="Snapshot backend",
             description=(
                 "'internal' stores the snapshot inside the qcow2 overlay "
-                "(savevm/loadvm). 'file' (not yet implemented) writes a "
-                "standalone migration file bundle."
+                "(savevm/loadvm). It is the only backend."
             ),
-            examples=["internal", "file"],
+            examples=["internal"],
         ),
     ]
     tag: Annotated[

@@ -1330,6 +1330,11 @@ class Syscalls(Plugin):
         Callable
             Decorator function.
         """
+        if name_or_pattern == "all":
+            raise ValueError(
+                'syscall("all") is not supported: use "on_all_sys_enter" or '
+                '"on_all_sys_return" to hook every syscall')
+
         def decorator(func):
             # Parse pattern if provided in the hsyscall format
             syscall_name = ""
@@ -1381,15 +1386,6 @@ class Syscalls(Plugin):
                 else:
                     # If it doesn't start with on_, treat it as a syscall name
                     syscall_name = name_or_pattern
-            else:
-                # Use the provided values for name, on_enter, on_return
-                syscall_name = name_or_pattern if name_or_pattern else ""
-                if syscall_name == "all":
-                    on_all = True
-                    syscall_name = ""
-                elif syscall_name == "unknown":
-                    on_unknown = True
-                    syscall_name = ""
 
             # Ensure at least one of hook_on_enter or hook_on_return is True
             if not (hook_on_enter or hook_on_return):
