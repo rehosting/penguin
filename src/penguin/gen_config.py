@@ -12,6 +12,7 @@ config creation via CLI or programmatically.
 import click
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,7 @@ from .defaults import (
     default_plugin_path,
     default_version as DEFAULT_VERSION,
 )
+from .arch_choice import MARK, arch_alternative
 from .init_plugin import InitContext
 from .init_runner import (
     InitPluginRunner,
@@ -204,6 +206,7 @@ class ConfigBuilder:
             # a setting the user can change there).
             dump_config(config, os.path.join(output_dir, "config.yaml"),
                         omit_defaults=overridden_defaults(patches))
+            comment_arch_choice(output_dir)
 
         finally:
             # Always clean up extracted filesystem
@@ -262,6 +265,20 @@ class ConfigBuilder:
             "init_plugins": init_plugins or {},
             "nvram": {},
         }
+
+
+def comment_arch_choice(proj_dir: str | Path) -> None:
+    """If init could have chosen another arch too, name it in a comment above
+    ``arch:`` in the config.yaml it just wrote."""
+    path = Path(proj_dir, "config.yaml")
+    text = path.read_text()
+    m = re.search(r"^  arch: (\S+)$", text, re.MULTILINE)
+    alternative = arch_alternative(Path(proj_dir, "static"), m.group(1)) if m else None
+    if alternative:
+        other, reason = alternative
+        comment = (f"  # {MARK}: {m.group(1)} and {other} are both possible: {reason}.\n"
+                   f"  # To switch, change the next line to `arch: {other}`.\n")
+        path.write_text(text[:m.start()] + comment + text[m.start():])
 
 
 def overridden_defaults(patches: dict) -> list:

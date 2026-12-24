@@ -8,13 +8,16 @@ binary of a different ISA must not select the whole guest architecture.
 Fixtures are synthetic: header-only ELF files (no sections, no code).
 """
 
+import io
 import struct
 import tarfile
 from pathlib import Path
 
 import pytest
 import yaml
+from elftools.elf.elffile import ELFFile
 
+from penguin.arch import arch_filter
 from penguin.init_plugin import InitContext
 from penguin.init_runner import InitPluginRunner
 from pyplugins.init.arch_id import ArchId, arch_family, select_arch
@@ -105,6 +108,40 @@ def test_64bit_preferred_within_family():
     assert select_arch({"armel": 100}, {"aarch64": 1}).arch == "aarch64"
     assert select_arch({"ppc": 100}, {"ppc64": 1}).arch == "ppc64"
     assert select_arch({"mipseb": 100}, {"mips64eb_octeon": 1}).arch == "mips64eb_octeon"
+
+
+def test_aarch64_modules_alone_do_not_select_aarch64():
+    # #617: a 64-bit vendor kernel with an all-32-bit userland.
+    sel = select_arch({"armel": 100}, {"aarch64": 30}, module_counts64={"aarch64": 30})
+    assert sel.arch == "armel"
+    assert sel.family == "arm"
+    assert "kernel modules" in sel.warnings[0]
+    # Modules outnumbering the userland makes no difference.
+    assert select_arch({"armel": 10}, {"aarch64": 90}, module_counts64={"aarch64": 90}).arch == "armel"
+
+
+def test_any_aarch64_userland_binary_selects_aarch64():
+    sel = select_arch({"armel": 100}, {"aarch64": 31}, module_counts64={"aarch64": 30})
+    assert sel.arch == "aarch64"
+    assert not sel.ambiguous
+
+
+def test_aarch64_modules_with_no_32bit_userland_select_aarch64():
+    assert select_arch({}, {"aarch64": 5}, module_counts64={"aarch64": 5}).arch == "aarch64"
+
+
+def test_armv8_32bit_userland_keeps_aarch64():
+    sel = select_arch({"armel": 100}, {"aarch64": 30},
+                      module_counts64={"aarch64": 30}, armv8_32bit=2)
+    assert sel.arch == "aarch64"
+    assert "ARMv8" in sel.warnings[0]
+
+
+def test_mips64_modules_still_select_mips64():
+    # The exception is ARM-only: the module may be what shows the CPU is Octeon.
+    sel = select_arch({"mipseb": 100}, {"mips64eb_octeon": 3},
+                      module_counts64={"mips64eb_octeon": 3})
+    assert sel.arch == "mips64eb_octeon"
 
 
 def test_any_octeon_elf_upgrades_generic_mips64():
@@ -231,3 +268,96 @@ def test_rootfs_absolute_shell_symlink_is_rerooted(tmp_path):
     # Same family: aarch64 wins and nothing is ambiguous.
     assert arch == "aarch64"
     assert report["ambiguous"] is False
+
+
+def arm_elf(cpu_arch, more_attrs=()):
+    """A 32-bit ARM ELF whose .ARM.attributes section says Tag_CPU_arch."""
+    attrs = bytes([6, cpu_arch, *more_attrs])                     # Tag_CPU_arch
+    file_attrs = b"\x01" + struct.pack("<I", 5 + len(attrs)) + attrs   # Tag_File
+    vendor = b"aeabi\0" + file_attrs
+    section = b"A" + struct.pack("<I", 4 + len(vendor)) + vendor
+    names = b"\0.ARM.attributes\0.shstrtab\0"
+    sections_at = 52 + len(section) + len(names)
+    header = bytearray(elf_header(EM_ARM))
+    struct.pack_into("<I", header, 32, sections_at)               # e_shoff
+    struct.pack_into("<HHH", header, 46, 40, 3, 2)                # shentsize, shnum, shstrndx
+
+    def shdr(name, kind, offset, size):
+        return struct.pack("<10I", name, kind, 0, 0, offset, size, 0, 0, 1, 0)
+
+    return (bytes(header) + section + names + shdr(0, 0, 0, 0)
+            + shdr(1, 0x70000003, 52, len(section))
+            + shdr(names.index(b".shstrtab"), 3, 52 + len(section), len(names)))
+
+
+@pytest.mark.parametrize("cpu_arch, expected", [(10, "armel"), (14, "aarch64")])
+def test_plugin_32bit_arm_userland_with_aarch64_modules(tmp_path, cpu_arch, expected):
+    files = {"bin/busybox": arm_elf(cpu_arch), **many("sbin/tool", 3, ARM32)}
+    files.update({f"lib/modules/5.4.1/m{i}.ko": AARCH64 for i in range(9)})
+    arch, report, _ = run_arch_id(tmp_path, files)
+    assert arch == expected
+    assert report["counts_64bit"] == {"aarch64": 9}
+    assert report["ambiguous"]
+
+
+def test_plugin_one_aarch64_library_still_selects_aarch64(tmp_path):
+    files = {**many("bin/tool", 5, ARM32), "lib/modules/5.4.1/m.ko": AARCH64,
+             "lib64/libc.so.6": AARCH64}
+    arch, _, _ = run_arch_id(tmp_path, files)
+    assert arch == "aarch64"
+
+
+# ---------------------------------------------- when armel and aarch64 both fit
+
+MODULES = many("lib/modules/5.4.1/m", 3, AARCH64)
+MODULES = {f"{k}.ko": v for k, v in MODULES.items()}
+
+
+@pytest.mark.parametrize("armv8, shell, user64, expected", [
+    (0, "armel", 0, ("armel", "aarch64")),
+    (2, "armel", 0, ("aarch64", "armel")),
+    (0, "armel", 1, ("aarch64", "armel")),     # a stray 64-bit program
+    (0, "aarch64", 1, ("aarch64", None)),
+    (0, "armel", 100, ("aarch64", None)),      # mostly 64-bit
+])
+def test_alternative(armv8, shell, user64, expected):
+    sel = select_arch({"armel": 50}, {"aarch64": 3 + user64}, shell_arch=shell,
+                      module_counts64={"aarch64": 3}, armv8_32bit=armv8)
+    assert (sel.arch, sel.alternative) == expected
+    assert sel.ambiguous == bool(sel.alternative) == bool(sel.reason)
+
+
+def test_no_alternative_for_plain_firmware():
+    for counts in (({"armel": 50}, {}), ({}, {"aarch64": 50}), ({"mipseb": 50}, {"mips64eb": 3})):
+        sel = select_arch(*counts, shell_arch="armel" if "armel" in counts[0] else None)
+        assert sel.alternative is None
+        assert "alternative" not in sel.report()
+
+
+@pytest.mark.parametrize("path", ["init", "opt/vendor/bin/daemon", "usr/libexec/helper"])
+def test_plugin_aarch64_program_outside_the_usual_directories(tmp_path, path):
+    # An armel guest could not run it.
+    files = {**many("bin/tool", 5, ARM32), **MODULES, path: AARCH64}
+    arch, report, _ = run_arch_id(tmp_path, files, symlinks={"bin/sh": "tool0"})
+    assert arch == "aarch64"
+    assert f"(1: /{path})" in report["reason"]
+
+
+def test_plugin_armv8_32bit_program_outside_the_usual_directories(tmp_path):
+    files = {**many("bin/tool", 5, ARM32), **MODULES, "opt/daemon": arm_elf(14)}
+    arch, report, _ = run_arch_id(tmp_path, files)
+    assert (arch, report["alternative"]) == ("aarch64", "armel")
+
+
+def test_plugin_vendor_kernel_files_are_not_programs(tmp_path):
+    files = {**many("bin/tool", 5, ARM32), **MODULES,
+             "lib/modules/5.4.1/vdso/vdso.so": AARCH64,
+             "lib/firmware/dsp.elf": AARCH64, "boot/vmlinux-5.4.1": AARCH64}
+    arch, report, _ = run_arch_id(tmp_path, files)
+    assert (arch, report["alternative"]) == ("armel", "aarch64")
+
+
+def test_arm_attributes_after_an_unknown_tag_are_optional():
+    # pyelftools raises on a tag it doesn't know; what came before still counts.
+    info = arch_filter(ELFFile(io.BytesIO(arm_elf(10, [28, 1, 99, 3]))))   # Tag_ABI_VFP_args
+    assert (info.arch, info.abi, info.arm_cpu_arch) == ("armel", "hard_float", 10)

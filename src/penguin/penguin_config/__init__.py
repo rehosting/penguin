@@ -655,6 +655,7 @@ def _warn_stale_arch(proj_dir, path, arch):
     needs `penguin refresh`.
     """
     from penguin import arch_registry
+    from penguin.arch_choice import arch_alternative
     archid = Path(proj_dir, "static", "ArchId.yaml")
     try:
         with open(archid) as f:
@@ -666,6 +667,9 @@ def _warn_stale_arch(proj_dir, path, arch):
     analyzed = arch_registry.normalize_arch(analyzed)
     if analyzed == arch:
         return
+    alternative = arch_alternative(archid.parent, analyzed)
+    if alternative and alternative[0] == arch:
+        return  # generated files are the same for both, see arch_choice
     key = (os.path.abspath(archid), "core.arch", arch, analyzed)
     if key in _warned_overrides:
         return

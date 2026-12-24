@@ -38,6 +38,9 @@ class ArchInfo:
     # All other fields are only used on MIPS
     endianness: Optional[str] = None
     description: Optional[str] = None
+    # Only used on 32-bit ARM: Tag_CPU_arch from .ARM.attributes, the oldest
+    # ISA version the file runs on (10 is ARMv7, 14 and up is ARMv8).
+    arm_cpu_arch: Optional[int] = None
 
     def __str__(self):
         def print_field(field):
@@ -113,21 +116,22 @@ def _identify_arm_arch(elf):
     """
     Check for hard/soft float
     """
-    attrs = elf.get_section_by_name(".ARM.attributes")
-    hf = (
-        False
-        if attrs is None
-        else any(
-            (attr.tag, attr.value) == ("TAG_ABI_VFP_ARGS", 1)
-            for attrs in attrs.iter_subsections()
-            for attrs in attrs.iter_subsubsections()
-            for attr in attrs.iter_attributes()
-        )
-    )
+    section = elf.get_section_by_name(".ARM.attributes")
+    attrs = []
+    try:
+        for subsection in section.iter_subsections() if section else ():
+            for subsubsection in subsection.iter_subsubsections():
+                for attr in subsubsection.iter_attributes():
+                    attrs.append((attr.tag, attr.value))
+    except Exception as e:
+        # e.g. a tag pyelftools doesn't know: use the attributes before it
+        logger.debug(f"Stopped reading ARM attributes: {e}")
+    hf = ("TAG_ABI_VFP_ARGS", 1) in attrs
     return ArchInfo(
         arch="armel",
         abi="hard_float" if hf else "soft_float",
         bits=_elf_bits(elf.header),
+        arm_cpu_arch=max((v for tag, v in attrs if tag == "TAG_CPU_ARCH"), default=None),
     )
 
 

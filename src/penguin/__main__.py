@@ -17,6 +17,7 @@ import art
 
 from penguin import VERSION, getColoredLogger, yaml
 
+from .arch_choice import warn_if_arch_looks_wrong
 from .common import get_inits_from_proj
 from .gen_config import fakeroot_gen_config, fakeroot_refresh
 from .manager import GRACEFUL_STOP, PandaRunner, calculate_score, stop_exit_code
@@ -175,6 +176,7 @@ def run_from_config(proj_dir, config_path, output_dir, timeout=None, verbose=Fal
     except RuntimeError as e:
         logger.error(f"Failed to calculate scores: {e}")
         return end_reason
+    warn_if_arch_looks_wrong(proj_dir, output_dir, config["core"]["arch"])
     with open(os.path.join(output_dir, "scores.txt"), "w") as f:
         f.write("score_type,score\n")
         for k, v in best_scores.items():
