@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -193,6 +194,17 @@ def scan_kernel_console(arch, kernel, allow_file, previous_results, warn_report_
     return result
 
 
+def failed_guest_scripts(previous_results):
+    """The /tests/ scripts that run_tests.sh reported as failed on this run's
+    console. A script's exit status has no verifier condition of its own, so
+    without this a failure only counts if a condition happens to see it."""
+    latest = latest_results()
+    if latest is None or latest == previous_results or not (latest / "console.log").exists():
+        return []
+    text = (latest / "console.log").read_text(errors="replace")
+    return sorted(set(re.findall(r"/tests/([\w.+-]+) FAIL\b", text)))
+
+
 def assert_docs_built():
     """Validate a --docs-only run.
 
@@ -374,6 +386,10 @@ def run_test(kernel, arch, image, test_file=None, docs_only=False, execution_mod
         assert_penguin_run_succeeded()
     except AssertionError as e:
         problems.append(str(e))
+    failed = failed_guest_scripts(previous_results)
+    if failed:
+        problems.append(f"Test scripts exited with an error in the guest: {', '.join(failed)}; "
+                        "see results/latest/shared/tests/<script>/stderr")
     if scan and scan["summary"]["unallowed"]:
         problems.append(
             f"Kernel console has {scan['summary']['unallowed']} crash/warning report(s) "

@@ -111,7 +111,19 @@ class Verifier(Plugin):
             return False
 
     def test_file_not_contains(self, name, test_case):
-        return not self.test_file_contains(name, test_case)
+        """None of the strings are in the file. The file must exist: without it,
+        nothing shows that whatever writes it ran at all."""
+        f = join(self.outdir, test_case["file"])
+        if not exists(f):
+            self.logger.error(f"Test {name}: file not found at {f}")
+            return False
+        strings = test_case.get("strings") or [s for s in [test_case.get("string")] if s]
+        if not strings:
+            self.logger.error(f"Test {name}: No strings to test for")
+            return False
+        with open(f, "r", encoding="latin-1") as f:
+            f_text = f.read()
+        return not any(s in f_text for s in strings)
 
     def test_csv_contains(self, name, test_case):
         f = join(self.outdir, test_case["file"])

@@ -56,6 +56,18 @@ test = [
     # dwarffi backs the kernel-pointer types the hyperfile models import via
     # wrappers.ptregs_wrap (matches the Dockerfile's dwarffi>=0.0.35 pin).
     "dwarffi>=0.0.35",
+    # imported by plugins
+    "capstone",
+    "cxxfilt",
+    "ipython",
+    "jc",
+    "junit-xml",
+    "keystone-engine",
+    "ratarmountcore[full]",
+    "requests",
+    "rich",
+    "sqlalchemy",
+    "ujson",
     "pytest",
 ]
 

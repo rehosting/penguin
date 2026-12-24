@@ -135,6 +135,32 @@ def test_mixed_known_and_unknown(tmp_path):
     assert cases == {"good": False, "bogus": True}
 
 
+# ------------------------------------------------------------ file_not_contains
+
+def _not_contains(tmp_path, **case):
+    cond = {"type": "file_not_contains", "file": "out.txt", **case}
+    return _load(tmp_path, conditions={"c": cond}).plugin.check_test_cases()[1]["c"]
+
+
+def test_not_contains_needs_the_file(tmp_path):
+    """A probe that never ran leaves no file, and no bad line in it either."""
+    assert _not_contains(tmp_path, string="bad") is False
+    _condition_file(tmp_path, "out.txt", "")
+    assert _not_contains(tmp_path, string="bad") is True
+
+
+def test_not_contains_fails_if_any_string_is_there(tmp_path):
+    _condition_file(tmp_path, "out.txt", "one bad line\n")
+    assert _not_contains(tmp_path, string="bad") is False
+    assert _not_contains(tmp_path, strings=["bad", "worse"]) is False
+    assert _not_contains(tmp_path, strings=["worse", "worst"]) is True
+
+
+def test_not_contains_without_strings_checks_nothing_and_fails(tmp_path):
+    _condition_file(tmp_path, "out.txt", "text\n")
+    assert _not_contains(tmp_path) is False
+
+
 # ------------------------------------------- evaluated after every other uninit
 
 def _writer_and_verifier(tmp_path):

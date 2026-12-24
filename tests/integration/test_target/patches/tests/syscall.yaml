@@ -16,7 +16,7 @@ plugins:
         string: "send_syscall: syscall returned 42"
       syscall_guest+stdout:
         type: file_contains
-        file: shared/tests/syscall.sh/stderr
+        file: shared/tests/syscall.sh/stdout
         string: "Syscall test: passed"
       syscall_hypercall+ioctl_noret:
         type: file_not_contains
@@ -102,6 +102,5 @@ static_files:
       fi
       /igloo/utils/send_syscall getpid
       echo "Syscall test: passed"
-        exit 0
-      fi
-    mode: 755
+      exit 0
+    mode: 73

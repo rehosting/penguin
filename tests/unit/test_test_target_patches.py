@@ -218,8 +218,8 @@ def test_probe_checks_grnd_random_separately():
 # Listed explicitly so the debt is visible and so a NEWLY orphaned fixture
 # fails this test instead of joining them silently.
 #
-# All of these predate the check. Two are commented out in base_config.yaml
-# (syscall, uboot_env_cmp); the rest are simply unreferenced. Tracked as
+# All of these predate the check. uboot_env_cmp is commented out in
+# base_config.yaml; the rest are simply unreferenced. Tracked as
 # rehosting/penguin#940, which is also where the netbinds_announce history is.
 KNOWN_UNRUN = {
     # Open/close storm meant for a KASAN or slab-debug kernel and core.smp > 1,
@@ -228,9 +228,6 @@ KNOWN_UNRUN = {
     # Stress run of portal_mem_pressure.yaml (minutes per cell), run by hand
     # with test.py -t portal_stress.yaml.
     "portal_stress.yaml",
-    "proc_mtd_missing.yaml",
-    "syscall.yaml",
-    "sysctl_verify.yaml",
     "uboot_env_cmp.yaml",
 }
 
@@ -425,3 +422,39 @@ def test_test_py_rejects_a_fixture_that_does_not_exist(monkeypatch):
         mod.test, ["-a", "armel", "-k", "6.13", "-t", "netbinds-announce.yaml"])
     assert result.exit_code != 0
     assert "no such fixture" in result.output
+
+
+def _test_py(monkeypatch):
+    import importlib.util
+    monkeypatch.syspath_prepend(str(TARGET))
+    spec = importlib.util.spec_from_file_location("_test_target_py", TARGET / "test.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_a_guest_script_that_fails_is_a_failure_of_the_run(monkeypatch, tmp_path):
+    """run_tests.sh prints "/tests/x.sh FAIL" for a script that exits with an
+    error. About 20 scripts have no verifier condition on their own exit, so
+    test.py has to read that line itself."""
+    tt = _test_py(monkeypatch)
+    run = tmp_path / "3"
+    run.mkdir()
+    monkeypatch.setattr(tt, "latest_results", lambda: run)
+    assert tt.failed_guest_scripts(None) == []  # no console: other checks report that
+    (run / "console.log").write_text(
+        "Running test a.sh\n/tests/a.sh PASS\n"
+        "Running test b_2.py\n[ 12.3] eth0: link up/tests/b_2.py FAIL\n")
+    assert tt.failed_guest_scripts(None) == ["b_2.py"]
+    assert tt.failed_guest_scripts(run) == []  # an older run's results, not this one's
+
+    monkeypatch.setattr(tt, "assert_penguin_run_succeeded", lambda: None)  # every condition passed
+    monkeypatch.setattr(tt, "penguin_run", lambda *a, **kw: (True, None))
+    monkeypatch.setattr(tt, "create_tar_gz_with_binaries", lambda *a: None)
+    monkeypatch.setattr(tt.subprocess, "run", lambda *a, **kw: type("R", (), {"stdout": b""}))
+    monkeypatch.setattr(tt, "TEST_DIR", tmp_path)
+    (tmp_path / "base_config.yaml").write_text(BASE_CONFIG.read_text())
+    seen = iter([None])  # the results directory before the run, then this run's
+    monkeypatch.setattr(tt, "latest_results", lambda: next(seen, run))
+    with pytest.raises(AssertionError, match="b_2.py"):
+        tt.run_test("6.13", "armel", "img", scan_console=False, wedge_quiet=0, stall_quiet=0)

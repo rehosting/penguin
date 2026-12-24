@@ -30,6 +30,20 @@ def igloo_ko_isf():
     return path
 
 
+@pytest.fixture
+def missing_package():
+    """Call with the name of a Python package that could not be imported.
+
+    Skips the test on a development machine without it. CI runs in the image's
+    own Python environment (flake.nix sets PENGUIN_TEST_IMAGE_DEPS), where a
+    missing package is a bug in the image, so there the test fails."""
+    def missing(name):
+        if os.environ.get("PENGUIN_TEST_IMAGE_DEPS"):
+            pytest.fail(f"{name} is not in the image's Python environment")
+        pytest.skip(f"{name} is not installed here (it is in the image; pip install -e 'src[test]')")
+    return missing
+
+
 # igloo_driver's portal/portal_abi.h enums, as an ISF fragment, for a pinned
 # driver that predates them. Penguin reads these values from the driver's ISF
 # at load (hyper.consts); the copies here are test data only, so host tests of
