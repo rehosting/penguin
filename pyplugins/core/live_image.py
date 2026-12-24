@@ -37,6 +37,7 @@ Classes
 
 from penguin import Plugin, plugins, yaml
 from penguin.penguin_config.structure import normalize_hex_string
+from penguin.common import describe_error, record_end
 from penguin.plugin_manager import resolve_bound_method_from_class
 from penguin.defaults import static_dir as STATIC_DIR
 from penguin.utils import get_arch_subdir
@@ -1050,6 +1051,9 @@ class LiveImage(Plugin):
         self.logger.error("LiveImage guest error reported via hypercall.")
         self.logger.error(
             f"Error reported at line {line_num} in guest script.")
+        # The firmware's init never runs.
+        record_end(self.get_arg("outdir"), "setup_error",
+                   f"the guest filesystem setup failed at line {line_num} of gen_live_image.sh")
         # Print gen_live_image.sh script bytes
         script_bytes = self._get_gen_live_image_script_bytes()
         output = "gen_live_image.sh contents:\n"
@@ -1081,9 +1085,9 @@ class LiveImage(Plugin):
                 # The guest cannot boot without this script. Left to run, it
                 # would panic with "Attempted to kill init!", far from the cause.
                 where = f" at {self._staging_entry}" if self._staging_entry else ""
-                self.logger.error(
-                    f"Could not build the guest filesystem{where}: "
-                    f"{type(e).__name__}: {e}. Halting system.")
+                error = f"Could not build the guest filesystem{where}: {describe_error(e)}"
+                self.logger.error(f"{error}. Halting system.")
+                record_end(self.get_arg("outdir"), "setup_error", error)
                 self.panda.end_analysis()
                 raise
             self._gen_live_image_script_bytes = script_content.encode()

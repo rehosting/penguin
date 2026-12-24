@@ -16,6 +16,7 @@ import subprocess
 import zipfile
 from pathlib import Path
 from penguin import Plugin, VERSION
+from penguin.common import record_end
 from sphinx.cmd import build as sphinx_build
 
 
@@ -64,6 +65,8 @@ class SphinxGenerator(Plugin):
         zip_path = self._zip_html()
         self.logger.info(f"Zipped documentation at: {zip_path}")
 
+        # Done without booting a guest: say so, or the run counts as failed.
+        record_end(self.outdir, "plugin_request")
         os._exit(0)
 
     # -------------------------------------------------------------------------
@@ -104,19 +107,18 @@ class SphinxGenerator(Plugin):
         if dst_docs.exists():
             shutil.rmtree(dst_docs)
         shutil.copytree(self.docs_dir, dst_docs)
+        # /docs is in the Nix store, so the copied directory is read-only.
+        dst_docs.chmod(0o755)
 
         # Generate the plugin-arguments reference from plugins' declared Args.
         # Done here, inside a live run, so introspection imports bind the real
         # `plugins` manager + panda (kernel-FFI enums etc. resolve) and coverage
         # is complete. The page is then picked up by the Markdown glob in index.
-        try:
-            from penguin import plugins as live_manager
-            from penguin.penguin_config.gen_docs import gen_all_plugin_args_docs
-            md = gen_all_plugin_args_docs(manager=live_manager, panda=self.panda)
-            (dst_docs / "plugin_args.md").write_text(md)
-            self.logger.info("✅ Generated docs/plugin_args.md from declared plugin Args")
-        except Exception as e:
-            self.logger.warning(f"⚠️ Could not generate plugin_args.md: {e}")
+        from penguin import plugins as live_manager
+        from penguin.penguin_config.gen_docs import gen_all_plugin_args_docs
+        md = gen_all_plugin_args_docs(manager=live_manager, panda=self.panda)
+        (dst_docs / "plugin_args.md").write_text(md)
+        self.logger.info("✅ Generated docs/plugin_args.md from declared plugin Args")
 
         for name, path in self.module_specs.items():
             dst = self.source_dir / name
@@ -206,6 +208,15 @@ autodoc_docstring_signature = True
 autodoc_typehints = "description"
 
 
+# pdflatex exits 1 on any LaTeX error, which fails the docs build.
+latex_elements = {{
+    # LaTeX allows 6 nested lists. Class, method, field list and entry are
+    # levels too, so a list in a docstring can need more.
+    "maxlistdepth": "10",
+    # Characters that LaTeX has no definition for.
+    "preamble": r"\\DeclareUnicodeCharacter{{2194}}{{\\ensuremath{{\\leftrightarrow}}}}",
+}}
+
 master_doc = "index"
 language = "en"
 
@@ -294,39 +305,29 @@ def setup(app):
     # -------------------------------------------------------------------------
     # Step 5: Build HTML output
     # -------------------------------------------------------------------------
+    def _sphinx_build(self, builder, out_dir):
+        status = sphinx_build.main(["-b", builder, str(self.source_dir), str(out_dir)])
+        if status:
+            raise RuntimeError(f"sphinx-build -b {builder} failed with status {status}")
+
     def _build_html(self):
         self.logger.info("Building Sphinx documentation...")
-        sphinx_build.main([
-            "-b", "html",
-            str(self.source_dir),
-            str(self.html_dir),
-        ])
+        self._sphinx_build("html", self.html_dir)
         self.logger.info(f"Sphinx documentation built successfully at: {self.html_dir}")
 
     def _build_pdf(self):
         self.logger.info("Building Sphinx PDF documentation...")
 
         latex_dir = self.outdir / "sphinx" / "latex"
-        pdf_path = latex_dir / "PenguinDocumentation.pdf"
 
         # Step 1: Build LaTeX source files
-        sphinx_build.main([
-            "-b", "latex",
-            str(self.source_dir),
-            str(latex_dir),
-        ])
-
-        sphinx_build.main([
-            "-b", "latex",
-            str(self.source_dir),
-            str(latex_dir),
-        ])
+        self._sphinx_build("latex", latex_dir)
+        self._sphinx_build("latex", latex_dir)
 
         # Step 2: Find the main .tex file (usually named after the project)
         tex_files = list(latex_dir.glob("*.tex"))
         if not tex_files:
-            self.logger.error("No .tex file found after LaTeX build.")
-            return
+            raise RuntimeError("No .tex file found after LaTeX build.")
         main_tex = tex_files[0]
 
         # Step 3: Run pdflatex (twice for references)
@@ -334,7 +335,7 @@ def setup(app):
         subprocess.run(["pdflatex", "-interaction=nonstopmode", str(main_tex)], cwd=latex_dir, check=True)
         subprocess.run(["pdflatex", "-interaction=nonstopmode", str(main_tex)], cwd=latex_dir, check=True)
 
-        if pdf_path.exists():
-            self.logger.info(f"✅ PDF documentation built successfully: {pdf_path}")
-        else:
-            self.logger.warning(f"⚠️ PDF build finished but {pdf_path} not found.")
+        pdf_path = main_tex.with_suffix(".pdf")
+        if not pdf_path.exists():
+            raise RuntimeError(f"pdflatex finished but did not write {pdf_path}")
+        self.logger.info(f"✅ PDF documentation built successfully: {pdf_path}")

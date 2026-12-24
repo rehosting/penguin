@@ -11,7 +11,7 @@ module reads the artifacts that already exist — it never recomputes them —
 and writes one digest that humans triaging a run and outer loops
 (explore / CI / escalation) can parse without re-opening everything.
 
-Schema (``schema_version`` 4)
+Schema (``schema_version`` 5)
 -----------------------------
 
 - ``score`` (float): total score, the sum of the ``scores`` values (same
@@ -21,9 +21,10 @@ Schema (``schema_version`` 4)
   ``bound_sockets`` and ``devices_accessed`` (health plugin),
   ``script_lines_covered`` (shell plugin), ``crashes`` (crash reporter), and
   ``processes_run``, ``modules_loaded`` and ``blocks_covered``, which need a
-  ``coverage.csv`` that nothing in this version writes. ``nopanic`` is always
-  present and stays ``1`` when the console could not be checked; read ``panic``
-  to tell the two apart.
+  ``coverage.csv`` that nothing in this version writes. ``nopanic``
+  stays ``1`` when the console could not be checked; read ``panic`` to tell
+  the two apart. Since schema 5 it is absent, not ``1``, when the firmware's
+  init never ran (``end_reason`` ``setup_error`` or ``emulator_error``).
 - ``binds`` (list|null): one entry per working service bind from ``netbinds.csv``:
   ``{proc, proto, ipvn, ip, port, time}`` plus ``pid`` when the CSV carries a
   pid column and ``{state, closed_time}`` when it carries lifecycle columns.
@@ -83,18 +84,35 @@ Schema (``schema_version`` 4)
 
   - ``"timeout"``: ``core.timeout`` (or ``--timeout``) ran out.
   - ``"timeout_backstop"``: the run was still going 120 s after its timeout,
-    so ``penguin run`` stopped it with a SIGTERM.
+    so ``penguin run`` stopped it with a SIGTERM, or killed it 120 s later.
+    ``error`` is ``null`` if it then still ended with complete results (a
+    plugin that is slow to unload).
   - ``"plugin_request"``: a plugin ended the run (``plugins.request_shutdown``,
     e.g. the verifier once all tests passed, or ``fetch_web`` when done).
-  - ``"plugin_error"``: a plugin callback raised, which stops the emulation.
+  - ``"plugin_error"``: a plugin's handler raised, which ended the emulation
+    (see ``plugin_errors``).
+  - ``"setup_error"``: the firmware's init never ran: a plugin did not load,
+    the emulator could not be set up, or the guest's files could not be put in
+    place (added in schema 5).
+  - ``"emulator_error"``: the emulator refused to start, crashed or was killed
+    (added in schema 5).
   - ``"guest_exit"``: nothing penguin knows of asked it to stop: the guest
-    powered off or rebooted, or the emulator stopped by itself.
+    powered off or rebooted, or its kernel panicked.
   - ``"sigterm"``: stopped by SIGTERM (``penguin down``, ``docker stop``,
     ``kill``).
   - ``"sigint"``: stopped by Ctrl+C.
   - ``"sigusr1"``: stopped by SIGUSR1, the deprecated alias for SIGTERM.
 
-  ``null`` if the caller did not say.
+  ``null`` if the caller did not say. ``penguin run`` exits with status 1 for
+  ``setup_error`` and ``emulator_error``, for ``timeout_backstop`` unless
+  the results are complete, and for ``plugin_error`` with ``core.on_plugin_error: fail``; with 128 + the signal
+  for the stop signals; and with 0 otherwise.
+- ``error`` (str|null): what went wrong if the run failed, that is, when
+  ``penguin run`` exits with status 1 for it (added in schema 5).
+- ``plugin_errors`` (list): the exceptions plugins' handlers raised, from
+  ``plugin_errors.yaml``: ``{error, where, count}`` for each distinct one,
+  first seen first (added in schema 5). ``[]`` if there were none. Listed also
+  when they did not make the run fail.
 - ``suggest`` (list|null): starting models for the unmodeled pseudofiles that
   matter most: the first 10 entries of ``pseudofiles_failures.yaml`` that carry
   a suggestion, in that file's order (highest impact first). Each is
@@ -112,7 +130,9 @@ and ``panic``, so both reported a negative finding when nothing had been
 measured.
 
 ``summary.json`` is written only for runs that completed and scored — outer
-loops must treat a missing ``summary.json`` as "run did not complete".
+loops must treat a missing ``summary.json`` as "run did not complete". The
+end reason and error of such a run are in ``.end_reason`` and ``.end_error`` in
+the same directory.
 
 This file is *what happened* in a run. Its sibling ``run_manifest.yaml``
 (what was run: input hashes, config identity) is a separate artifact with a
@@ -129,12 +149,12 @@ import json
 import os
 import re
 from penguin import getColoredLogger
-from .common import yaml
+from .common import HANDLER_ERRORS_FILE, yaml
 
 logger = getColoredLogger("penguin.run_summary")
 
 SUMMARY_FILE = "summary.json"
-SUMMARY_SCHEMA_VERSION = 4
+SUMMARY_SCHEMA_VERSION = 5
 
 # Most entries copied from pseudofiles_failures.yaml into ``suggest``.
 MAX_SUGGESTIONS = 10
@@ -270,6 +290,24 @@ def scan_console(result_dir: str, have_console: bool | None = True):
     return panic, init_exit
 
 
+# preinit.sh gives up with one of these, before the firmware's init starts.
+_GUEST_SETUP_FAILURE = re.compile(
+    r"\[IGLOO INIT\] (?:FATAL: igloo\.ko failed to load|ERROR: gen_live_image\.sh failed).*")
+
+
+def guest_setup_failure(result_dir: str) -> str | None:
+    """What penguin's own boot script printed to console.log if it gave up
+    before starting the firmware's init, else None."""
+    try:
+        with open(os.path.join(result_dir, "console.log"), encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if m := _GUEST_SETUP_FAILURE.search(line):
+                    return m.group(0).strip()
+    except OSError:
+        pass
+    return None
+
+
 def _load_path_map(result_dir: str, name: str) -> dict | None:
     """Read a path-keyed YAML artifact such as pseudofiles_failures.yaml.
 
@@ -395,6 +433,7 @@ def build_run_summary(
     wallclock_s: float | None = None,
     have_console: bool | None = None,
     end_reason: str | None = None,
+    error: str | None = None,
 ) -> dict:
     """
     Aggregate a completed run's artifacts into the summary dict.
@@ -410,6 +449,7 @@ def build_run_summary(
         "unknown" and falls back to the console log's presence.
     :param end_reason: How the emulation ended, as returned by
         :meth:`penguin.manager.PandaRunner.run`; ``None`` if unknown.
+    :param error: What went wrong, if the run failed.
     :return: The summary dict (see module docstring for the schema).
     """
     portal_dropped, portal_drop_calls = (
@@ -421,6 +461,12 @@ def build_run_summary(
             "the host never saw those events. See console.log.")
     panic, init_exit = _console_state(result_dir, scores, have_console)
     failures = _load_path_map(result_dir, "pseudofiles_failures.yaml")
+    plugin_errors = _load_yaml(os.path.join(result_dir, HANDLER_ERRORS_FILE)) or []
+    if plugin_errors:
+        logger.error(
+            f"Plugin handlers raised {len(plugin_errors)} different error(s), the first: "
+            f"{plugin_errors[0]['error']} ({plugin_errors[0]['where']}). "
+            "All are in plugin_errors in summary.json.")
     return {
         "schema_version": SUMMARY_SCHEMA_VERSION,
         "score": float(sum(scores.values())),
@@ -436,6 +482,8 @@ def build_run_summary(
         "init_exit": init_exit,
         "wallclock_s": round(wallclock_s, 3) if wallclock_s is not None else None,
         "end_reason": end_reason,
+        "error": error,
+        "plugin_errors": plugin_errors,
         "suggest": _suggestions(failures),
     }
 
@@ -446,13 +494,14 @@ def write_run_summary(
     wallclock_s: float | None = None,
     have_console: bool | None = None,
     end_reason: str | None = None,
+    error: str | None = None,
 ) -> str:
     """
     Build and write ``summary.json`` into ``result_dir``. Returns its path.
     """
     summary = build_run_summary(
         result_dir, scores, wallclock_s=wallclock_s, have_console=have_console,
-        end_reason=end_reason,
+        end_reason=end_reason, error=error,
     )
     path = os.path.join(result_dir, SUMMARY_FILE)
     with open(path, "w") as f:

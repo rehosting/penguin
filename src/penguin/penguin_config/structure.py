@@ -680,6 +680,23 @@ class Core(PartialModelMixin, BaseModel):
             examples=[False, True],
         ),
     ]
+    on_plugin_error: Annotated[
+        Literal["log", "fail"],
+        Field(
+            "log",
+            title="What an exception in a plugin's handler does to the run",
+            description=" ".join((
+                "'log' (default): the exception is logged and recorded in plugin_errors.yaml and",
+                "summary.json, and does not make the run fail: `penguin run` still exits with status 0.",
+                "An exception in a syscall, kprobe, uprobe or hypercall handler still ends the run;",
+                "after one in another handler the run goes on.",
+                "'fail': an exception in any handler ends the run, and `penguin run` exits with",
+                "status 1, also when a plugin's uninit() raises. Use it in CI. In both modes, a plugin",
+                "that does not load makes the run fail.",
+            )),
+            examples=["log", "fail"],
+        ),
+    ]
     startup_script: Annotated[
         Optional[str],
         Field(

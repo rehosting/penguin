@@ -24,8 +24,9 @@ import sys
 import threading
 import time
 from penguin import getColoredLogger
-from .common import yaml, CoreLoader, END_REASON_FILE, SIGUSR1_DEPRECATED
-from .run_summary import load_crash_records, scan_console
+from .common import (yaml, CoreLoader, END_ERROR_FILE, END_REASON_FILE, HANDLER_ERRORS_FILE, SIGUSR1_DEPRECATED,
+                     read_end_error, read_end_reason, record_end)
+from .run_summary import guest_setup_failure, load_crash_records, scan_console
 
 logger = getColoredLogger("penguin.manager.calculate_score")
 
@@ -49,7 +50,8 @@ SCORE_CATEGORIES: list[str] = [
 ]
 
 
-def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int]:
+def calculate_score(result_dir: str, have_console: bool = True,
+                    end_reason: str | None = None) -> dict[str, int]:
     """
     Return a dict of the distinct metrics we care about name: value.
 
@@ -64,10 +66,13 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
       plugin);
     - the coverage categories (:data:`COVERAGE_CATEGORIES`) without
       ``coverage.csv``;
-    - ``crashes`` without a usable ``crashes.yaml`` (crash reporter).
+    - ``crashes`` without a usable ``crashes.yaml`` (crash reporter);
+    - ``nopanic`` when the firmware's init never ran (``end_reason``
+      ``setup_error`` or ``emulator_error``) and no panic was seen.
 
     :param result_dir: Directory containing experiment results.
     :param have_console: Whether console output is available.
+    :param end_reason: How the emulation ended, if known.
     :return: Dictionary of score metrics.
     :raises RuntimeError: If the critical .ran file is missing, indicating a failed run.
     """
@@ -169,6 +174,13 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
     if config:
         blocked_signals = -len(config.get("blocked_signals", []))
 
+    if panic or init_exit:
+        nopanic = {"nopanic": 0}
+    elif end_reason in ("setup_error", "emulator_error"):
+        nopanic = {}   # no firmware ran, so none could have panicked
+    else:
+        nopanic = {"nopanic": 1}
+
     score = {
         **({
             "execs": health_data.get("nexecs", 0),
@@ -177,7 +189,7 @@ def calculate_score(result_dir: str, have_console: bool = True) -> dict[str, int
         } if health_data is not None else {}),
         **(dict(zip(COVERAGE_CATEGORIES, coverage)) if coverage is not None else {}),
         **({"script_lines_covered": shell_cov} if shell_cov is not None else {}),
-        "nopanic": 0 if (panic or init_exit) else 1,
+        **nopanic,
         "blocked_signals": blocked_signals,  # Negative because we want to minimize!
         **crashes_score,  # Negative because we want to minimize!
     }
@@ -224,13 +236,12 @@ def stop_exit_code(end_reason) -> int | None:
     return STOP_EXIT_CODES.get(end_reason)
 
 
-def read_end_reason(out_dir: str) -> str | None:
-    """Read the end reason the emulation process recorded, if any."""
-    try:
-        with open(os.path.join(out_dir, END_REASON_FILE)) as f:
-            return f.read().strip() or None
-    except OSError:
-        return None
+class EmulationFailed(RuntimeError):
+    """An emulation that left no results. ``end_reason`` says how it ended."""
+
+    def __init__(self, message: str, end_reason: str | None) -> None:
+        super().__init__(message)
+        self.end_reason = end_reason
 
 
 class GracefulStop:
@@ -359,7 +370,9 @@ class GracefulStop:
     def check_not_stopped(self) -> None:
         """Raise if a stop was requested, so no new emulation starts."""
         if self.requested:
-            raise RuntimeError("Stop requested before this emulation started; not starting it")
+            reason = signal.Signals(self.stop_signal).name.lower() if self.stop_signal else None
+            raise EmulationFailed(
+                "Stop requested before this emulation started; not starting it", reason)
 
     @contextlib.contextmanager
     def spawning(self):
@@ -438,7 +451,7 @@ class PandaRunner:
 
         Returns how the emulation ended (see ``end_reason`` in
         :mod:`penguin.run_summary`), also kept in :attr:`end_reason` when the
-        run raises.
+        run raises. :attr:`error` says what went wrong if the run failed.
 
         :param conf_yaml: Path to configuration YAML file.
         :type conf_yaml: str
@@ -457,9 +470,10 @@ class PandaRunner:
         :param resolved_kernel: Optional resolved kernel path.
         :type resolved_kernel: str or None
 
-        :raises RuntimeError: If the run was not successful.
+        :raises EmulationFailed: If the run left no results.
         """
         self.end_reason = None
+        self.error = None
         # If init or timeout are set they override config
         # penguin_run will run panda directly which might exit (or crash/hang)
         # and definitely will close stdout/stderr which will break subsequent
@@ -537,8 +551,9 @@ class PandaRunner:
         GRACEFUL_STOP.check_not_stopped()
         # The emulation process records why it ended here; drop one left by an
         # earlier run into the same directory.
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(os.path.join(out_dir, END_REASON_FILE))
+        for name in (END_REASON_FILE, END_ERROR_FILE, HANDLER_ERRORS_FILE):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(os.path.join(out_dir, name))
         p = None
         backstop = False
         try:
@@ -564,26 +579,61 @@ class PandaRunner:
 
         elapsed = time.time() - start
         self.logger.info(f"Emulation finishes after {elapsed:.02f} seconds with return code {p.returncode if p else 'N/A'} for {conf_yaml}")
-        self.end_reason = self._end_reason(out_dir, backstop)
+        self.end_reason, self.error = self._how_it_ended(out_dir, backstop, p.returncode)
         self.logger.info(f"Emulation end reason: {self.end_reason}")
+        if self.error:
+            self.logger.error(f"The run failed: {self.error}")
 
         ran_file = os.path.join(out_dir, ".ran")
         if not os.path.isfile(ran_file):
             self.logger.error(f"Missing .ran file with {conf_yaml}. This likely means the run was not successful.")
-            raise RuntimeError(
-                f"Missing {out_dir}/.ran after run with config={conf_yaml} proj_dir={proj_dir}"
-            )
+            raise EmulationFailed(
+                self.error or f"Missing {out_dir}/.ran after run with config={conf_yaml} proj_dir={proj_dir}",
+                self.end_reason)
         return self.end_reason
 
     @staticmethod
-    def _end_reason(out_dir: str, backstop: bool) -> str:
-        """How the emulation ended. What this process did comes first (it
-        signalled the child, which then cannot tell why QEMU shut down), then
-        what the emulation process recorded (a plugin error, its timeout, a
-        stop signal sent to it directly, a plugin's shutdown request); with
-        none of those, the emulation ended by itself."""
+    def _how_it_ended(out_dir: str, backstop: bool, returncode: int) -> tuple[str, str | None]:
+        """How the emulation ended, and the error if it failed. What this
+        process did comes first (it signalled the child, which then cannot
+        tell why QEMU shut down), then what the emulation process recorded (an
+        error, its timeout, a stop signal sent to it directly, a plugin's
+        shutdown request). With none of those, a process that did not get to
+        unload its plugins died, and otherwise the guest ended by itself."""
         if GRACEFUL_STOP.stop_signal is not None:
-            return signal.Signals(GRACEFUL_STOP.stop_signal).name.lower()
+            return signal.Signals(GRACEFUL_STOP.stop_signal).name.lower(), None
         if backstop:
-            return "timeout_backstop"
-        return read_end_reason(out_dir) or "guest_exit"
+            # Not a normal timeout: the emulation did not stop when it should.
+            reason = "timeout_backstop"
+            if returncode == 0 and os.path.isfile(os.path.join(out_dir, ".ran")):
+                if error := read_end_error(out_dir):
+                    return read_end_reason(out_dir), error
+                # It did unload its plugins and end, only late: plugins that
+                # take long to write their results, say. Those are complete.
+                getColoredLogger("penguin.run_manager").warning(
+                    "The emulation was still running 120 s after its timeout, but then ended with "
+                    "complete results. A plugin that is slow to unload can cause this.")
+                record_end(out_dir, reason, replace=True)
+                return reason, None
+            error = ("the emulation did not stop at its timeout and had to be "
+                     + ("killed" if returncode == -signal.SIGKILL else "stopped with SIGTERM"))
+            # It may have recorded its timeout, and then hung.
+            for name in (END_REASON_FILE, END_ERROR_FILE):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(out_dir, name))
+            record_end(out_dir, reason, error)
+            return reason, error
+        if reason := read_end_reason(out_dir):
+            return reason, read_end_error(out_dir)
+        if not os.path.isfile(os.path.join(out_dir, ".ran")):
+            how = (f"was killed by signal {-returncode}" if returncode < 0
+                   else f"exited with status {returncode}")
+            reason = "emulator_error"
+            error = (f"the emulation process {how} before the run completed; "
+                     "see its output (qemu_stderr.txt if it is not in this log)")
+        elif error := guest_setup_failure(out_dir):
+            reason = "setup_error"
+        else:
+            return "guest_exit", None
+        record_end(out_dir, reason, error)
+        return reason, error

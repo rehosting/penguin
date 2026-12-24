@@ -13,6 +13,8 @@ import socket
 import click
 import yaml
 
+from .common import read_end_error
+
 
 _TELNET_RE = re.compile(r"telnet:0\.0\.0\.0:(\d+)")
 _RUNNER_RE = re.compile(r"penguin\.penguin_run\s+\S+\s+\S+\s+(\S+)")
@@ -222,7 +224,8 @@ def _device_status(output_dir: str, live_procs: list[dict]) -> tuple[str, int | 
         qemu = next((p for p in matches if p["kind"] == "qemu"), None)
         chosen = qemu or matches[0]
         return "running", chosen["pid"], matches
-    if os.path.isfile(os.path.join(output_dir, ".ran")):
+    if (os.path.isfile(os.path.join(output_dir, ".ran"))
+            and read_end_error(output_dir) is None):
         return "ok", None, []
     return "failed", None, []
 

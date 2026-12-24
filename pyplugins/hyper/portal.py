@@ -567,6 +567,7 @@ class Portal(Plugin):
         self.logger.error(
             f"Interrupt handler for {plugin_name} raised {type(exc).__name__}: {exc}",
             exc_info=exc)
+        plugins.handler_failed(exc)
         if failures <= PORTAL_HANDLER_MAX_RETRIES:
             self.queue_interrupt(plugin_name)
         else:

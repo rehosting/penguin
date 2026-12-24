@@ -150,6 +150,7 @@ class SignalMonitor(Plugin):
 
         except Exception as e:
             self.logger.error(f"Error handling signal delivery hypercall: {e}")
+            plugins.handler_failed(e)
 
         # Return 0 to the guest
         self.panda.arch.set_retval(cpu, 0)

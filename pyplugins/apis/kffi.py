@@ -1180,6 +1180,7 @@ class KFFI(Plugin):
 
         except Exception as e:
             self.logger.error(f"Error in trampoline callback {callback.__name__}: {e}")
+            plugins.handler_failed(e)
 
     def write_field(self, addr: Union[int, Ptr], type_: str, field: str, val: Any) -> Generator[Any, Any, None]:
         """

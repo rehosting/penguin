@@ -692,7 +692,7 @@ def test_run_backstop_stops_then_kills_the_group(tmp_path, monkeypatch):
     conf = tmp_path / "config.yaml"
     conf.write_text("")
     runner = manager.PandaRunner()
-    with pytest.raises(RuntimeError, match="Missing"):
+    with pytest.raises(RuntimeError, match="had to be killed"):
         runner.run(str(conf), str(tmp_path), str(tmp_path), timeout=30)
     assert waits == [150, 120, None]
     assert sent == [(42, signal.SIGTERM), (-42, signal.SIGKILL)]
@@ -740,7 +740,6 @@ def test_run_ignores_an_end_reason_left_by_an_earlier_run(tmp_path, monkeypatch)
 @pytest.mark.parametrize("received, end_reason, status", [
     (None, "guest_exit", 0),
     (None, "timeout", 0),
-    (None, "timeout_backstop", 0),
     (None, None, 0),
     (signal.SIGTERM, "sigterm", 143),
     (signal.SIGINT, "sigint", 130),

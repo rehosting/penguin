@@ -520,10 +520,10 @@ def _run_device(
     device_meta_dir: str,
     timeout: int | None,
     verbose: bool,
-) -> tuple[dict, str | None]:
-    """Prepare, run, and score a single device. Returns the score dict and
-    how the emulation ended (``end_reason`` in summary.json, None if the
-    run failed).
+) -> tuple[dict, str | None, str | None]:
+    """Prepare, run, and score a single device. Returns the score dict, how
+    the emulation ended (``end_reason`` in summary.json) and what went wrong
+    if it failed. Raises if there was nothing to score.
 
     device_out_dir is PandaRunner's out_dir for this device (the flat
     `<run>/<device_name>/` directory). device_meta_dir is the bookkeeping
@@ -542,7 +542,12 @@ def _run_device(
         device, networks, compose_path, device_meta_dir
     )
 
-    config = load_config(device.proj_dir, derived_config_path, verbose=verbose)
+    try:
+        config = load_config(device.proj_dir, derived_config_path, verbose=verbose)
+    except SystemExit as e:
+        # An invalid config: load_config logs why and exits, which would end
+        # the whole compose run without a summary.
+        raise RuntimeError("its config is not valid; the log says why") from e
 
     specified_init = None
     if config.get("env", {}).get("igloo_init") is None:
@@ -563,45 +568,42 @@ def _run_device(
     )
 
     run_start = time.time()
-    try:
-        end_reason = PandaRunner().run(
-            derived_config_path,
-            device.proj_dir,
-            device_out_dir,
-            init=specified_init,
-            timeout=timeout,
-            show_output=False,  # each device writes to its own console.log
-            verbose=verbose,
-            resolved_kernel=config["core"]["kernel"],
-            extra_env={
-                "PENGUIN_TELNET_PORT_BASE": endpoints.telnet_port_base,
-                "PENGUIN_TELNET_PORT_RANGE": endpoints.telnet_port_count,
-                "PENGUIN_VSOCK_CID": endpoints.vsock_cid,
-                "PENGUIN_RUNTIME_METADATA": runtime_metadata_path,
-                "PENGUIN_QEMU_LOG_DIR": device_meta_dir,
-            },
-        )
-    except RuntimeError as e:
-        logger.error(f"Device '{device.name}' run failed: {e}")
-        return {}, None
+    runner = PandaRunner()
+    end_reason = runner.run(
+        derived_config_path,
+        device.proj_dir,
+        device_out_dir,
+        init=specified_init,
+        timeout=timeout,
+        show_output=False,  # each device writes to its own console.log
+        verbose=verbose,
+        resolved_kernel=config["core"]["kernel"],
+        extra_env={
+            "PENGUIN_TELNET_PORT_BASE": endpoints.telnet_port_base,
+            "PENGUIN_TELNET_PORT_RANGE": endpoints.telnet_port_count,
+            "PENGUIN_VSOCK_CID": endpoints.vsock_cid,
+            "PENGUIN_RUNTIME_METADATA": runtime_metadata_path,
+            "PENGUIN_QEMU_LOG_DIR": device_meta_dir,
+        },
+    )
     wallclock_s = time.time() - run_start
 
     try:
-        scores = calculate_score(device_out_dir)
+        scores = calculate_score(device_out_dir, end_reason=end_reason)
     except Exception as e:
         logger.warning(f"Device '{device.name}' score calculation failed: {e}")
-        return {}, end_reason
+        return {}, end_reason, runner.error
     if scores:
         try:
             # calculate_score above used its have_console default (True);
             # compose always writes a per-device console.log, so say so.
             write_run_summary(
                 device_out_dir, scores, wallclock_s=wallclock_s, have_console=True,
-                end_reason=end_reason,
+                end_reason=end_reason, error=runner.error,
             )
         except Exception as e:
             logger.warning(f"Device '{device.name}': failed to write summary.json: {e}")
-    return scores, end_reason
+    return scores, end_reason, runner.error
 
 
 # ---------------------------------------------------------------------------
@@ -618,8 +620,9 @@ def run_compose(
     """
     Parse compose.yaml, start all devices in parallel, and collect results.
 
-    Returns how each device's emulation ended, by device name (None for a
-    device that failed), so the caller can exit like ``penguin run``.
+    Returns how each device's emulation ended, by device name, so the caller
+    can exit like ``penguin run``. Raises RunFailed if a device failed, once
+    every device has ended and the summary is written.
     """
     # Wire up colored logging once we're inside the penguin environment
     try:
@@ -632,6 +635,7 @@ def run_compose(
     # On the main thread, before the device workers start: a SIGTERM or Ctrl+C then
     # stops every running device gracefully, and devices not yet started
     # do not start (see manager.GracefulStop).
+    from .common import RunFailed
     from .manager import GRACEFUL_STOP
     GRACEFUL_STOP.install()
 
@@ -691,16 +695,22 @@ def run_compose(
         for future in as_completed(futures):
             name = futures[future]
             try:
-                results[name], end_reasons[name] = future.result()
-                logger.info(f"Device '{name}' complete. Scores: {results[name]}")
+                results[name], end_reasons[name], error = future.result()
             except Exception as e:
-                errors[name] = str(e)
-                logger.error(f"Device '{name}' failed: {e}")
+                # Without a reason of its own, it failed before its emulation.
+                end_reasons[name] = getattr(e, "end_reason", "setup_error")
+                error = str(e) or type(e).__name__
+            if error:
+                errors[name] = error
+                logger.error(f"Device '{name}' failed: {error}")
+            else:
+                logger.info(f"Device '{name}' complete. Scores: {results[name]}")
 
     summary = {
         "devices": {
             name: {
                 "scores": results.get(name, {}),
+                "end_reason": end_reasons.get(name),
                 "error": errors.get(name),
             }
             for name in cfg.devices
@@ -714,6 +724,6 @@ def run_compose(
         logger.error(
             f"Compose finished with errors in: {', '.join(errors.keys())}"
         )
-    else:
-        logger.info(f"Compose complete. Results in: {output_dir}")
+        raise RunFailed(*end_reasons.values())
+    logger.info(f"Compose complete. Results in: {output_dir}")
     return end_reasons

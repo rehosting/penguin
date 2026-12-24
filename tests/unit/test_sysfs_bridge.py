@@ -68,10 +68,12 @@ class _Handlers:
 class _Sys:
     def __init__(self, tmp_path, monkeypatch):
         self.guest = _Guest()
+        self.failed = []
         lp = load_pyplugin(
             PSEUDOFILES, call_init=False, class_name="Pseudofiles",
             doubles={"mem": self.guest, "kffi": self.guest,
                      "handlers": _Handlers(self.guest),
+                     "handler_failed": self.failed.append,
                      "get_arg": {"proj_dir": str(tmp_path)}.get})
         # The model modules may be cached from an earlier load
         for name in ("read", "write", "base"):
@@ -136,6 +138,8 @@ def test_from_plugin_read(s, function, want):
     s.guest.ram[BUF + 4096] = 0x55
     assert s.show(node) == want
     assert s.guest.ram[BUF + 4096] == 0x55, "wrote past the page"
+    # Recorded, so that core.on_plugin_error applies to /sys as to /dev and /proc
+    assert [str(e) for e in s.failed] == (["boom"] if function == "raises" else [])
 
 
 @pytest.mark.parametrize("write,want", [

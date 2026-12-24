@@ -56,7 +56,11 @@ to point at the most recent numbered run.
 A stop with `ctrl + c`, `penguin down` or a SIGTERM stops every device
 gracefully, as for `penguin run`, and compose then exits with status 130
 (`ctrl + c`) or 143 (SIGTERM). It does the same when a stop signal was sent
-to one device's emulation process directly. Otherwise it exits 0.
+to one device's emulation process directly. If a device failed (its
+emulation did not start, its emulator died, or, with
+`core.on_plugin_error: fail` in its config, a plugin's handler raised),
+the other devices still run to their end and compose then exits with status 1.
+Otherwise it exits 0.
 
 ### Shortcut: scaffold and run
 
@@ -164,8 +168,8 @@ etc.) sits directly under `<device_name>/`, exactly as a single-device
 configs, generated patches, QEMU stdio, runtime metadata) is tucked under
 `.compose/<device_name>/` so it doesn't clutter the analysis tree.
 
-`compose_summary.yaml` aggregates each device's score dict and any
-top-level error from its run.
+`compose_summary.yaml` aggregates each device's score dict, how its run
+ended (`end_reason`, as in `summary.json`) and, if it failed, the `error`.
 
 ## Inspecting a running compose session
 

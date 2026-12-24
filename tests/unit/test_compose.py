@@ -5,8 +5,12 @@ import os
 import signal
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import yaml
+
+from penguin.common import RunFailed
 from penguin.compose import (
     DEFAULT_TELNET_PORT_BASE,
     DEFAULT_TELNET_PORT_BLOCK_SIZE,
@@ -385,7 +389,7 @@ class TestComposeOutputDirs(unittest.TestCase):
                 f.write(extra)
 
     def _run_compose(self, output=None, force=False, end_reason="guest_exit"):
-        with patch("penguin.compose._run_device", return_value=({"nopanic": 1}, end_reason)):
+        with patch("penguin.compose._run_device", return_value=({"nopanic": 1}, end_reason, None)):
             return run_compose(
                 self.compose_path,
                 output,
@@ -450,6 +454,67 @@ output:
         self.assertEqual(self._run_compose(end_reason="sigterm"),
                          {"router": "sigterm", "client": "sigterm"})
 
+    def _summary(self):
+        with open(os.path.join(self.tmpdir, "results", "latest", "compose_summary.yaml")) as f:
+            return yaml.safe_load(f)["devices"]
+
+    def _failed_reasons(self):
+        """The end reasons of a compose run in which a device failed."""
+        with self.assertRaises(RunFailed) as e:
+            run_compose(self.compose_path, None, timeout=1, force=False, verbose=False)
+        return sorted(e.exception.end_reasons)
+
+    def _run_with_one_bad_device(self, bad):
+        """run_compose where the router does ``bad`` and the client times out."""
+        def run_device(idx, device, *a):
+            return bad() if device.name == "router" else ({"nopanic": 1}, "timeout", None)
+        self._write_compose()
+        with patch("penguin.compose._run_device", side_effect=run_device):
+            return self._failed_reasons()
+
+    def test_a_failed_device_is_in_the_summary(self):
+        from penguin.manager import EmulationFailed
+
+        def died():
+            raise EmulationFailed("the emulation process exited with status 1", "emulator_error")
+
+        def bad_config():
+            raise RuntimeError("no init found")
+
+        def plugin_raised():
+            return {"nopanic": 1}, "plugin_error", "TypeError: x"
+
+        for bad, reason, error, scores in [
+                (died, "emulator_error", "the emulation process exited with status 1", {}),
+                (bad_config, "setup_error", "no init found", {}),
+                (plugin_raised, "plugin_error", "TypeError: x", {"nopanic": 1})]:
+            with self.subTest(reason=reason):
+                self.assertEqual(self._run_with_one_bad_device(bad), sorted([reason, "timeout"]))
+                self.assertEqual(self._summary(), {
+                    "router": {"scores": scores, "end_reason": reason, "error": error},
+                    "client": {"scores": {"nopanic": 1}, "end_reason": "timeout", "error": None}})
+
+    def test_a_device_whose_emulator_dies_fails(self):
+        # Through the real _run_device and PandaRunner, with a dead child.
+        from penguin import manager
+        child = SimpleNamespace(pid=42, returncode=1, wait=lambda timeout=None: 1)
+        config = {"core": {"kernel": "k"}, "env": {"igloo_init": "/init"}}
+        self._write_compose()
+        with patch("penguin.penguin_config.load_config", return_value=config), \
+                patch.object(manager, "GRACEFUL_STOP", manager.GracefulStop()) as stop, \
+                patch.object(stop, "install", lambda: True), \
+                patch.object(manager.subprocess, "Popen", return_value=child):
+            self.assertEqual(self._failed_reasons(), ["emulator_error", "emulator_error"])
+        for device in self._summary().values():
+            self.assertIn("exited with status 1", device["error"])
+
+    def test_an_invalid_device_config_fails_that_device_only(self):
+        # load_config exits the process, which left no compose_summary.yaml.
+        self._write_compose()
+        with patch("penguin.penguin_config.load_config", side_effect=SystemExit(1)):
+            self.assertEqual(self._failed_reasons(), ["setup_error", "setup_error"])
+        self.assertIn("config is not valid", self._summary()["router"]["error"])
+
     def test_utils_resolve_base_dir_uses_latest(self):
         self._write_compose()
         self._run_compose()
@@ -508,6 +573,16 @@ class TestComposeCli(unittest.TestCase):
     def test_compose_run_exits_0_when_every_device_ended_by_itself(self):
         status = self._compose_run_status(
             lambda *a, **kw: {"router": "timeout", "client": "guest_exit"})
+        self.assertEqual(status, 0)
+
+    def test_compose_run_exits_1_when_a_device_failed(self):
+        def failed(*a, **kw):
+            raise RunFailed("emulator_error", "timeout")
+        self.assertEqual(self._compose_run_status(failed), 1)
+
+    def test_compose_run_exits_0_after_a_logged_plugin_error(self):
+        status = self._compose_run_status(
+            lambda *a, **kw: {"router": "plugin_error", "client": "timeout"})
         self.assertEqual(status, 0)
 
     def test_compose_run_exits_like_penguin_run_when_stopped(self):
@@ -855,6 +930,12 @@ class TestFlattenedDeviceLayout(unittest.TestCase):
         self.assertEqual(devices[0]["status"], "ok")
         self.assertEqual(devices[0]["output"], device_out_dir)
         self.assertEqual(devices[0]["telnet_port"], 20000)
+
+        # It ran, but the guest's files could not be put in place.
+        with open(os.path.join(device_out_dir, ".end_error"), "w") as f:
+            f.write("host_path missing\n")
+        with patch("penguin.utils_cli._scan_qemu_processes", return_value=[]):
+            self.assertEqual(list_instances(run_dir)[0]["status"], "failed")
 
 
 if __name__ == "__main__":

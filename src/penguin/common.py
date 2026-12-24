@@ -1,5 +1,7 @@
+import contextlib
 import hashlib
 import logging
+import os
 import re
 import coloredlogs
 import yaml
@@ -487,10 +489,67 @@ class EmulationStop:
 #: The emulation process's one stop request.
 EMULATION_STOP = EmulationStop()
 
-#: Written by the core plugin into the run's output directory: how the
-#: emulation ended, as far as the emulation process knows ("timeout", or the
-#: stop signal it received itself: "sigusr1", "sigterm").
+#: Written into the run's output directory: how the emulation ended, as far as
+#: it is known ("timeout", "setup_error", the stop signal the emulation process
+#: received itself, ...; see ``end_reason`` in penguin.run_summary).
 END_REASON_FILE = ".end_reason"
+#: Written next to it when, and only when, the run failed (``penguin run``
+#: then exits with status 1): what went wrong, in one line.
+END_ERROR_FILE = ".end_error"
+
+#: Exceptions that plugins' handlers raised, in the output directory.
+HANDLER_ERRORS_FILE = "plugin_errors.yaml"
+
+
+class RunFailed(Exception):
+    """A run failed, after its results were written. ``end_reasons`` says how
+    each of its emulations ended."""
+
+    def __init__(self, *end_reasons) -> None:
+        super().__init__(", ".join(str(r) for r in end_reasons))
+        self.end_reasons = end_reasons
+
+
+def record_end(out_dir, reason: str, error: str | None = None, replace: bool = False) -> None:
+    """Record why the run ended, and the error if it failed. The first record
+    is kept: what comes later (plugins unloading, QEMU shutting down) is a
+    consequence of it. ``replace``: this failure counts also if the run had
+    ended well until now; only an earlier failure is kept."""
+    os.makedirs(out_dir, exist_ok=True)
+    if replace and read_end_error(out_dir) is None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(join(out_dir, END_REASON_FILE))
+    try:
+        with open(join(out_dir, END_REASON_FILE), "x") as f:
+            f.write(reason + "\n")
+    except FileExistsError:
+        return
+    if error:
+        with open(join(out_dir, END_ERROR_FILE), "w") as f:
+            f.write(error + "\n")
+
+
+def _read_end_file(out_dir, name: str) -> str | None:
+    try:
+        with open(join(out_dir, name)) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def read_end_reason(out_dir) -> str | None:
+    """The recorded end reason, if any."""
+    return _read_end_file(out_dir, END_REASON_FILE)
+
+
+def read_end_error(out_dir) -> str | None:
+    """The recorded error of a failed run, if any."""
+    return _read_end_file(out_dir, END_ERROR_FILE)
+
+
+def describe_error(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
 
 SIGUSR1_DEPRECATED = ("SIGUSR1 to stop a run is deprecated; send SIGTERM instead "
                       "(penguin down, docker stop, kill)")

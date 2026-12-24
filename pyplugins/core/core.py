@@ -12,8 +12,8 @@ and core logic for the penguin emulation environment. It is responsible for:
   treats a SIGUSR1 sent to it as a SIGTERM).
 - Creating a `.ran` file in the output directory after a non-crash shutdown.
 - Recording in `.end_reason` why the emulation ended, when this process knows:
-  a fatal plugin error, its timeout, a stop signal sent to it directly, or a
-  plugin's shutdown request (see
+  a fatal plugin error, its timeout, a
+  stop signal sent to it directly, or a plugin's shutdown request (see
   penguin.manager.PandaRunner, which adds what it knows and puts the result in
   summary.json).
 - Optionally enforcing a timeout for emulation and shutting down after the specified period.
@@ -46,7 +46,8 @@ import signal
 import threading
 import time
 from penguin import Plugin, yaml, plugins, common
-from penguin.common import EMULATION_STOP, END_REASON_FILE, SIGUSR1_DEPRECATED
+from penguin.common import (EMULATION_STOP, SIGUSR1_DEPRECATED, describe_error, read_end_error,
+                            record_end)
 from penguin.defaults import vnc_password
 
 
@@ -290,21 +291,17 @@ class Core(Plugin):
             timeout (int): Timeout in seconds before shutdown.
             shutdown_event (threading.Event): Event to signal early shutdown.
         """
-        wait_time = 0
-        while wait_time < timeout:
-            # Check if the event is set
-            if shutdown_event.is_set():
-                try:
-                    self.logger.info(
-                        f"Run ended before its {timeout}s timeout: {self._describe_end()}"
-                    )
-                except OSError:
-                    pass  # Can't print but it's not important
-                return
-
-            # Sleep briefly
-            time.sleep(1)
-            wait_time += 1
+        # One wait, not a count of one-second sleeps: each of those ends late,
+        # by far more when other threads are busy, so a long run overshot its
+        # timeout until `penguin run`'s backstop stopped it.
+        if shutdown_event.wait(timeout):
+            try:
+                self.logger.info(
+                    f"Run ended before its {timeout}s timeout: {self._describe_end()}"
+                )
+            except OSError:
+                pass  # Can't print but it's not important
+            return
 
         try:
             self.logger.warning(
@@ -422,6 +419,8 @@ class Core(Plugin):
 
     def _describe_end(self) -> str:
         """Why the run ended before its timeout, for the log."""
+        if error := read_end_error(self.outdir):
+            return f"it failed ({error})"
         reason = self._ended_by()
         if reason == "plugin_request":
             why = getattr(plugins, "shutdown_reason", None)
@@ -457,13 +456,14 @@ class Core(Plugin):
 
         reason = self._ended_by()
         if reason:
-            with open(os.path.join(self.outdir, END_REASON_FILE), "w") as f:
-                f.write(reason + "\n")
+            # A plugin error counts as a failure only if the config says so.
+            failed = reason == "plugin_error" and plugins.fail_on_plugin_error
+            record_end(self.outdir, reason,
+                       describe_error(self.panda._pending_exception) if failed else None)
 
-        plugins = self.get_arg("plugins")
         # Record loaded plugins
         with open(os.path.join(self.outdir, "core_plugins.yaml"), "w") as f:
-            f.write(yaml.dump(plugins))  # Names and args
+            f.write(yaml.dump(self.get_arg("plugins")))  # Names and args
 
         # Record config in outdir, rendered like dump_config (octal modes, hex
         # addresses); read back with CoreLoader (see manager.py).

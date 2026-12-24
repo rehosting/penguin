@@ -51,8 +51,12 @@ import datetime
 import functools
 import threading
 import time
+import traceback
 
+import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
+
+from .common import HANDLER_ERRORS_FILE, describe_error, read_end_error, record_end
 
 # Forward reference for type annotations
 T = TypeVar('T', bound='Plugin')
@@ -65,6 +69,9 @@ SHUTDOWN_WAIT = 120.0
 # Kept well under docker's default 60 s stop grace period, so a stuck
 # uninit() leaves time for the rest of teardown before the container is killed.
 UNINIT_WAIT = 30.0
+
+# Most distinct handler errors that are recorded; the rest are only counted.
+MAX_HANDLER_ERRORS = 100
 
 
 # Keys of a plugin's config section that are not arguments of the plugin.
@@ -1094,6 +1101,10 @@ class IGLOOPluginManager:
         self._drain_lock = threading.Lock()
         self._drain_thread: Optional[int] = None
         self._drained = False
+        #: Set once unload_all() has been called: the run is over.
+        self.unloading = False
+        self._handler_errors: Dict[Tuple[str, str], int] = {}
+        self._handler_errors_lock = threading.Lock()
         self._pending_work: List[PendingWork] = []
         self._shutdown_thread: Optional[threading.Thread] = None
         #: Name of the plugin whose :meth:`request_shutdown` ends the run, if any.
@@ -1487,6 +1498,8 @@ class IGLOOPluginManager:
         one failure must not cost every later plugin its final files, nor
         stop the caller from ending the run.
         """
+        self.unloading = True
+        self._write_handler_errors()
         by_load = sorted(self.plugins.values(), key=lambda p: p.load_time, reverse=True)
         ordered = ([p for p in by_load if not getattr(type(p), "unload_last", False)]
                    + [p for p in by_load if getattr(type(p), "unload_last", False)])
@@ -1514,6 +1527,14 @@ class IGLOOPluginManager:
             except Exception as e:
                 self.logger.exception(
                     f"{type(plugin).__name__}.uninit() failed, unloading the other plugins: {e!r}")
+                self._record_plugin_error(e)
+                if self.fail_on_plugin_error:
+                    # Also when the run has ended for another reason, such as its timeout.
+                    try:
+                        record_end(self.args["outdir"], "plugin_error",
+                                   f"{type(plugin).__name__}.uninit(): {describe_error(e)}", replace=True)
+                    except OSError as err:
+                        self.logger.error(f"Could not record why the run failed: {err}")
 
     def _final_drain(self, ordered: List[Plugin]) -> None:
         """unload_all(), with _drain_lock: each drain_before_unload, once."""
@@ -1546,6 +1567,70 @@ class IGLOOPluginManager:
         with self._work_lock:
             if work in self._pending_work:
                 self._pending_work.remove(work)
+
+    def handler_failed(self, exc: Exception, stop: bool = False) -> None:
+        """Record an exception that a plugin's handler raised.
+
+        Every place that runs plugin handlers for the guest and catches what
+        they raise calls this, after logging it. The errors go to
+        ``plugin_errors.yaml`` and from there into ``summary.json``.
+
+        ``stop``: the guest cannot go on after this one, so the run ends. With
+        ``core.on_plugin_error: fail`` every handler error ends the run, and
+        the run fails.
+        """
+        if self.unloading:
+            # The run already ended (say, at its timeout) and the guest called
+            # a plugin that has unloaded. Not a plugin error.
+            return
+        fail = self.fail_on_plugin_error
+        if recorded := self._record_plugin_error(exc):
+            if read_end_error(self.args["outdir"]):
+                then = "The run has failed."     # for a reason of its own, whatever the policy
+            elif fail:
+                then = "The run ends and fails (core.on_plugin_error: fail)."
+            else:
+                then = (("The run ends here" if stop else "The run goes on")
+                        + ", and does not count as failed (core.on_plugin_error: log).")
+            self.logger.error(f"Plugin error: {recorded}. It is recorded in plugin_errors.yaml. {then}")
+        if stop or fail:
+            self.panda._record_callback_exception(exc)
+
+    def _record_plugin_error(self, exc: Exception) -> Optional[str]:
+        """Count an exception for ``plugin_errors.yaml``. Returns its
+        description the first time it is seen, else None."""
+        frames = traceback.extract_tb(exc.__traceback__)
+        where = (f"{basename(frames[-1].filename)}:{frames[-1].lineno} in {frames[-1].name}"
+                 if frames else "unknown")
+        key = (describe_error(exc), where)
+        with self._handler_errors_lock:
+            new = key not in self._handler_errors
+            if new and len(self._handler_errors) >= MAX_HANDLER_ERRORS:
+                key, new = ("more errors, see the log", ""), False
+            self._handler_errors[key] = self._handler_errors.get(key, 0) + 1
+        if not new:
+            return None
+        self._write_handler_errors()
+        return f"{key[0]} ({where})"
+
+    @property
+    def fail_on_plugin_error(self) -> bool:
+        """``core.on_plugin_error`` is ``fail``."""
+        conf = self.args.get("conf") or {}
+        return (conf.get("core") or {}).get("on_plugin_error") == "fail"
+
+    def _write_handler_errors(self) -> None:
+        with self._handler_errors_lock:
+            errors = [{"error": error, "where": where, "count": count}
+                      for (error, where), count in self._handler_errors.items()]
+            if not errors:
+                return
+            try:
+                with open(join(self.args["outdir"], HANDLER_ERRORS_FILE), "w") as f:
+                    yaml.safe_dump(errors, f, sort_keys=False)
+            except OSError as e:
+                # The callers run for the guest: this must not raise there.
+                self.logger.error(f"Could not write {HANDLER_ERRORS_FILE}: {e}")
 
     def request_shutdown(self, requester: Any, reason: str) -> None:
         """End the run once no pending work is left, waiting at most :data:`SHUTDOWN_WAIT`,
