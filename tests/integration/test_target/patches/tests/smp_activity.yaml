@@ -1,0 +1,71 @@
+# tests/integration/test_target/patches/tests/smp_activity.yaml
+# Six guest processes on 4 vCPUs that all use Penguin at once: NVRAM, modelled
+# /dev and /proc files, processes that start and end, and failing opens. Each
+# checks every answer it gets, and the host must have logged each worker's last
+# NVRAM set. Needs more than one vCPU, so it sets core.smp and is NOT in
+# base_config.yaml. nightly-stress.yaml runs it; on its own:
+#   test.py -t smp_activity.yaml
+# On UP kernels (4.10 mips*) the other vCPUs are unused and it still has to pass.
+core:
+  smp: 4
+lib_inject:
+  aliases:
+    nvram_get: libinject_nvram_get
+    nvram_set: libinject_nvram_set
+pseudofiles:
+  /dev/smp_activity:
+    read:
+      model: const_buf
+      val: "dev-read"
+    write:
+      model: discard
+  /proc/smp_activity:
+    read:
+      model: const_buf
+      val: "proc-read"
+plugins:
+  nvram2:
+    logging: true
+  verifier:
+    conditions:
+      smp_activity:
+        type: file_contains
+        file: console.log
+        string: "/tests/smp_activity.sh PASS"
+      smp_activity_nvram_1:
+        type: file_contains
+        file: nvram.csv
+        string: "smp_1,set,20"
+      smp_activity_nvram_6:
+        type: file_contains
+        file: nvram.csv
+        string: "smp_6,set,20"
+
+static_files:
+  /tests/smp_activity.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      LIB=/igloo/dylibs/lib_inject.so
+      LD_MUSL=$($BB ls /igloo/dylibs/ld-musl-*.so.1 | $BB head -1)
+      nvram() { LD_PRELOAD=$LIB $LD_MUSL --preload $LIB /igloo/utils/test_nvram "$@"; }
+      expect() { [ "$2" = "$3" ] || { echo "worker $w, round $i: $1 is '$2', expected '$3'"; exit 1; }; }
+      worker() {
+        w=$1; i=0
+        while [ $i -lt 20 ]; do
+          i=$((i + 1))
+          nvram set smp_$w $i >/dev/null || { echo "worker $w, round $i: set failed"; exit 1; }
+          expect nvram "$(nvram get smp_$w)" $i
+          expect /dev "$($BB cat /dev/smp_activity)" dev-read
+          expect /proc "$($BB cat /proc/smp_activity)" proc-read
+          echo x > /dev/smp_activity || { echo "worker $w, round $i: write failed"; exit 1; }
+          $BB cat /dev/no_such_smp_$w 2>/dev/null
+          $BB sh -c 'exit 3'; expect status $? 3
+        done
+      }
+      pids=
+      for n in 1 2 3 4 5 6; do worker $n & pids="$pids $!"; done
+      for p in $pids; do wait $p || { echo "/tests/smp_activity.sh FAIL"; exit 1; }; done
+      echo "/tests/smp_activity.sh PASS"
