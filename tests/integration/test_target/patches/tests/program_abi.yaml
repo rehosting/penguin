@@ -1,0 +1,65 @@
+# The registers, arguments, return address, return value and execve() argv that
+# plugins see for a program of the guest's architecture and, on a 64-bit
+# kernel, for a 32-bit one. patches/arches/<arch>.yaml names the 32-bit program
+# (/test_executable32); without one its checks are skipped.
+# See pyplugins/testing/program_abi_test.py.
+plugins:
+  program_abi_test: {}
+  verifier:
+    conditions:
+      program_abi:
+        type: file_contains
+        file: console.log
+        string: "/tests/program_abi.sh PASS"
+      program_abi+native_regs:
+        type: file_contains
+        file: program_abi.txt
+        string: "native regs: ok"
+      program_abi+native_exec:
+        type: file_contains
+        file: program_abi.txt
+        string: "native exec: ok"
+      program_abi+native_args:
+        type: file_contains
+        file: program_abi.txt
+        string: "native args: ok"
+      program_abi+native_return:
+        type: file_contains
+        file: program_abi.txt
+        string: "native return: ok"
+      program_abi+compat_regs:
+        type: file_contains
+        file: program_abi.txt
+        string: "32-bit regs: ok"
+      program_abi+compat_exec:
+        type: file_contains
+        file: program_abi.txt
+        string: "32-bit exec: ok"
+      program_abi+compat_args:
+        type: file_contains
+        file: program_abi.txt
+        string: "32-bit args: ok"
+      program_abi+compat_return:
+        type: file_contains
+        file: program_abi.txt
+        string: "32-bit return: ok"
+
+static_files:
+  /tests/program_abi.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      fail=0
+      $BB chmod +x /test_executable
+      check() {
+        echo "$1"
+        [ "$1" = "$2" ] || { echo "expected: $2"; fail=1; }
+      }
+      for p in /test_executable /test_executable32; do
+        [ -e $p ] || continue
+        check "$($p many)" "test_many: -155"
+        check "$($p exec $BB echo $p "two words" end)" "$p two words end"
+      done
+      exit $fail

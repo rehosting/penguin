@@ -100,6 +100,23 @@ def _make_array_setter(attr, idx):
     return lambda obj, val: getattr(obj, attr).__setitem__(idx, val)
 
 
+def _narrow(accessors, sign_extend=False):
+    """The accessors of a 32-bit program's registers in a 64-bit pt_regs: reads
+    give the low 32 bits. MIPS and RISC-V need what is written sign-extended,
+    the rest zero-extended."""
+    def getter(get):
+        return lambda obj: get(obj) & 0xFFFFFFFF
+
+    def setter(set_):
+        def write(obj, val):
+            val = int(val) & 0xFFFFFFFF
+            if sign_extend and val & 0x80000000:
+                val |= 0xFFFFFFFF00000000
+            set_(obj, val)
+        return write
+    return {name: (getter(get), setter(set_)) for name, (get, set_) in accessors.items()}
+
+
 def param_type_is_64bit(param_type: Any, ffi: Any) -> bool:
     """Whether a function-parameter type (a dwarffi type dict, or an object with
     ``type_info``) is a 64-bit integer, which a 32-bit ABI passes as two words.
@@ -222,7 +239,7 @@ class PtRegsWrapper(Wrapper):
             entry[1](self._obj, value)
             return
 
-        # Fallback for normal attribute assignment (e.g., self._x86_delegate = ...)
+        # Fallback for normal attribute assignment
         super().__setattr__(name, value)
 
     def __dir__(self) -> List[str]:
@@ -759,10 +776,9 @@ class X86PtRegsWrapper(PtRegsWrapper):
         return None
 
     def in_kernel(self) -> bool:
-        # On x86, check CPL from eflags. CPL is in bits 12-13.
-        # CPL=0 is kernel mode.
-        eflags = self.get_register("eflags")
-        return eflags is not None and ((eflags >> 12) & 3) == 0
+        # The low two bits of CS are the privilege level; 0 is the kernel.
+        cs = self.get_register("cs")
+        return cs is not None and (cs & 3) == 0
 
 
 class X86_64PtRegsWrapper(PtRegsWrapper):
@@ -786,58 +802,7 @@ class X86_64PtRegsWrapper(PtRegsWrapper):
     _ACCESSORS["sp"] = _ACCESSORS["rsp"]
     _ACCESSORS["retval"] = _ACCESSORS["rax"]
 
-    def __init__(self, obj: Any, panda: Optional[Any] = None, extra_context: Optional[Dict] = None) -> None:
-        super().__init__(obj, panda=panda, extra_context=extra_context)
-        # Create a delegate for x86 (32-bit) mode access (but don't initialize it yet)
-        self._x86_delegate = None
-        # Flag to prevent recursion in _is_compatibility_mode
-        self._checking_mode = False
-
-    def _get_x86_delegate(self) -> 'X86PtRegsWrapper':
-        """
-        Get or create an X86PtRegsWrapper delegate for 32-bit compatibility mode access.
-        """
-        if self._x86_delegate is None:
-            self._x86_delegate = X86PtRegsWrapper(self._obj, panda=self._panda, extra_context=self._extra_context)
-        return self._x86_delegate
-
-    def _is_compatibility_mode(self) -> bool:
-        """
-        Check if the CPU is running in 32-bit compatibility mode
-        based on the code segment (CS) register value.
-
-        In 64-bit mode, CS is typically 0x33 for user-space and 0x10 for kernel-space.
-        In 32-bit compatibility mode, it's typically 0x23 for user-space.
-        This check is a heuristic based on these common values.
-        """
-        # Prevent recursion
-        if self._checking_mode:
-            return False
-
-        self._checking_mode = True
-        try:
-            # Check if the cs field is actually available in the structure
-            if hasattr(self._obj, "cs"):
-                # Heuristic: 64-bit user mode CS is 0x33. 64-bit kernel is 0x10.
-                # If it's not one of these, we assume it's compatibility mode (e.g., 0x23).
-                return self._obj.cs not in [0x33, 0x10]
-
-            # Fallback to using flags register if cs isn't directly accessible
-            elif hasattr(self._obj, "flags"):
-                # Check for VM86 mode flag in EFLAGS
-                return (self._obj.flags & (1 << 17)) != 0
-
-            # Default: assume not in compatibility mode if we can't determine
-            return False
-        finally:
-            self._checking_mode = False
-
     def get_register(self, reg_name: str) -> Optional[int]:
-        # Handle compatibility mode dispatch logic
-        if not self._checking_mode and self._is_compatibility_mode():
-            if reg_name in ["eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"]:
-                return self._get_x86_delegate().get_register(reg_name)
-
         # 32-bit partial access optimization
         if reg_name.startswith("e") and len(reg_name) == 3:
             r64_name = "r" + reg_name[1:]
@@ -848,11 +813,6 @@ class X86_64PtRegsWrapper(PtRegsWrapper):
         return super().get_register(reg_name)
 
     def set_register(self, reg_name: str, value: int) -> bool:
-        # For compatibility mode, consider delegating to x86 wrapper
-        if self._is_compatibility_mode() and reg_name in ["eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"]:
-            return self._get_x86_delegate().set_register(reg_name, value)
-
-        # Handle basic 32-bit registers for non-compatibility mode
         if reg_name.startswith("e") and len(reg_name) == 3:
             # For setting e-registers in 64-bit mode, we need to preserve upper 32 bits
             r64_name = "r" + reg_name[1:]
@@ -867,10 +827,7 @@ class X86_64PtRegsWrapper(PtRegsWrapper):
         return super().set_register(reg_name, value)
 
     def get_syscall_arg(self, num: int) -> Optional[int]:
-        """Get x86_64 syscall argument, considering compatibility mode"""
-        if self._is_compatibility_mode():
-            return self._get_x86_delegate().get_syscall_arg(num)
-
+        """Get x86_64 syscall argument"""
         # rdi, rsi, rdx, r10, r8, r9
         if num == 0:
             return self.get_register("rdi")
@@ -887,11 +844,7 @@ class X86_64PtRegsWrapper(PtRegsWrapper):
         return None
 
     def get_userland_arg(self, num: int) -> Optional[int]:
-        """Get x86_64 userland argument, considering compatibility mode"""
-        if self._is_compatibility_mode():
-            # In 32-bit compatibility mode, use x86 userland convention (stack-based)
-            return self._get_x86_delegate().get_userland_arg(num)
-
+        """Get x86_64 userland argument"""
         # Default x86_64 userland convention
         # rdi, rsi, rdx, rcx, r8, r9
         if num == 0:
@@ -917,13 +870,7 @@ class X86_64PtRegsWrapper(PtRegsWrapper):
         return self._read_memory(addr, 8, 'ptr')
 
     def get_syscall_number(self) -> Optional[int]:
-        """
-        Get syscall number, considering compatibility mode.
-        In x86_64, the syscall number is in orig_rax.
-        In compatibility mode, use x86 implementation.
-        """
-        if self._is_compatibility_mode():
-            return self._get_x86_delegate().get_syscall_number()
+        """Get syscall number from orig_rax"""
         return self.get_register("orig_rax")
 
     def _get_retaddr(self):
@@ -934,10 +881,9 @@ class X86_64PtRegsWrapper(PtRegsWrapper):
         return None
 
     def in_kernel(self) -> bool:
-        # On x86_64, check CPL from eflags. CPL is in bits 12-13.
-        # CPL=0 is kernel mode.
-        eflags = self.get_register("eflags")
-        return eflags is not None and ((eflags >> 12) & 3) == 0
+        # The low two bits of CS are the privilege level; 0 is the kernel.
+        cs = self.get_register("cs")
+        return cs is not None and (cs & 3) == 0
 
 
 class ArmPtRegsWrapper(PtRegsWrapper):
@@ -1028,85 +974,14 @@ class AArch64PtRegsWrapper(PtRegsWrapper):
     _ACCESSORS["fp"] = _ACCESSORS["x29"]
     _ACCESSORS["lr"] = _ACCESSORS["x30"]
 
-    def __init__(self, obj: Any, panda: Optional[Any] = None, extra_context: Optional[Dict] = None) -> None:
-        super().__init__(obj, panda, extra_context=extra_context)
-        self._arm_delegate = None
-        self._checking_mode = False
-
-    def _is_aarch32_mode(self) -> bool:
-        """
-        Check if the CPU is running in AArch32 (compatibility) mode
-        based on the PSTATE register.
-
-        PSTATE.nRW bit (bit 4) indicates the execution state:
-        - When 0, AArch64 state
-        - When 1, AArch32 state
-        """
-        # Prevent recursion
-        if self._checking_mode:
-            return False
-
-        self._checking_mode = True
-        try:
-            # Check pstate nRW bit (bit 4). 1 = 32-bit.
-            pstate = self._obj.pstate
-            return (pstate & 0x10) != 0
-        except (AttributeError, TypeError):
-            return False
-        finally:
-            self._checking_mode = False
-
-    def _get_arm_delegate(self) -> ArmPtRegsWrapper:
-        """
-        Get or create an ARM registers delegate for AArch32 mode access
-        """
-        if self._arm_delegate is None:
-            # Create delegate with our original object but use ARM wrapper
-            self._arm_delegate = ArmPtRegsWrapper(self._obj, panda=self._panda, extra_context=self._extra_context)
-        return self._arm_delegate
-
-    def get_register(self, reg_name: str) -> Optional[int]:
-        """
-        Get register value by name, handling AArch32 compatibility mode if needed
-        """
-        # Check if we're in AArch32 mode and the register is an ARM register
-        # Only do the mode check if we're not already checking the mode
-        if not self._checking_mode and reg_name.startswith("r"):
-            if self._is_aarch32_mode():
-                return self._get_arm_delegate().get_register(reg_name)
-
-        # For AArch64 registers, proceed with standard access
-        return super().get_register(reg_name)
-
-    def set_register(self, reg_name: str, value: int) -> bool:
-        """
-        Set register value by name, handling AArch32 compatibility mode if needed
-        """
-        # Check if we're in AArch32 mode and the register is an ARM register
-        if self._is_aarch32_mode() and reg_name.startswith("r"):
-            return self._get_arm_delegate().set_register(reg_name, value)
-
-        # For AArch64 registers, proceed with standard access
-        return super().set_register(reg_name, value)
-
     def get_syscall_arg(self, num: int) -> Optional[int]:
-        """Get AArch64 syscall argument, considering compatibility mode"""
-        if self._is_aarch32_mode():
-            # In AArch32 mode, use ARM syscall convention
-            return self._get_arm_delegate().get_syscall_arg(num)
-
-        # Default AArch64 syscall convention
+        """Get AArch64 syscall argument"""
         if 0 <= num < 8:  # x0-x7 for syscall args
             return self.get_register(f"x{num}")
         return None
 
     def get_userland_arg(self, num: int) -> Optional[int]:
-        """Get AArch64 userland argument, considering compatibility mode"""
-        if self._is_aarch32_mode():
-            # In AArch32 mode, use ARM userland convention
-            return self._get_arm_delegate().get_userland_arg(num)
-
-        # Default AArch64 userland convention
+        """Get AArch64 userland argument"""
         if 0 <= num < 8:  # x0-x7 for first 8 args
             return self.get_register(f"x{num}")
 
@@ -1121,13 +996,7 @@ class AArch64PtRegsWrapper(PtRegsWrapper):
         return self._read_memory(addr, 8, 'ptr')
 
     def get_syscall_number(self) -> Optional[int]:
-        """
-        Get syscall number, considering compatibility mode.
-        In AArch64, the syscall number is in syscallno.
-        In AArch32 mode, use ARM implementation.
-        """
-        if self._is_aarch32_mode():
-            return self._get_arm_delegate().get_syscall_number()
+        """Get syscall number from syscallno"""
         return self.get_register("syscallno")
 
     def _get_retaddr(self):
@@ -1210,10 +1079,9 @@ class MipsPtRegsWrapper(PtRegsWrapper):
         return self.get_register("ra")
 
     def in_kernel(self) -> bool:
-        # On MIPS, check status register KUc bit (bit 1)
+        # Status.KSU (bits 3-4) is 0 in the kernel and 2 in user mode.
         status = self.get_register("cp0_status")
-        # KUc == 0 means kernel mode.
-        return status is not None and ((status >> 1) & 1) == 0
+        return status is not None and (status & 0x18) == 0
 
 
 class Mips64PtRegsWrapper(MipsPtRegsWrapper):
@@ -1260,6 +1128,7 @@ class Mips64PtRegsWrapper(MipsPtRegsWrapper):
 
 class PowerPCPtRegsWrapper(PtRegsWrapper):
     """Wrapper for PowerPC pt_regs"""
+    _ALIGN_64BIT_ARGS = True
 
     _ACCESSORS = {}
 
@@ -1381,8 +1250,10 @@ class LoongArch64PtRegsWrapper(PtRegsWrapper):
 
     def get_syscall_arg(self, num: int) -> Optional[int]:
         """Get LoongArch64 syscall argument"""
-        if 0 <= num < 8:
-            # a0-a7 for syscall args
+        if num == 0:
+            # The kernel puts -ENOSYS in a0 before it runs the call.
+            return self.get_register("orig_a0")
+        if 0 < num < 8:
             return self.get_register(f"a{num}")
         return None
 
@@ -1462,7 +1333,10 @@ class Riscv32PtRegsWrapper(PtRegsWrapper):
 
     def get_syscall_arg(self, num: int) -> Optional[int]:
         """Get RISC-V 32-bit syscall argument"""
-        if 0 <= num < 8:  # a0-a7 for syscall args
+        if num == 0:
+            # The kernel puts -ENOSYS in a0 before it runs the call.
+            return self.get_register("orig_a0")
+        if 0 < num < 8:
             return self.get_register(f"a{num}")
         return None
 
@@ -1524,6 +1398,92 @@ class Riscv64PtRegsWrapper(Riscv32PtRegsWrapper):
         return self.get_register("ra")
 
 
+# --- 32-bit programs on a 64-bit kernel ---
+# The kernel's pt_regs is the 64-bit one, but the program follows the 32-bit
+# calling convention: 4-byte stack slots, and 64-bit values in two registers.
+# The 64-bit names (x0, rax, ...) still work.
+
+
+class _CompatMixin:
+    __slots__ = ()
+
+    @property
+    def _is_32bit(self) -> bool:
+        return True
+
+
+class I386OnX86_64PtRegsWrapper(_CompatMixin, X86PtRegsWrapper):
+    """An i386 program's registers on an x86_64 kernel"""
+    # ds and es are not in the 64-bit pt_regs, and gs is not the program's
+    _ACCESSORS = {**X86_64PtRegsWrapper._ACCESSORS, **_narrow({
+        name: acc for name, acc in X86PtRegsWrapper._ACCESSORS.items() if name not in ("ds", "es", "gs")})}
+
+
+class ArmOnAArch64PtRegsWrapper(_CompatMixin, ArmPtRegsWrapper):
+    """A 32-bit Arm program's registers on an arm64 kernel: r0-r14 are x0-x14"""
+    _ACCESSORS = {**AArch64PtRegsWrapper._ACCESSORS, **_narrow({
+        **{f"r{i}": AArch64PtRegsWrapper._ACCESSORS[f"x{i}"] for i in range(13)},
+        "sp": AArch64PtRegsWrapper._ACCESSORS["x13"],
+        "lr": AArch64PtRegsWrapper._ACCESSORS["x14"],
+        "pc": AArch64PtRegsWrapper._ACCESSORS["pc"],
+        "cpsr": AArch64PtRegsWrapper._ACCESSORS["pstate"],
+        "orig_r0": AArch64PtRegsWrapper._ACCESSORS["orig_x0"],
+        "retval": AArch64PtRegsWrapper._ACCESSORS["x0"],
+    })}
+
+
+class O32OnMips64PtRegsWrapper(_CompatMixin, MipsPtRegsWrapper):
+    """An o32 program's registers on a 64-bit MIPS kernel"""
+    _ACCESSORS = _narrow(MipsPtRegsWrapper._ACCESSORS, sign_extend=True)
+
+
+class PowerPC32OnPowerPC64PtRegsWrapper(_CompatMixin, PowerPCPtRegsWrapper):
+    """A 32-bit program's registers on a powerpc64 kernel"""
+    _ACCESSORS = {**PowerPCPtRegsWrapper._ACCESSORS, **_narrow({
+        name: acc for name, acc in PowerPCPtRegsWrapper._ACCESSORS.items() if name != "msr"})}
+
+
+class Riscv32OnRiscv64PtRegsWrapper(_CompatMixin, Riscv32PtRegsWrapper):
+    """A riscv32 program's registers on a riscv64 kernel"""
+    _ACCESSORS = _narrow(Riscv32PtRegsWrapper._ACCESSORS, sign_extend=True)
+
+
+_MIPS_THREAD_SIZE = 0x4000      # 64-bit kernel with 4 KiB pages
+_MIPS_TIF_32BIT_REGS = 1 << 22  # o32; n32 passes arguments as n64 does
+
+
+def _is_o32(panda: Any, regs: Any) -> bool:
+    """Whether these user registers belong to an o32 program. Nothing in them
+    says so: ask the task's thread_info, which is at the bottom of the kernel
+    stack that pt_regs is on."""
+    addr = getattr(regs, "_base_address", None)
+    if not addr or panda is None:
+        return False
+    flags = plugins.kffi.ffi.get_type("thread_info").fields["flags"].offset
+    raw = plugins.mem.read_bytes_panda(
+        panda.get_cpu(), (addr & ~(_MIPS_THREAD_SIZE - 1)) + flags, 8)
+    return bool(int.from_bytes(raw, panda.endianness) & _MIPS_TIF_32BIT_REGS)
+
+
+def _compat_class(klass: type, panda: Any, regs: Any) -> Optional[type]:
+    """The wrapper for a 32-bit program's registers on a 64-bit kernel, or None
+    if these are the kernel's or a 64-bit program's."""
+    if klass is X86_64PtRegsWrapper:
+        # User mode, and not the 64-bit code segment
+        return I386OnX86_64PtRegsWrapper if regs.cs & 3 and regs.cs != 0x33 else None
+    if klass is AArch64PtRegsWrapper:
+        return ArmOnAArch64PtRegsWrapper if regs.pstate & 0x10 else None
+    if klass is PowerPC64PtRegsWrapper:
+        # User mode (PR) without 64-bit mode (SF)
+        return PowerPC32OnPowerPC64PtRegsWrapper if regs.msr & (1 << 14) and not regs.msr >> 63 else None
+    if klass is Riscv64PtRegsWrapper:
+        # User mode (SPP clear) with UXL set to 32 bits
+        return Riscv32OnRiscv64PtRegsWrapper if regs.status & 0x300000100 == 0x100000000 else None
+    if klass is Mips64PtRegsWrapper and regs.cp0_status & 0x18 and _is_o32(panda, regs):
+        return O32OnMips64PtRegsWrapper
+    return None
+
+
 # --- Caching Factory ---
 
 _WRAPPER_CACHE = {
@@ -1574,6 +1534,7 @@ def get_pt_regs_wrapper(
     # Fast lookup from cache
     klass = _WRAPPER_CACHE.get(arch_name.lower())
     if klass:
+        klass = regs is not None and _compat_class(klass, panda, regs) or klass
         return klass(regs, panda, extra_context=extra_context)
 
     # Check for armel, armhf, etc.
