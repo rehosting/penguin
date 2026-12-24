@@ -25,6 +25,8 @@ from .project import MAX_CHARS, Project, ToolError, clean, page, tidy
 MAX_PARSE = 8 << 20
 MAX_LINE = 4096
 SQL_TIMEOUT = 10.0
+# Rows of a query are read until they are this big; far more than fits in an answer.
+MAX_ROWS_SIZE = 4 << 20
 
 
 def listing(proj: Project, folder: str, offset: int = 0, limit: int = 100) -> dict:
@@ -181,7 +183,13 @@ def query(proj: Project, folder: str, sql: str = "", limit: int = 100, timeout: 
         if rows.description is None:
             raise ToolError("the statement returns no rows; only SELECT is allowed")
         columns = [d[0] for d in rows.description]
-        found = rows.fetchmany(limit + 1)
+        found, size, more = [], 0, False
+        for row in rows:
+            if len(found) == limit or size > MAX_ROWS_SIZE:
+                more = True
+                break
+            found.append(list(row))
+            size += sum(len(v) for v in row if isinstance(v, (str, bytes)))
     except sqlite3.Error as e:
         if "interrupted" in str(e):
             raise ToolError(f"the query took more than {timeout:g} s and was stopped") from None
@@ -191,6 +199,6 @@ def query(proj: Project, folder: str, sql: str = "", limit: int = 100, timeout: 
     finally:
         timer.cancel()
         db.close()
-    out = page([list(r) for r in found[:limit]], 0, limit)
+    out = page(found, 0, limit)
     shown = out["items"]
-    return {"columns": tidy(columns), "rows": shown, "more": len(found) > len(shown)}
+    return {"columns": tidy(columns), "rows": shown, "more": more or len(found) > len(shown)}

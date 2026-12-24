@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import tarfile
 import time
+import tracemalloc
 
 import pytest
 import yaml
@@ -501,6 +502,18 @@ def test_query_only_reads(proj, db, sql):
             results.query(proj, "results/3", sql)
     assert open(db, "rb").read() == before
     assert not [f for f in os.listdir(os.path.dirname(db)) if f != "plugins.db"]
+
+
+def test_query_does_not_keep_many_big_rows(proj, db):
+    tracemalloc.start()
+    try:
+        got = results.query(proj, "results/3", "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r "
+                            "LIMIT 60) SELECT zeroblob(1000000) FROM r")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert got["rows"] and got["more"]
+    assert peak < 20_000_000
 
 
 def test_query_is_bounded_in_time_and_size(proj, db):
