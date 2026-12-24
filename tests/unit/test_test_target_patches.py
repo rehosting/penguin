@@ -235,6 +235,8 @@ KNOWN_UNRUN = {
 }
 
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "build.yaml"
+# The isolated fixtures of the guest-test cells and of the nightly stress run.
+CI_MATRIX = REPO_ROOT / "ci" / "matrix.yaml"
 # Workflows that run fixtures standalone with `test.py -t`: the per-PR one and
 # the nightly stress run (portal_mem_pressure, osi_churn).
 CI_WORKFLOWS = [CI_WORKFLOW,
@@ -242,8 +244,10 @@ CI_WORKFLOWS = [CI_WORKFLOW,
 
 
 def _standalone_ci_fixtures():
-    return set(re.findall(r"-t\s+(\S+\.yaml)",
-                          "\n".join(w.read_text() for w in CI_WORKFLOWS)))
+    text = "\n".join(w.read_text() for w in CI_WORKFLOWS)
+    named = {f"{f['name']}.yaml" for f in _load(CI_MATRIX)["fixtures"]
+             if f.get("cells") or f.get("split") or f["name"] in CI_WORKFLOWS[1].read_text()}
+    return named | set(re.findall(r"-t\s+(\S+\.yaml)", text))
 
 
 def _fixtures_run_somewhere():
@@ -297,8 +301,7 @@ def test_netbinds_announce_runs_standalone_in_ci():
     netbinds.yaml and netbinds_lifecycle.yaml both pin 0, and there is one
     scalar per run. `test.py -t` strips the other patches/tests entries, so the
     standalone job gets a config where its value actually applies."""
-    ci = CI_WORKFLOW.read_text()
-    assert "-t netbinds_announce.yaml" in ci
+    assert "netbinds_announce.yaml" in _standalone_ci_fixtures()
     # And it must NOT be back in the merged list, or it would break lifecycle.
     listed = {p.split("/")[-1] for p in (_load(BASE_CONFIG).get("patches") or [])}
     assert "netbinds_announce.yaml" not in listed
@@ -316,8 +319,7 @@ def test_entropy_unblock_runs_standalone_in_ci():
     per boot, so it cannot ride along in the merged suite -- which pins
     `deterministic`. Without a standalone job the branch a user is most likely
     to select would be the untested one."""
-    ci = CI_WORKFLOW.read_text()
-    assert "-t entropy_unblock.yaml" in ci
+    assert "entropy_unblock.yaml" in _standalone_ci_fixtures()
     listed = {p.split("/")[-1] for p in (_load(BASE_CONFIG).get("patches") or [])}
     assert "entropy_unblock.yaml" not in listed, \
         "in the merged suite it would fight entropy.yaml over random.mode"

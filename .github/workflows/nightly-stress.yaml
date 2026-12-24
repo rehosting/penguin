@@ -24,7 +24,7 @@ env:
   EXTERNAL_REGISTRY_PASS: 'PctyVGasz15Pn9M0yA9yMNwOawFaXnk3Tl4N'
 
 jobs:
-  # Same version computation as build.yaml's `version` job.
+  # Same version computation as build.yaml's `version` job (ci/version.sh).
   version:
     runs-on: ubuntu-latest
     outputs:
@@ -34,24 +34,7 @@ jobs:
         with:
           fetch-depth: 0
       - id: v
-        run: |
-          set -euo pipefail
-          describe="$(git describe --tags --long --dirty 2>/dev/null || true)"
-          if [ -z "$describe" ]; then
-            v="0.0.0.dev0"
-          else
-            dirty=""
-            case "$describe" in *-dirty) dirty=".dirty"; describe="${describe%-dirty}";; esac
-            hash="${describe##*-g}"; rest="${describe%-g*}"; dist="${rest##*-}"
-            base="${rest%-*}"; base="${base#v}"
-            if [ "$dist" = "0" ] && [ -z "$dirty" ]; then
-              v="$base"
-            else
-              maj="${base%%.*}"; r="${base#*.}"; min="${r%%.*}"; pat="${base##*.}"
-              v="${maj}.${min}.$((pat + 1)).dev${dist}+g${hash}${dirty}"
-            fi
-          fi
-          echo "v=$v" >> "$GITHUB_OUTPUT"
+        run: ci/version.sh
 
   build_container:
     needs: version
@@ -103,11 +86,21 @@ jobs:
       # Each fixture runs even if the one before it failed (!cancelled()).
       - name: portal_mem_pressure (${{ matrix.arch }} ${{ matrix.kernel }})
         if: ${{ !cancelled() }}
-        run: timeout 30m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t portal_mem_pressure.yaml
+        env:
+          ARCH: ${{ matrix.arch }}
+          KERNEL: ${{ matrix.kernel }}
+          IMAGE: rehosting/penguin:${{ github.sha }}
+        # Timeout and flags: the portal_mem_pressure entry in ci/matrix.yaml.
+        run: ci/test-target.sh "$ARCH" "$KERNEL" "$IMAGE" portal_mem_pressure
 
       - name: osi_churn (${{ matrix.arch }} ${{ matrix.kernel }})
         if: ${{ !cancelled() }}
-        run: timeout 30m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t osi_churn.yaml
+        env:
+          ARCH: ${{ matrix.arch }}
+          KERNEL: ${{ matrix.kernel }}
+          IMAGE: rehosting/penguin:${{ github.sha }}
+        # Timeout and flags: the osi_churn entry in ci/matrix.yaml.
+        run: ci/test-target.sh "$ARCH" "$KERNEL" "$IMAGE" osi_churn
 
       - name: Test Report
         uses: dorny/test-reporter@v2.1.1

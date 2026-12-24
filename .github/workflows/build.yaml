@@ -50,64 +50,14 @@ jobs:
       quarantined_cells: ${{ steps.cells.outputs.quarantined }}
       has_quarantine: ${{ steps.cells.outputs.has_quarantine }}
     steps:
-      # The guest-test matrix: every (arch, kernel) cell, plus isolated `-t`
-      # fixtures split out into a cell of their own (see SPLIT).
-      - id: cells
-        shell: python3 {0}
-        env:
-          # QUARANTINE: known-flaky cells. They still run on every PR and in
-          # the merge queue, and show their results there, but in
-          # run_tests_quarantined, which ci_gate does not need: a quarantined
-          # cell can neither fail the gate nor hold it up while it times out.
-          #
-          # Rules:
-          #   - One `arch/kernel` per line, then `#` and the OPEN issue that
-          #     tracks the flake. An entry without an issue fails this step.
-          #   - Remove the entry in the PR that fixes the issue (or once the
-          #     cell has been green for a while), so the list stays short.
-          #   - A quarantined cell's split-out fixtures are quarantined too.
-          #   - The list may be empty; lines that start with `#` are skipped.
-          QUARANTINE: |
-            # (no cells quarantined)
-        run: |
-          import json, os
-          ARCHES = ["armel", "mipsel", "mipseb", "mips64el", "mips64eb",
-                    "powerpc64", "loongarch64", "aarch64", "x86_64", "riscv64"]
-          # These only support 6.13 (NONDEFAULT_KERNEL_ARCHES in the runners).
-          ONLY_613 = {"powerpc64", "loongarch64", "riscv64"}
-          # Isolated `-t` fixtures that run in their own cell, in parallel with
-          # the main one, instead of after it. armel/4.10 is the slowest cell,
-          # so its fixture would otherwise add to the wall time of every run.
-          SPLIT = [{"arch": "armel", "kernel": "4.10", "fixture": "entropy_unblock"}]
-
-          cells = [{"arch": a, "kernel": k} for a in ARCHES for k in ("4.10", "6.13")
-                   if not (k == "4.10" and a in ONLY_613)] + SPLIT
-          key = lambda c: f"{c['arch']}/{c['kernel']}"
-
-          quarantine = {}
-          for line in os.environ["QUARANTINE"].splitlines():
-              cell, _, issue = line.partition("#")
-              if not cell.strip():
-                  continue
-              if not issue.strip():
-                  raise SystemExit(f"QUARANTINE entry {cell.strip()!r} names no issue")
-              quarantine[cell.strip()] = issue.strip()
-          unknown = sorted(set(quarantine) - {key(c) for c in cells})
-          if unknown:
-              raise SystemExit(f"QUARANTINE names cells that do not exist: {unknown}")
-
-          gated = [c for c in cells if key(c) not in quarantine]
-          held = [c for c in cells if key(c) in quarantine]
-          if not gated:
-              raise SystemExit("every cell is quarantined; ci_gate would test nothing")
-          for k, why in quarantine.items():
-              print(f"::notice::quarantined (report only): {k} -- {why}")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"gated={json.dumps({'include': gated})}\n")
-              out.write(f"quarantined={json.dumps({'include': held})}\n")
-              out.write(f"has_quarantine={'true' if held else 'false'}\n")
+      # Unconditional (it used to skip merge_group): the cells step below reads
+      # ci/matrix.yaml from the checkout.
       - uses: actions/checkout@v4
-        if: ${{ github.event_name != 'merge_group' }}
+      # The guest-test matrix: every (arch, kernel) cell, plus isolated `-t`
+      # fixtures split out into a cell of their own, and the QUARANTINE list
+      # -- all in ci/matrix.yaml, expanded by ci/matrix.py.
+      - id: cells
+        run: python3 ci/matrix.py cells
       - id: filter
         if: ${{ github.event_name != 'merge_group' }}
         uses: dorny/paths-filter@v3
@@ -157,33 +107,16 @@ jobs:
         python-version: "3.10.12"
     - name: Install dependencies
       if: ${{ needs.changes.outputs.run_lint == 'true' }}
-      run: pip install flake8 lintly markupsafe==2.0.1
+      run: ci/lint.sh deps
     - name: Lint with flake8
       if: ${{ needs.changes.outputs.run_lint == 'true' && github.event.pull_request.head.repo.full_name == github.repository }}
-      run: |
-        set -o pipefail
-        # --no-request-changes: post the annotations as a COMMENTED review rather
-        # than CHANGES_REQUESTED. A bot's changes-requested review counts toward
-        # reviewDecision and sticks until a human dismisses it -- Lintly never
-        # posts an approval to supersede its own, so fixing the lint does not
-        # clear it. The gate is unchanged: lintly still exits nonzero on violations, 
-        # so this step and  the required `lint` check still fail, and a check clears
-        # itself on the next push.
-        (flake8 | lintly --no-request-changes) 2>lintly.err || {
-          if grep -q 'diff exceeded the maximum number of lines' lintly.err; then
-            echo "Bypassing lint failure due to large diff."
-            exit 0
-          else
-            cat lintly.err
-            exit 1
-          fi
-        }
+      # flake8 | lintly --no-request-changes (see ci/lint.sh).
+      run: ci/lint.sh lintly
       env:
         LINTLY_API_KEY: ${{ secrets.GITHUB_TOKEN }}
     - name: External lint
       if: ${{ needs.changes.outputs.run_lint == 'true'  && github.event.pull_request.head.repo.full_name != github.repository }}
-      run: |
-        flake8
+      run: ci/lint.sh plain
 
   unit_tests:
     # Host-side pytest suite (tests/unit/test_*.py + pengutils): no PANDA,
@@ -238,9 +171,7 @@ jobs:
             cores = 4
       - name: Run host-side unit tests
         if: ${{ needs.changes.outputs.run_tests == 'true' }}
-        run: |
-          nix build .#checks.x86_64-linux.unit-tests -L --out-link result-unit-tests
-          cp result-unit-tests/unit-test-results.xml unit-test-results.xml
+        run: ci/unit-tests.sh
       - name: Unit test report
         uses: dorny/test-reporter@v2.1.1
         if: ${{ needs.changes.outputs.run_tests == 'true' && ((success() || failure()) && github.event.pull_request.head.repo.full_name == github.repository) }}
@@ -263,25 +194,7 @@ jobs:
         with:
           fetch-depth: 0
       - id: v
-        run: |
-          set -euo pipefail
-          describe="$(git describe --tags --long --dirty 2>/dev/null || true)"
-          if [ -z "$describe" ]; then
-            v="0.0.0.dev0"
-          else
-            dirty=""
-            case "$describe" in *-dirty) dirty=".dirty"; describe="${describe%-dirty}";; esac
-            hash="${describe##*-g}"; rest="${describe%-g*}"; dist="${rest##*-}"
-            base="${rest%-*}"; base="${base#v}"
-            if [ "$dist" = "0" ] && [ -z "$dirty" ]; then
-              v="$base"
-            else
-              maj="${base%%.*}"; r="${base#*.}"; min="${r%%.*}"; pat="${base##*.}"
-              v="${maj}.${min}.$((pat + 1)).dev${dist}+g${hash}${dirty}"
-            fi
-          fi
-          echo "Computed version: $v"
-          echo "v=$v" >> "$GITHUB_OUTPUT"
+        run: ci/version.sh
 
   # Build the penguin image from the Nix flake (flake.nix at the repo root) and
   # push it to Harbor as :<sha>, via the shared rehosting/ci reusable workflow
@@ -384,78 +297,36 @@ jobs:
 
       # A split-out fixture cell (matrix.fixture set) runs only its fixture;
       # the main cell for the same arch/kernel runs the boot and the suite.
+      # Timeouts, flags and which fixtures run where: ci/matrix.yaml.
       - name: Basic test for ${{ matrix.arch }} (kernel ${{ matrix.kernel }})
         if: ${{ needs.changes.outputs.run_tests == 'true' && !matrix.fixture }}
-        run: timeout 10m python3 $GITHUB_WORKSPACE/tests/integration/basic_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }}
+        env:
+          ARCH: ${{ matrix.arch }}
+          KERNEL: ${{ matrix.kernel }}
+          IMAGE: rehosting/penguin:${{ github.sha }}
+        run: ci/basic-target.sh "$ARCH" "$KERNEL" "$IMAGE"
 
+      # The merged suite, with --warn-report-only (see ci/test-target.sh).
       - name: Test for ${{ matrix.arch }} kernel ${{ matrix.kernel }}
         if: ${{ needs.changes.outputs.run_tests == 'true' && !matrix.fixture }}
-        # 12m (was 20m). Passing runs of this step took 2.4-9.2 min in the
-        # merge queue over 2026-10..12 (25 runs x 17 cells), the slow end when
-        # several queue runs share the runner nodes. A guest that stops
-        # printing is stopped well before this: test.py's --stall-timeout
-        # (180 s of console silence before the suite finished, crash or not)
-        # and --wedge-timeout (120 s after a crash splat) first write
-        # results/latest/stall_diagnostics.txt (vCPU registers over QMP,
-        # console tail) and name the running test in the job summary, then
-        # stop the run. This timeout is left for a guest that is slow but
-        # still printing.
-        # armel 4.10 keeps 25m: it is the slowest cell (about 12m on an idle
-        # pool), and when several merge-group runs share the runner pool every
-        # cell runs up to about 2x slower.
-        #
-        # --warn-report-only: kernel WARNs (and the W taint flag) are listed
-        # in the job summary and console_scan.xml but do not fail penguin's
-        # CI; crashes, BUG, KASAN, lockups etc. still do. The driver CI runs
-        # test.py without it, so a new WARN still fails there. Also passed to
-        # the isolated fixtures below.
-        run: timeout ${{ (matrix.arch == 'armel' && matrix.kernel == '4.10') && '25m' || '12m' }} python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} --warn-report-only
+        env:
+          ARCH: ${{ matrix.arch }}
+          KERNEL: ${{ matrix.kernel }}
+          IMAGE: rehosting/penguin:${{ github.sha }}
+        run: ci/test-target.sh "$ARCH" "$KERNEL" "$IMAGE"
 
-      # Fixtures that cannot live in the merged suite, run standalone on one
-      # combo. `test.py -t` strips every other patches/tests entry, so each of
-      # these gets an isolated config -- which is the point: they set a plugin
-      # arg the merged suite pins to a different value.
-      #
-      # See rehosting/penguin#940 for the full history.
-      #
-      # netbinds_announce needs announce_debounce_s: 5 while netbinds.yaml and
-      # netbinds_lifecycle.yaml both pin 0 (a nonzero window would swallow
-      # lifecycle's rapid bind/close cycles as pre-announce transients). One
-      # scalar, one run, so they are mutually exclusive by construction. Its
-      # origin commit (ca2feba5) said it was "wired into CI on one combo"; that
-      # job was never actually added, and a later commit (cae33ac8) instead put
-      # it in base_config.yaml misspelled with a hyphen -- which load_config
-      # only ERROR-logs, so it silently never ran at all. This is that job.
-      - name: Isolated fixture -- netbinds_announce (armel/6.13 only)
-        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'armel' && matrix.kernel == '6.13' && !matrix.fixture }}
-        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} --warn-report-only -t netbinds_announce.yaml
-
-      # random.mode is one scalar per boot and the merged suite pins
-      # `deterministic`, so the `unblock` branch of the penguin#918 patches --
-      # the mode a user picks when they want real randomness that merely does
-      # not block -- has no coverage there. On 4.10 it is a genuinely different
-      # return (extract_crng_user vs igloo_random_read_user), which is why this
-      # runs on 4.10 rather than 6.13. It runs in its own armel/4.10 cell
-      # (SPLIT in the `cells` step), in parallel with the main armel/4.10 cell,
-      # because that is the slowest cell and this would run after its suite.
-      - name: Isolated fixture -- entropy_unblock (armel/4.10 only)
-        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.arch == 'armel' && matrix.kernel == '4.10' && matrix.fixture == 'entropy_unblock' }}
-        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} --warn-report-only -t entropy_unblock.yaml
-
-      # String-filter hook churn on 2 vCPUs. core.smp is one value per boot,
-      # and the merged suite runs on 1 vCPU, so this runs on its own. The race
-      # it targets (a hook's pattern freed while another CPU matches it) needs
-      # a second CPU. Runs on the two 6.13 cells the driver CI also uses.
-      - name: Isolated fixture -- syscall_strfilter_smp (x86_64/6.13, aarch64/6.13)
-        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.kernel == '6.13' && (matrix.arch == 'x86_64' || matrix.arch == 'aarch64') && !matrix.fixture }}
-        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} --warn-report-only -t syscall_strfilter_smp.yaml
-
-      # Portal sysfs ops racing the kernel removing the netdev they target, on
-      # 2 vCPUs. Like syscall_strfilter_smp it needs core.smp: 2, so it can't
-      # join the merged suite; same two 6.13 cells.
-      - name: Isolated fixture -- sysfs_race_smp (x86_64/6.13, aarch64/6.13)
-        if: ${{ needs.changes.outputs.run_tests == 'true' && matrix.kernel == '6.13' && (matrix.arch == 'x86_64' || matrix.arch == 'aarch64') && !matrix.fixture }}
-        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t sysfs_race_smp.yaml
+      # Fixtures that cannot live in the merged suite, run standalone
+      # (`test.py -t`): the ones ci/matrix.yaml assigns to this cell (`cells:`),
+      # or, in a split-out cell, only matrix.fixture. A no-op in cells with
+      # none. See rehosting/penguin#940.
+      - name: Isolated fixtures for ${{ matrix.arch }} kernel ${{ matrix.kernel }}
+        if: ${{ needs.changes.outputs.run_tests == 'true' }}
+        env:
+          ARCH: ${{ matrix.arch }}
+          KERNEL: ${{ matrix.kernel }}
+          IMAGE: rehosting/penguin:${{ github.sha }}
+          FIXTURE: ${{ matrix.fixture }}
+        run: ci/cell-fixtures.sh "$ARCH" "$KERNEL" "$IMAGE" "$FIXTURE"
 
       # core.network: true for the whole guest. MIPS is the arch where the extra
       # NIC can leave another virtio device without an interrupt line.
@@ -572,7 +443,9 @@ jobs:
           install-cert: "false"
 
       - name: Compose test (armel)
-        run: timeout 8m python3 $GITHUB_WORKSPACE/tests/integration/compose/test.py --arch armel --image rehosting/penguin:${{ github.sha }}
+        env:
+          IMAGE: rehosting/penguin:${{ github.sha }}
+        run: ci/integration-test.sh compose "$IMAGE"
 
       - name: Compose debug info
         if: ${{ failure() }}
@@ -612,7 +485,9 @@ jobs:
           install-cert: "false"
 
       - name: QMP hook test
-        run: timeout 10m python3 $GITHUB_WORKSPACE/tests/integration/qmp_hook/test.py --image rehosting/penguin:${{ github.sha }}
+        env:
+          IMAGE: rehosting/penguin:${{ github.sha }}
+        run: ci/integration-test.sh qmp_hook "$IMAGE"
 
   # The portable image is built and pushed only at release time
   # (publish.yaml's build-portable), so nothing on a PR ever exercised the
@@ -648,7 +523,7 @@ jobs:
           install-url: https://releases.nixos.org/nix/nix-2.31.2/install
           enable-kvm: false
       - name: Build the portable image
-        run: nix build .#portableImage -L --no-link
+        run: ci/portable-image.sh
       # The runners share one persistent Nix store, and every image build adds
       # store paths that no other commit will reuse (image tarball,
       # customisation layer, relocated root). Delete this job's own ones now
@@ -717,12 +592,7 @@ jobs:
       # build hash (rehosting/penguin:<hash>), so concurrent jobs on the shared
       # docker daemon cannot overwrite it and this job can remove it at the end.
       - name: Build the docs image
-        run: |
-          set -euxo pipefail
-          stream=$(nix build .#docsImageStream -L --no-link --print-out-paths)
-          ref=$("$stream" | docker load | tee /dev/stderr | sed -n 's/^Loaded image: //p')
-          test -n "$ref"
-          echo "DOCS_IMAGE=$ref" >> "$GITHUB_ENV"
+        run: ci/docs-image.sh build
       - uses: actions/setup-python@v6
         with:
           python-version: "3.10.12"
@@ -731,11 +601,11 @@ jobs:
       # The same command docs.yaml runs. test.py asserts the PDF exists, so a
       # missing LaTeX package fails here rather than after a release.
       - name: Render the docs (HTML + PDF)
-        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py -i "$DOCS_IMAGE" --docs-only
+        run: ci/docs-image.sh render "$DOCS_IMAGE"
       - name: Remove the docs image from the docker daemon
         if: ${{ always() && env.DOCS_IMAGE != '' }}
         continue-on-error: true
-        run: docker image rm "$DOCS_IMAGE" || true
+        run: ci/docs-image.sh remove "$DOCS_IMAGE"
       # The runners share one persistent Nix store, and every image build adds
       # store paths that no other commit will reuse (image tarball,
       # customisation layer, relocated root). Delete this job's own ones now
@@ -784,7 +654,9 @@ jobs:
           install-cert: "false"
 
       - name: Front door test
-        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/frontdoor/test.py --image rehosting/penguin:${{ github.sha }}
+        env:
+          IMAGE: rehosting/penguin:${{ github.sha }}
+        run: ci/integration-test.sh frontdoor "$IMAGE"
 
       - name: Front door debug info
         if: ${{ failure() }}
@@ -825,7 +697,9 @@ jobs:
           install-cert: "false"
 
       - name: Resilience test
-        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/resilience/test.py --image rehosting/penguin:${{ github.sha }}
+        env:
+          IMAGE: rehosting/penguin:${{ github.sha }}
+        run: ci/integration-test.sh resilience "$IMAGE"
 
       - name: Resilience debug info
         if: ${{ failure() }}
