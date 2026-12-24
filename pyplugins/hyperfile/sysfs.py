@@ -192,17 +192,31 @@ class Sysfs(Plugin):
         elif e.kind == "defer":
             self._defer(fname, sysfs_file, mode,
                         f"/sys/{e.path} does not exist yet")
-        elif e.kind == "gone":
-            # The parent id went stale (e.g. ip link del); re-resolve later.
-            parent = e.path.rsplit("/", 1)[0] if "/" in e.path else ""
-            self._forget_dirs(parent or e.path)
-            self._defer(fname, sysfs_file, mode,
-                        f"the kernel removed the parent of /sys/{e.path}")
         else:
             self.logger.error(f"Skipping sysfs '{fname}': {e}")
 
     def _register_one(self, fname: str, sysfs_file: SysFile, mode: int) -> Generator:
-        """Register one sysfs file; failures are logged, never raised."""
+        """
+        Register one sysfs file; failures are logged, never raised.
+
+        A cached dir id goes stale when the kernel removes the dir (ip link
+        del), and the ids above it may be stale too. If the interface is back
+        already, no later netdev event says so. So walk the path again at once:
+        each try drops at least one stale id, and ends with the file created or
+        with -EAGAIN for an interface that doesn't exist.
+        """
+        for _ in range(fname.count("/") + 1):
+            gone = yield from self._try_register(fname, sysfs_file, mode)
+            if not gone:
+                return
+            self._forget_dirs(gone)
+        self._defer(fname, sysfs_file, mode, f"the kernel removed /sys/{gone}")
+
+    def _try_register(self, fname: str, sysfs_file: SysFile, mode: int) -> Generator:
+        """
+        One try for _register_one(). Returns the path of a cached dir that the
+        kernel has removed, else None (created, or the failure was handled).
+        """
         # Require at least one directory level (e.g., "foo/bar")
         norm_path = fname.strip("/")
         if "/" not in norm_path:
@@ -215,6 +229,8 @@ class Sysfs(Plugin):
         try:
             parent_id = yield from self._get_or_create_sysfs_dir(parent_dir)
         except SysfsDirError as e:
+            if e.kind == "gone":
+                return e.path.rsplit("/", 1)[0]
             self._dir_failed(fname, sysfs_file, mode, e)
             return
 
@@ -256,9 +272,7 @@ class Sysfs(Plugin):
         elif kind == "defer":
             self._defer(fname, sysfs_file, mode, f"/sys/{parent_dir} is not ready")
         elif kind == "gone":
-            self._forget_dirs(parent_dir)
-            self._defer(fname, sysfs_file, mode,
-                        f"the kernel removed /sys/{parent_dir}")
+            return parent_dir
         else:
             self.logger.error(
                 f"Failed to register sysfs '{fname}' "

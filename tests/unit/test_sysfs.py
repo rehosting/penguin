@@ -400,7 +400,10 @@ def test_enoent_parent_gone_forgets_cache_and_defers(tmp_path, portal_isf):
                                   "devices/virtual/net/n2": 4,
                                   "devices/virtual/net/n2/sub": 5})
     lp.plugin.register_sysfs(_FakeSysFile("devices/virtual/net/n2/portal_d"))
-    drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[_u64(-ENOENT)])
+    # The file op, then n2 is looked up again at once: not there.
+    _r, y = drive(lp.plugin._hypersysfs_interrupt_handler(),
+                  responses=[_u64(-ENOENT), _u64(-EAGAIN)], collect=True)
+    assert _ops(y) == ["file", "dir"]
     assert "devices/virtual/net/n2" not in lp.plugin._sysfs_dirs
     assert "devices/virtual/net/n2/sub" not in lp.plugin._sysfs_dirs
     assert lp.plugin._sysfs_dirs["devices/virtual/net"] == 3
@@ -418,9 +421,34 @@ def test_enoent_on_dir_op_forgets_the_parent(tmp_path, portal_isf):
     lp = _load_ev(tmp_path, portal_isf, portal=portal)
     lp.plugin._sysfs_dirs.update({"class": 1, "class/net": 2, "class/net/eth9": 3})
     lp.plugin.register_sysfs(_FakeSysFile("class/net/eth9/newdir/f"))
-    drive(lp.plugin._hypersysfs_interrupt_handler(), responses=[_u64(-ENOENT)])
+    drive(lp.plugin._hypersysfs_interrupt_handler(),
+          responses=[_u64(-ENOENT), _u64(-EAGAIN)])
     assert "class/net/eth9" not in lp.plugin._sysfs_dirs
     assert lp.plugin._sysfs_dirs["class/net"] == 2
+
+
+def test_every_stale_level_is_resolved_again_without_an_event(tmp_path, portal_isf):
+    # br0 was deleted and is back, so br0's id and br0/bridge's are both stale
+    # and br0's netdev event is already over.
+    lp = _load_ev(tmp_path, portal_isf)
+    lp.plugin._sysfs_dirs.update({"class": 1, "class/net": 2, "class/net/br0": 3,
+                                  "class/net/br0/bridge": 4})
+    lp.plugin.register_sysfs(_FakeSysFile("class/net/br0/bridge/f"))
+    _r, y = drive(lp.plugin._hypersysfs_interrupt_handler(),
+                  responses=[_u64(-ENOENT), _u64(-ENOENT), 13, 14, 15], collect=True)
+    # the file, bridge below the old br0, then br0, bridge and the file
+    assert _ops(y) == ["file", "dir", "dir", "dir", "file"]
+    assert lp.plugin._deferred_sysfs == {}
+    assert lp.plugin._sysfs_dirs["class/net/br0/bridge"] == 14
+
+
+def test_parent_that_keeps_disappearing_is_deferred(tmp_path, portal_isf):
+    lp = _load_ev(tmp_path, portal_isf)
+    lp.plugin.register_sysfs(_FakeSysFile("a/b/f"))
+    drive(lp.plugin._hypersysfs_interrupt_handler(),
+          responses=[1, 2, _u64(-ENOENT)] + [3, _u64(-ENOENT)] * 5)
+    assert "a/b/f" in lp.plugin._deferred_sysfs
+    assert lp.plugin.logger.at("error") == []
 
 
 def test_other_errno_is_an_error_not_deferred(tmp_path, portal_isf):
