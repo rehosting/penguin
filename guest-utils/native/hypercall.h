@@ -163,17 +163,42 @@ static inline unsigned long igloo_hypercall4(unsigned long num, unsigned long ar
 }
 
 #ifdef MAGIC_VALUE
+#include <string.h>
+
+/* The host could not read our memory: touch it and call again. */
 #define RETRY 0xDEADBEEF
+/* Size of the output buffer, the last pointer of an hc() call. */
+#define HC_OUTPUT_SIZE 0x1000
+#define HC_PAGE 0x1000
+
+/*
+ * Touch every page the host will use: the pointer array s, the strings
+ * s[0..len-2] and the output buffer s[len-1]. The host reads them through the
+ * CPU's address translation, which on MIPS is only the TLB, so a page can be
+ * mapped and still be out of its reach until we use it again.
+ */
+static inline void hc_touch(void **s, int len) {
+    volatile char *out = s[len - 1];
+    for (int i = 0; i < len - 1; i++) {
+        const volatile char *p = s[i];
+        size_t n = strlen(s[i]) + 1;
+        for (size_t off = 0; off < n; off += HC_PAGE)
+            (void)p[off];
+        (void)p[n - 1];
+    }
+    for (int off = 0; off < HC_OUTPUT_SIZE; off += HC_PAGE)
+        out[off] = out[off];
+    out[HC_OUTPUT_SIZE - 1] = out[HC_OUTPUT_SIZE - 1];
+    /* The array last: it is the first thing the host reads. */
+    for (int i = 0; i < len; i++)
+        (void)*(void *volatile *)&s[i];
+}
+
+/* The host bounds the number of retries. */
 static inline int hc(int hc_type, void **s,int len) {
-    uint64_t ret = hc_type;
-    int y = 0;
+    uint64_t ret;
     do {
-        ret = MAGIC_VALUE;
-        volatile int x = 0;
-        for(int i = 0; i< len; i++) {
-            x |= *(((int*)s[i])+y);
-        }
-        y++;
+        hc_touch(s, len);
         ret = igloo_hypercall3(MAGIC_VALUE,(unsigned long)hc_type,(unsigned long)s,(unsigned long)len);
     } while (ret == RETRY);
 

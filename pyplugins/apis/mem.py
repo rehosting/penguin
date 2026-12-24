@@ -672,7 +672,8 @@ class Mem(Plugin):
 
         return None if required else ""
 
-    def read_str_panda(self, cpu, addr: Union[int, Ptr]) -> str:
+    def read_str_panda(self, cpu, addr: Union[int, Ptr],
+                       required: bool = False) -> str:
         """
         Read a null-terminated string from guest memory using PANDA only.
 
@@ -685,6 +686,10 @@ class Mem(Plugin):
         cpu  : Any (CPUState)
         addr : int or Ptr
             Address to read from.
+        required : bool, optional
+            Raise ``ValueError`` if a page of the string cannot be read.
+            Default False: the string comes back cut at that page (empty if it
+            is the first), indistinguishable from a short one.
 
         Returns
         -------
@@ -711,6 +716,8 @@ class Mem(Plugin):
             try:
                 chunk = self.read_bytes_panda(cpu, curr_addr, to_read)
             except ValueError:
+                if required:
+                    raise
                 self.logger.debug(f"PANDA read failed at {curr_addr:#x}")
                 break
             if not chunk:
