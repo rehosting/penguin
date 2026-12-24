@@ -130,3 +130,35 @@ def test_portal_other_commands_still_get_none_for_write_ok(tmp_path, igloo_ko_is
     regs["op"] = hop.HYPER_RESP_WRITE_OK
     assert wrapped() == "done"
     assert seen == [None]
+
+
+def test_write_str_ends_the_string(tmp_path, igloo_ko_isf):
+    m = _mem(tmp_path, igloo_ko_isf)
+    count, cmds = _drive(m.write_str(0x1000, "caf\xe9"), [True])
+    assert (count, bytes(cmds[0].data)) == (5, b"caf\xe9\0")
+    count, cmds = _drive(m.write_str(0x1000, b"ab", null_terminate=False), [True])
+    assert (count, bytes(cmds[0].data)) == (2, b"ab")
+
+
+def test_copy_buf_guest_sends_all_of_a_large_buffer(tmp_path, igloo_ko_isf):
+    """The guest allocates the whole size but copies only the first region."""
+    m = _mem(tmp_path, igloo_ko_isf, rsize=16)
+    data = bytes(range(40))
+    addr, cmds = _drive(m.copy_buf_guest(data), [0x8000, True, True])
+    assert addr == 0x8000
+    assert cmds[0].size == 40
+    assert [(c.addr, bytes(c.data)) for c in cmds] == [
+        (0, data[:16]), (0x8010, data[16:32]), (0x8020, data[32:])]
+
+
+def test_copy_buf_guest_without_memory(tmp_path, igloo_ko_isf):
+    m = _mem(tmp_path, igloo_ko_isf, rsize=16)
+    addr, cmds = _drive(m.copy_buf_guest(bytes(40)), [0])
+    assert addr == 0 and len(cmds) == 1
+
+
+def test_read_ptr_array_splits_the_reply(tmp_path, igloo_ko_isf):
+    m = _mem(tmp_path, igloo_ko_isf)
+    for reply, strings in [(b"ls\0-l\0/tmp\0", ["ls", "-l", "/tmp"]),
+                           (b"ls\0cut of", ["ls"]), (None, [])]:
+        assert _drive(m.read_ptr_array(0x1000), [reply])[0] == strings

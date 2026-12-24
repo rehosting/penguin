@@ -178,6 +178,31 @@ def test_created_device_is_not_recorded(tmp_path, portal_isf):
     assert _failures_file(tmp_path) == {}
 
 
+@pytest.mark.parametrize("attrs, expected", [
+    ({}, dict(size=0, mode=0o666, support_mmap=0, is_block=0, logical_block_size=512,
+              poll_interval_ms=0)),
+    (dict(SIZE=0x20000, MODE=0o600, SUPPORT_MMAP=True, IS_BLOCK=True, LOGICAL_BLOCK_SIZE=4096,
+          POLL_INTERVAL_MS=250),
+     dict(size=0x20000, mode=0o600, support_mmap=1, is_block=1, logical_block_size=4096,
+          poll_interval_ms=250)),
+])
+def test_the_request_describes_the_device(tmp_path, portal_isf, attrs, expected):
+    lp = _load(tmp_path, portal_isf)
+    requests = []
+    lp.manager.kffi.new = lambda name, data: requests.append((name, data)) or _KFFI.REQ
+    lp.plugin._make_ops_struct = lambda f: (yield from ()) or {"read": 1}
+    lp.plugin._dev_dirs["mtd"] = 9
+    f = _FakeDevFile("/dev/mtd/0")
+    f._is_overridden = lambda op: True  # it has an mmap() of its own
+    for name, value in attrs.items():
+        setattr(f, name, value)
+    drive(lp.plugin._register_devfs([("mtd/0", f, 90, 2)]), responses=[5])
+    (name, data), = requests
+    assert name == "struct portal_devfs_create_req"
+    assert data == dict(name=b"0", major=90, minor=2, ops={"read": 1}, replace=1, parent_id=9,
+                        **expected)
+
+
 # --- errno contract: refusals are warnings, other failures errors ---------- #
 class _RecLogger:
     def __init__(self):

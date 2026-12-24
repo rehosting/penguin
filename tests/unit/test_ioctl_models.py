@@ -97,6 +97,14 @@ def test_dispatcher_routes_to_write_data_handler(env):
     assert rv == 0 and writes == [(0x4000, b"XY")]
 
 
+def test_write_data_handler_skips_null_pointer(env):
+    mod, _ = env
+    disp = mod.IoctlDispatcher(
+        ioctl_handlers={7: mod.IoctlWriteData(data=b"XY", val=5)})
+    rv, writes = _ioctl(env, disp, cmd=7, arg=0)
+    assert rv == 5 and writes == []
+
+
 def test_compat_dispatcher_matches_and_falls_back(env):
     mod, mem = env
     disp = mod.CompatIoctlDispatcher(

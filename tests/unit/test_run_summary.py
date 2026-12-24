@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from penguin import run_summary
 from penguin.run_summary import (
     MAX_SUGGESTIONS,
     SUMMARY_SCHEMA_VERSION,
@@ -422,6 +423,15 @@ def test_portal_drops_from_console(tmp_path):
     (tmp_path / "console.log").write_text(CONSOLE_WITH_DROPS)
     summary = build_run_summary(str(tmp_path), SCORES)
     assert summary["portal_dropped"] == 57
+
+
+def test_portal_drops_warning_names_each_call_once(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(run_summary.logger, "warning", lambda msg, *a: seen.append(msg))
+    (tmp_path / "console.log").write_text(CONSOLE_WITH_DROPS + CONSOLE_WITH_DROPS)
+    build_run_summary(str(tmp_path), SCORES)
+    assert len(seen) == 1
+    assert "at least 57 portal calls (proc_exit, kprobe_enter, syscall_enter)" in seen[0]
 
 
 def test_portal_drops_zero_when_console_has_none(tmp_path):

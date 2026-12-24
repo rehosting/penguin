@@ -93,6 +93,14 @@ def test_record_overwrites_at_offset(env):
     assert rec.written_data == b"XYCD"
 
 
+def test_record_keeps_what_follows_the_written_part(env):
+    mod, _ = env
+    rec = mod.WriteRecord()
+    _write(env, rec, payload=b"ABCDEFGH", offset=0)
+    _write(env, rec, payload=b"xy", offset=3)
+    assert rec.written_data == b"ABCxyFGH"
+
+
 def test_record_zero_pads_gap_before_offset(env):
     mod, _ = env
     rec = mod.WriteRecord()

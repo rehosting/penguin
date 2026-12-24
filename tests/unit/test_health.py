@@ -45,3 +45,13 @@ def test_health_writes_device_and_proc_lists(tmp_path):
     procs = (tmp_path / "health_procs.txt").read_text().split()
     assert devs == ["/dev/mtd0"]           # /etc/passwd not a device
     assert procs == ["/sbin/init"]
+
+
+def test_health_counts_a_bound_port_once_per_ip_version(tmp_path):
+    lp = _load_health(tmp_path)
+    for event, port in [("igloo_ipv4_bind", 80), ("igloo_ipv4_bind", 80),
+                        ("igloo_ipv6_bind", 80), ("igloo_ipv6_bind", 80), ("igloo_ipv4_bind", 443)]:
+        lp.dispatch(event, None, port, True)
+    lp.finalize()
+    counts = yaml.safe_load((tmp_path / "health_final.yaml").read_text())
+    assert counts["nbound_sockets"] == 3

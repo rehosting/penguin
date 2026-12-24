@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import test_kvm_runner_final as runner
-from penguin import penguin_run
+from penguin import manager, penguin_run
 
 
 @pytest.fixture
@@ -69,3 +69,56 @@ def test_visible_or_absent_debug_messages_do_not_warn(cmdline):
     logger = MagicMock()
     penguin_run.check_kernel_quiet(cmdline, logger)
     logger.warning.assert_not_called()
+
+
+def test_a_timeout_argument_overrides_the_config(boot):
+    boot(timeout=300)
+    conf = penguin_run.load_config.return_value
+    assert conf["core"]["timeout"] == 300
+    with pytest.raises(runner._StopAfterSelection):
+        penguin_run.run_config("/fake/proj", "/fake/config.yaml", "/fake/out", timeout=20)
+    assert conf["core"]["timeout"] == 20
+
+
+def test_an_ordinary_run_restores_no_snapshot(boot):
+    argv, _, _ = boot()
+    assert "-loadvm" not in argv
+
+
+@pytest.mark.parametrize("given, expected", [
+    ({}, dict(init=None, timeout=None, show_output=False, verbose=False, resolved_kernel=None)),
+    (dict(init="/sbin/init", timeout=90, show_output=True, verbose=True, resolved_kernel="/k/vmlinux"),) * 2,
+    (dict(timeout=90),
+     dict(init=None, timeout=90, show_output=False, verbose=False, resolved_kernel=None)),
+    (dict(resolved_kernel="/k/vmlinux"),
+     dict(init=None, timeout=None, show_output=False, verbose=False, resolved_kernel="/k/vmlinux")),
+])
+def test_the_runner_and_the_emulation_agree_on_the_options(tmp_path, monkeypatch, given, expected):
+    """PandaRunner passes its options to penguin_run on the command line, by
+    position; penguin_run.main must read back what was given."""
+    conf = tmp_path / "config.yaml"
+    conf.write_text("")
+    (tmp_path / ".ran").touch()
+    cmds = []
+
+    def spawn(cmd, env=None):
+        cmds.append(cmd)
+        return MagicMock(returncode=0)
+
+    guard = MagicMock(stop_signal=None, spawn=spawn)
+    monkeypatch.setattr(manager, "GRACEFUL_STOP", guard)
+    manager.PandaRunner().run(str(conf), str(tmp_path), str(tmp_path), **given)
+
+    seen = {}
+
+    def run_config(proj_dir, config, out_dir, logger, init, timeout, show_output, verbose,
+                   resolved_kernel):
+        seen.update(init=init, timeout=timeout, show_output=show_output, verbose=verbose,
+                    resolved_kernel=resolved_kernel, dirs=(proj_dir, config, out_dir))
+
+    monkeypatch.setattr(penguin_run, "run_config", run_config)
+    monkeypatch.setattr(penguin_run, "_defer_stop_signals", lambda: None)
+    monkeypatch.setattr("sys.argv", cmds[0][2:])
+    penguin_run.main()
+    assert seen.pop("dirs") == (str(tmp_path), str(conf), str(tmp_path))
+    assert seen == expected
