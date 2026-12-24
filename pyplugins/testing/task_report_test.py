@@ -45,11 +45,15 @@ class TaskReportTest(Plugin):
                             "clock_nanosleep_time32"), "")}
         if report["incomplete"]:
             yield f"incomplete: {report['incomplete']}"
-        # 64-bit MIPS 6.13 kernels can stop counting CPU time (see task_report.yaml).
-        # The report must say so then, and give no times.
+        # On MIPS the scheduler clock can stand still (see task_report.yaml).
+        # The report must then give no times, and its own numbers must show it.
         counted = "cpu_ms" not in report["missing"]
-        if not counted and not report["arch"].startswith("mips64"):
+        if not counted and not report["arch"].startswith("mips"):
             yield f"no CPU times: {report['missing']['cpu_ms']}"
+        ticks, clock = report["timer_ticks"], report["scheduler_clock_seconds"]
+        # All of these kernels have at least 100 ticks a second, at most 250.
+        if not counted and clock >= ticks * 0.005 or counted and clock < (ticks - 1) * 0.002:
+            yield f"the clock advanced {clock} s in {ticks} ticks, missing: {report['missing']}"
         for pid in (reader, listener, sleeper, spinner):
             task = by_pid.get(pid)
             if task is None:

@@ -40,9 +40,11 @@ static_files:
       $B sleep 1000 &
       sleeper=$!
       $B sleep 1    # let them get to their waits before the busy loop starts
-      # Real-time priority for this script, not for the busy loop: on 64-bit
-      # MIPS 6.13 kernels the scheduler clock can stand still, and then a busy
-      # process keeps all others of its priority off the CPU. Kernels with
+      # Real-time priority for this script, not for the busy loop: on MIPS the
+      # scheduler clock can stand still, and then a busy process keeps all
+      # others of its priority off the CPU. It is a 32-bit counter that wraps
+      # after 27 s. 64-bit 6.13 kernels don't handle the wrap; others miss it
+      # if they get less than half of their timer ticks. Kernels with
       # CONFIG_RT_GROUP_SCHED may refuse; they are not affected.
       $B chrt -f -p 1 $$ || echo "no real-time priority"
       # not a shell loop: Penguin's shell makes system calls to trace each line

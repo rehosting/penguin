@@ -15,6 +15,11 @@ How it works
 - ``drain_before_unload`` runs once, before any plugin's ``uninit``, however
   the run ends. The guest is paused for one sample, runs for ``INTERVAL``
   seconds, and is paused for a second one. The difference is the CPU time.
+- The kernel measures CPU time with its scheduler clock. If that stood still
+  between the samples, the report says so instead of giving wrong times. On
+  MIPS the clock is a 32-bit counter that wraps after 27 s, and the kernel
+  timer that handles the wrap never starts (64-bit 6.13) or comes too late (a
+  guest that gets less than half of its timer ticks, on a busy host).
 - The walk follows ``init_task``'s task list and each process's thread list,
   with the struct layouts Penguin ships for its kernels.
 - Everything is bounded: tasks per walk, seconds per walk, and seconds
@@ -75,6 +80,7 @@ class TaskReport(Plugin):
         self.kffi = plugins.kffi
         self.mem = plugins.mem
         self.cpu = None
+        self._tick_seconds = 0.0
         self._syscall_names = {}
 
     # ---- the report ----
@@ -86,7 +92,7 @@ class TaskReport(Plugin):
         """Write a report of the guest's tasks now to ``name`` in the results
         folder. Not from a guest callback: the vCPU must be free to pause."""
         start = time.monotonic()
-        # Each sample: (time, kernel timer ticks, {address: task}, problem)
+        # Each sample: (time, kernel timer ticks, {address: task}, problem, scheduler clock in ns)
         samples = []
         problem = None
         try:
@@ -126,20 +132,21 @@ class TaskReport(Plugin):
         missing = {}
         if not self._layout_known():
             missing["syscall, file"] = f"saved registers are not decoded on {self.panda.arch_name}"
-        tasks, seconds, ticks = [], None, None
+        tasks, seconds, ticks, clock = [], None, None, None
         if samples:
-            when, tick, found, walk_problem = samples[-1]
+            when, tick, found, walk_problem, clock_ns = samples[-1]
             problem = problem or walk_problem
             before = {}
             if len(samples) > 1:
                 before = samples[0][2]
                 seconds = round(when - samples[0][0], 3)
                 ticks = tick - samples[0][1]
+                if None not in (clock_ns, samples[0][4]):
+                    clock = round((clock_ns - samples[0][4]) / 1e9, 3)
             else:
                 missing["cpu_ms"] = "only one sample" + ("" if problem else ": the guest was already stopped")
             if found and not any("on_cpu" in t for t in found.values()):
                 missing["on_cpu"] = "not recorded by this single-CPU kernel"
-            was_on_cpu = any(t.get("on_cpu") for t in before.values())
             for addr, task in found.items():
                 old = before.get(addr)
                 if old and old["pid"] == task["pid"]:
@@ -149,12 +156,12 @@ class TaskReport(Plugin):
                 if not task.get("on_cpu"):
                     task.pop("on_cpu", None)
                 tasks.append(task)
-            if ticks and ticks > 1 and was_on_cpu and all(t["cpu_ms"] == 0 for t in tasks):
-                # The task that was on the CPU ran on, and the kernel charges
-                # it at the next tick or switch, unless its scheduler clock
-                # stands still (64-bit MIPS 6.13 kernels do this after their
-                # 32-bit counter wraps, 27 s into the run).
-                missing["cpu_ms"] = "the kernel's scheduler clock stood still, so it counted no CPU time"
+            # Every tick updates the scheduler clock, so it must have moved on
+            # by the time between the first and the last tick. All CPU times
+            # are differences of this clock.
+            if clock is not None and clock < (ticks - 1) * self._tick_seconds / 2:
+                missing["cpu_ms"] = (f"the kernel's scheduler clock stood still: it advanced {clock:g} s "
+                                     f"in {ticks} timer ticks")
                 for task in tasks:
                     task["cpu_ms"] = None
             tasks.sort(key=lambda t: "kernel" in t)     # stable: firmware first
@@ -165,6 +172,7 @@ class TaskReport(Plugin):
             "missing": missing,
             "sample_seconds": seconds,
             "timer_ticks": ticks,
+            "scheduler_clock_seconds": clock,
             "tasks": tasks,
         }
 
@@ -218,13 +226,26 @@ class TaskReport(Plugin):
     def _sample(self, calls: bool):
         now = time.monotonic()
         ticks = self._int(self.kffi.get_function_address("jiffies_64"), 8)
+        clock = self._scheduler_clock()
         found = {}
         problem = None
         try:
             self._walk(found, now + WALK_LIMIT, calls)
         except Exception as e:
             problem = f"the task list could not be read to its end: {e}"
-        return now, ticks, found, problem
+        return now, ticks, found, problem, clock
+
+    def _scheduler_clock(self) -> int | None:
+        """The clock of CPU 0's run queue in ns; also sets the length of a tick.
+        None if this kernel does not have it where Penguin's kernels do."""
+        try:
+            jiffies = self._read(self.kffi.get_function_address("clocksource_jiffies"), "clocksource")
+            self._tick_seconds = (jiffies.mult >> jiffies.shift) / 1e9
+            idle = self._read(self.kffi.get_function_address("init_task"), "task_struct")
+            return self._read(self._read(idle.se.cfs_rq.address, "cfs_rq").rq.address, "rq").clock
+        except Exception as e:
+            self.logger.debug(f"no scheduler clock: {e!r}")
+            return None
 
     def _walk(self, found: dict, deadline: float, calls: bool) -> None:
         """Every thread of every process on ``init_task``'s list."""

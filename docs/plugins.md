@@ -238,6 +238,7 @@ incomplete: null        # or why the list is cut short
 missing: {}             # fields this guest cannot give, and why
 sample_seconds: 0.51    # time between the two samples
 timer_ticks: 128        # kernel timer ticks in that time
+scheduler_clock_seconds: 0.512  # how far the clock behind the CPU times moved
 tasks:
 - {name: httpd, pid: 80, tgid: 80, parent: 1, state: sleeping, cpu_ms: 0.0, cpu_total_ms: 31.2, syscall: accept, file: 'socket:[213] TCP'}
 - {name: spin, pid: 97, tgid: 97, parent: 1, state: running, cpu_ms: 498.1, cpu_total_ms: 6120.4, on_cpu: true}
@@ -249,10 +250,12 @@ tasks:
 - `cpu_ms` is the CPU time used between the two samples: a busy loop shows
   here. `cpu_total_ms` is the time since the task started. The kernel updates
   both on timer ticks and task switches. `cpu_ms` is null, with the reason
-  under `missing`, when the guest stopped before the second sample or its
-  kernel did not count CPU time. The latter happens on 64-bit MIPS 6.13
-  kernels, whose scheduler clock can stand still from 27 seconds into a run;
-  `cpu_total_ms` is then too low.
+  under `missing`, when the guest stopped before the second sample or the
+  kernel's scheduler clock stood still, so that CPU time was not counted.
+  That happens on MIPS, where the clock is a 32-bit counter that wraps after 27
+  seconds: on 64-bit 6.13 kernels, and on others when the host is so busy that
+  the guest gets less than half of its timer ticks. `cpu_total_ms` is then too
+  low.
 - `on_cpu: true` marks a task that was on a CPU. Only a `timer_ticks` of 0 says
   something (reading the report can delay the guest's timer): if it is 0 and a
   task is on a CPU, the kernel has halted, or is stuck in that task with

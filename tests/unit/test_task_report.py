@@ -21,7 +21,10 @@ FLAGS_KTHREAD = 0x200000
 
 STRUCTS = {
     "list_head": [("next", "*list_head"), ("prev", "*list_head")],
-    "sched_entity": [("sum_exec_runtime", "u64")],
+    "clocksource": [("mult", "u32"), ("shift", "u32")],
+    "rq": [("clock", "u64")],
+    "cfs_rq": [("rq", "*rq")],
+    "sched_entity": [("sum_exec_runtime", "u64"), ("cfs_rq", "*cfs_rq")],
     "signal_struct": [("thread_head", "list_head")],
     "task_struct": [("state", "long"), ("flags", "u32"), ("exit_state", "u32"), ("pid", "u32"),
                     ("tgid", "u32"), ("on_cpu", "u32"), ("comm", "char16"), ("se", "sched_entity"),
@@ -222,6 +225,10 @@ def guest(tmp_path, monkeypatch):
         k = Kernel(bits, endian, pt_regs)
         k.symbols["init_task"] = k.new("task_struct")
         k.symbols["jiffies_64"] = k.alloc(8)
+        k.symbols["clocksource_jiffies"] = k.new("clocksource", mult=4_000_000 << 8, shift=8)   # 250 Hz
+        k.symbols["rq"] = k.new("rq")
+        k.set(k.symbols["init_task"] + k.at("task_struct", "se"), "sched_entity",
+              cfs_rq=k.new("cfs_rq", rq=k.symbols["rq"]))
         k.symbols["sys_call_table"] = table = k.alloc(512 * k.word)
         k.write_word(table + (CALLS[arch] % 4000) * k.word, 0x1234)
         ffi = DFFI([k.isf])
@@ -328,11 +335,13 @@ def test_cpu_time_between_the_samples(guest):
         if g.panda.pauses:
             g.k.set(spin + g.k.at("task_struct", "se"), "sched_entity", sum_exec_runtime=510_000_000)
             g.k.write(g.k.symbols["jiffies_64"], struct.pack("<Q", 50))
+            g.k.set(g.k.symbols["rq"], "rq", clock=512_000_000)
         return run_paused(fn)
     g.panda.run_paused = between
     report = g.report()
     assert [t["cpu_ms"] for t in report["tasks"]] == [500.0, 0.0]
     assert report["timer_ticks"] == 50 and report["sample_seconds"] is not None
+    assert report["scheduler_clock_seconds"] == 0.512 and report["missing"] == {}
 
 
 def test_nothing_slow_runs_between_the_samples(guest):
@@ -349,25 +358,38 @@ def test_nothing_slow_runs_between_the_samples(guest):
     assert pauses_at_lookup[0] == 0 and 1 not in pauses_at_lookup
 
 
-@pytest.mark.parametrize("ticks,on_cpu,other_ns,stood_still", [
-    (50, 1, 0, True), (0, 1, 0, False), (50, 0, 0, False), (50, 1, 2_000_000, False)])
-def test_a_kernel_that_counts_no_cpu_time(guest, ticks, on_cpu, other_ns, stood_still):
+@pytest.mark.parametrize("ticks,clock_ms,spin_ms,stood_still", [
+    (62, 0, 0, True),           # MIPS after a missed wrap
+    (62, 90, 90, True),         # ... that came between the samples: some time is counted
+    (62, 512, 512, False),      # ticks lost on a busy host, but a good clock
+    (62, 512, 0, False),        # an idle guest
+    (1, 0, 0, False),           # one tick can fall right after the first sample
+    (0, 0, 0, False)])          # stuck with interrupts off
+def test_a_scheduler_clock_that_stands_still(guest, ticks, clock_ms, spin_ms, stood_still):
     g = guest()
-    spin, other = g.k.build([[dict(name="spin", pid=5, cpu_ns=1_000_000, on_cpu=on_cpu)],
-                             [dict(name="other", pid=6, state=1)]])
+    spin, _ = g.k.build([[dict(name="spin", pid=5, on_cpu=1)], [dict(name="other", pid=6, state=1)]])
     run_paused = g.panda.run_paused
 
     def between(fn):
         if g.panda.pauses:
             g.k.write(g.k.symbols["jiffies_64"], struct.pack("<Q", ticks))
-            # The task that was on the CPU at the first sample need not be at the second.
-            g.k.set(spin, "task_struct", on_cpu=0)
-            g.k.set(other + g.k.at("task_struct", "se"), "sched_entity", sum_exec_runtime=other_ns)
+            g.k.set(g.k.symbols["rq"], "rq", clock=clock_ms * 1_000_000)
+            g.k.set(spin + g.k.at("task_struct", "se"), "sched_entity", sum_exec_runtime=spin_ms * 1_000_000)
         return run_paused(fn)
     g.panda.run_paused = between
     report = g.report()
-    assert [t["cpu_ms"] for t in report["tasks"]] == ([None, None] if stood_still else [0.0, other_ns / 1e6])
-    assert ("cpu_ms" in report["missing"]) == stood_still
+    assert [t["cpu_ms"] for t in report["tasks"]] == ([None, None] if stood_still else [spin_ms, 0.0])
+    assert ("stood still" in report["missing"].get("cpu_ms", "")) == stood_still
+    assert report["scheduler_clock_seconds"] == clock_ms / 1000
+
+
+def test_a_kernel_whose_scheduler_clock_cannot_be_read(guest):
+    g = guest()
+    g.k.build([[dict(name="init", pid=1, state=1)]])
+    del g.k.symbols["clocksource_jiffies"]
+    report = g.report()
+    assert report["incomplete"] is None and report["scheduler_clock_seconds"] is None
+    assert report["tasks"][0]["cpu_ms"] == 0.0
 
 
 def test_a_stopped_guest_is_read_once(guest):
