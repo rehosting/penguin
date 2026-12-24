@@ -47,10 +47,11 @@ To run a configuration, use the `run` subcommand. This will run the rehosting as
 in the configuration file and report dynamic analysis results in a "results directory."
 By default this directory will be within the project directory at 
 `<project directory>/results/<auto-incrementing number>`.  You can also specify an output
-directory with the `--output` flag and replace an existing directory with `--force`.
+directory with the `--output` flag. A directory that is not empty is refused unless you add
+`--force`, which deletes what is in it first.
 
 ```
-penguin run projects/your_fw/config.yaml --output projects/your_fw/results/0
+penguin run projects/your_fw
 ```
 
 ### Refine rehosting configuration

@@ -59,8 +59,10 @@ class TestKVMRunnerSelection(unittest.TestCase):
             lambda p: ".lock" not in str(p)
         start("penguin.penguin_run.os.path.getsize").return_value = 1024
         start("penguin.penguin_run.os.makedirs")
+        self.mock_scandir = start("penguin.penguin_run.os.scandir")
+        self.mock_scandir.return_value = []
         start("penguin.penguin_run.shutil.copy")
-        start("penguin.penguin_run.shutil.rmtree")
+        self.mock_rmtree = start("penguin.penguin_run.shutil.rmtree")
         start("penguin.penguin_run.print_to_log")
         start("penguin.penguin_run.redirect_stdout_stderr")
         start("penguin.penguin_run.find_free_port").return_value = 4321

@@ -354,49 +354,75 @@ class InitPluginRunner:
         When ``previous_manifest`` is given (refresh), a patch file whose
         on-disk content no longer matches the hash penguin recorded when it
         generated it is treated as user-edited: it is preserved and the new
-        content is written next to it as ``<name>.yaml.new``.
+        content is written next to it as ``<name>.yaml.new``. A file with no
+        recorded hash gets the same treatment, unless it already has the new
+        content: it may hold edits.
 
-        Returns ``{"written": [...], "preserved": [...]}`` patch names.
+        The content of the ``.new`` file is recorded too. A patch file that
+        has it was taken over by the user as it is, so it counts as generated;
+        a ``.new`` file that still has it is removed when it is out of date.
+
+        Returns ``{"written": [...], "preserved": [...], "unrecorded": [...]}``
+        patch names; "unrecorded" are the preserved ones without a record.
         """
         prev_hashes = {}
-        for entry in (previous_manifest or {}).values():
-            if entry.get("patch_file") and entry.get("patch_sha256"):
-                prev_hashes[entry["patch_file"]] = entry["patch_sha256"]
+        prev_new_hashes = {}
+        for plugin, entry in (previous_manifest or {}).items():
+            if not entry.get("patch_file"):
+                continue
+            prev_hashes[entry["patch_file"]] = entry.get("patch_sha256")
+            prev_new_hashes[entry["patch_file"]] = entry.get("patch_new_sha256")
+            # A plugin that failed, or made no patch this time, leaves its old
+            # file in place. Keep that file's record for the next refresh.
+            now = self.manifest.get(plugin)
+            if now is not None and "patch_file" not in now:
+                now["patch_file"] = entry["patch_file"]
+                now["patch_sha256"] = entry.get("patch_sha256")
+                if entry.get("patch_new_sha256"):
+                    now["patch_new_sha256"] = entry["patch_new_sha256"]
 
         self.ctx.patch_dir.mkdir(exist_ok=True, parents=True)
-        outcome = {"written": [], "preserved": []}
+        outcome = {"written": [], "preserved": [], "unrecorded": []}
         for name, (data, _enabled) in patches.items():
             plain = _to_plain(data)
             if _is_empty_patch(plain):
                 continue
             fname = f"{name}.yaml"
             target = self.ctx.patch_dir / fname
+            content = yaml.dump(plain, default_flow_style=False).encode()
+            sha256 = hashlib.sha256(content).hexdigest()
+            new_file = self.ctx.patch_dir / f"{fname}.new"
+            new_sha256 = None
             if previous_manifest is not None and target.exists():
                 recorded = prev_hashes.get(fname)
+                offered = prev_new_hashes.get(fname)
                 current = _sha256_file(target)
-                if recorded is not None and recorded != current:
-                    logger.warning(
-                        f"{target} was edited since penguin generated it; "
-                        f"writing new content to {fname}.new instead"
-                    )
-                    target = self.ctx.patch_dir / f"{fname}.new"
+                if current in (recorded, sha256, offered):
+                    if new_file.is_file() and _sha256_file(new_file) in (offered, sha256):
+                        new_file.unlink()
+                        logger.info(f"Removed {new_file}: {fname} is up to date")
+                else:
+                    why = ("was edited since penguin generated it" if recorded else
+                           "has no generation record, so it may have been edited")
+                    logger.warning(f"{target} {why}; writing new content to {fname}.new instead")
+                    target = new_file
                     outcome["preserved"].append(name)
-                elif recorded is None:
-                    logger.warning(
-                        f"No generation record for {fname} (pre-migration "
-                        "project?); overwriting"
-                    )
-            with open(target, "w") as f:
-                yaml.dump(plain, f, default_flow_style=False)
+                    if not recorded:
+                        outcome["unrecorded"].append(name)
+                    new_sha256 = sha256
+                    # Still what penguin generated, not the user's version:
+                    # recording that would make the next refresh overwrite it.
+                    sha256 = recorded
+            target.write_bytes(content)
             if target.name == fname:
                 outcome["written"].append(name)
             # Record ownership so future refreshes can detect user edits
             owner = self._patch_owner.get(name)
             if owner and owner in self.manifest:
                 self.manifest[owner]["patch_file"] = fname
-                self.manifest[owner]["patch_sha256"] = _sha256_file(
-                    self.ctx.patch_dir / fname
-                ) if (self.ctx.patch_dir / fname).exists() else None
+                self.manifest[owner]["patch_sha256"] = sha256
+                if new_sha256:
+                    self.manifest[owner]["patch_new_sha256"] = new_sha256
         self._write_manifest()
         return outcome
 

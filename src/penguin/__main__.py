@@ -11,11 +11,13 @@ from os.path import join
 from pathlib import Path
 import sys
 import hashlib
+import json
 import tempfile
 import time
 import art
 
 from penguin import VERSION, getColoredLogger, yaml
+from yamlcore import CoreLoader
 
 from .common import get_inits_from_proj
 from .gen_config import fakeroot_gen_config, fakeroot_refresh
@@ -25,7 +27,7 @@ from . import snapshots
 from penguin.penguin_config import load_config
 
 from .plugin_manager import find_local_plugins
-from .compose import run_compose, scaffold_compose
+from .compose import drop_empty_output_dir, next_numbered_output_dir, run_compose, scaffold_compose
 from .utils_cli import utils as _utils_group
 
 logger = getColoredLogger("penguin")
@@ -324,6 +326,43 @@ def _stage_snapshots(project_dir_abs, tags, temp_dir):
                     "its base image and sidecars for packaging")
 
 
+def _path_nodes(root):
+    """The YAML nodes of a config or patch that name files the project needs."""
+    def children(node, *keys):
+        """Values under ``keys`` ("*": any) of the mapping ``node``."""
+        if not keys:
+            yield node
+        elif isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                if keys[0] in ("*", key.value):
+                    yield from children(value, *keys[1:])
+
+    yield from children(root, "core", "fs")
+    yield from children(root, "core", "kernel")
+    yield from children(root, "static_files", "*", "host_path")
+    for patches in (*children(root, "patches"), *children(root, "patches", "root")):
+        if isinstance(patches, yaml.SequenceNode):
+            yield from patches.value
+
+
+def _relocate_paths(text, relocate):
+    """Replace the file names in the text of a config or patch for which
+    ``relocate(name)`` returns a new one. Everything else, comments included,
+    stays as it is."""
+    root = yaml.compose(text, Loader=CoreLoader)
+    changes = {}
+    for node in _path_nodes(root):
+        # A node with an anchor or a tag starts with that: leave it alone
+        if isinstance(node, yaml.ScalarNode) and text[node.start_mark.index] not in "&!":
+            new = relocate(node.value)
+            if new is not None:
+                changes[node.start_mark.index] = (node.end_mark.index, new)
+    for start in sorted(changes, reverse=True):
+        end, new = changes[start]
+        text = text[:start] + json.dumps(new) + text[end:]
+    return text
+
+
 def _do_package(project_dir, output_path, with_snapshots=()):
     project_dir_abs = os.path.abspath(project_dir)
     config_path = os.path.join(project_dir_abs, "config.yaml")
@@ -354,33 +393,49 @@ def _do_package(project_dir, output_path, with_snapshots=()):
         logger.info(f"Ensuring local plugin is included: {os.path.relpath(lp, project_dir_abs)}")
 
     added_project_files = set()
-    external_files_to_copy = set()
+    external_files = {}  # path -> name in the archive
+    not_packable = []
     project_files_list = []
 
-    def _add_file(file_path):
+    def _in_project(abs_path):
+        return os.path.commonpath([abs_path, project_dir_abs]) == project_dir_abs
+
+    def _add_external(abs_path):
+        if abs_path in external_files:
+            return
+        stem, ext = os.path.splitext(os.path.basename(abs_path))
+        name, n = f"external_files/{stem}{ext}", 0
+        while name in external_files.values() or os.path.lexists(os.path.join(project_dir_abs, name)):
+            n += 1
+            name = f"external_files/{stem}_{n}{ext}"
+        external_files[abs_path] = name
+
+    def _add_file(file_path, absolute_is_container=True):
         if not file_path:
             return
 
         file_path_str = str(file_path)
 
-        # Treat absolute paths not starting with project_dir as container paths and skip
+        # Treat absolute paths outside the project as container paths and skip
         if os.path.isabs(file_path_str):
-            if file_path_str.startswith(project_dir_abs):
-                abs_path = file_path_str
-            else:
+            abs_path = os.path.normpath(file_path_str)
+            if absolute_is_container and not _in_project(abs_path):
                 logger.debug(f"Skipping absolute (container) path: {file_path_str}")
                 return
         else:
             abs_path = os.path.abspath(os.path.join(project_dir_abs, file_path_str))
 
         if not os.path.exists(abs_path):
+            if not _in_project(abs_path) and glob.glob(abs_path):
+                not_packable.append(file_path_str)
+                return
             logger.warning(f"File referenced in config not found: {abs_path}")
             return
 
         # If it's outside the project dir, scoop it into external_files staging
-        if not abs_path.startswith(project_dir_abs):
+        if not _in_project(abs_path):
             logger.info(f"Pulling in external local file into archive: {file_path_str}")
-            external_files_to_copy.add(abs_path)
+            _add_external(abs_path)
         else:
             rel_path = os.path.relpath(abs_path, project_dir_abs)
             if rel_path not in added_project_files:
@@ -428,7 +483,9 @@ def _do_package(project_dir, output_path, with_snapshots=()):
 
     if isinstance(raw_patches, list):
         for patch in raw_patches:
-            _add_file(patch)
+            _add_file(patch, absolute_is_container=False)
+
+    patch_paths = [os.path.normpath(os.path.join(project_dir_abs, p)) for p in raw_patches or []]
 
     # Include auto-patching files exactly as PENGUIN computes them
     raw_core = raw_config.get("core", {})
@@ -443,6 +500,7 @@ def _do_package(project_dir, output_path, with_snapshots=()):
 
         for pf in patch_files:
             _add_file(pf)
+            patch_paths.append(str(pf))
 
         # Catch loose .patch or .diff files too just in case
         for root_file in sorted(os.listdir(project_dir_abs)):
@@ -453,13 +511,43 @@ def _do_package(project_dir, output_path, with_snapshots=()):
     for lp in local_plugins:
         _add_file(lp)
 
+    # The archive has its own copies of files from outside the project: make
+    # the config and the patches name those.
+    named = set()
+
+    def _relocate(name):
+        path = os.path.normpath(os.path.join(project_dir_abs, name))
+        if path in external_files:
+            named.add(path)
+            return external_files[path]
+        if os.path.isabs(name) and _in_project(path):
+            return os.path.relpath(path, project_dir_abs)
+        return None
+
+    rewritten = {}
+    for path in dict.fromkeys([config_path, *patch_paths]):
+        if os.path.isfile(path):
+            with open(path) as f:
+                text = f.read()
+            new_text = _relocate_paths(text, _relocate)
+            if new_text != text:
+                rewritten[path] = new_text
+    # Named some other way, such as with a {{ template }} or by a plugin
+    not_packable += sorted(set(external_files) - named)
+    if not_packable:
+        raise click.ClickException(
+            "Cannot pack: the project uses files outside its directory that the unpacked "
+            "project would not find. Copy them into the project and change the config to "
+            "match:\n  " + "\n  ".join(not_packable))
+
     # Build the package using tar and pigz
     with tempfile.TemporaryDirectory() as temp_dir:
         # Write the project files list
         files_list_path = os.path.join(temp_dir, "files.txt")
         with open(files_list_path, "w") as f:
             for pf in project_files_list:
-                f.write(f"{pf}\n")
+                if os.path.join(project_dir_abs, pf) not in rewritten:
+                    f.write(f"{pf}\n")
 
         # Write the version file as structured YAML
         version_file_path = os.path.join(temp_dir, ".penguin_packaged_version")
@@ -471,15 +559,21 @@ def _do_package(project_dir, output_path, with_snapshots=()):
         with open(version_file_path, "w") as f:
             yaml.dump(package_metadata, f, default_flow_style=False, sort_keys=False)
 
-        # Handle external files by copying them into the temp directory
-        has_external = False
-        if external_files_to_copy:
-            has_external = True
-            ext_dir = os.path.join(temp_dir, "external_files")
-            os.makedirs(ext_dir)
-            for ext_f in external_files_to_copy:
-                # copy2 preserves file metadata
-                shutil.copy2(ext_f, os.path.join(ext_dir, os.path.basename(ext_f)))
+        # Stage the external files, and the config files that changed
+        staged = []
+        for path in {**external_files, **rewritten}:
+            name = external_files.get(path) or os.path.relpath(path, project_dir_abs)
+            dest = os.path.join(temp_dir, "staged", name)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            if os.path.isdir(path):
+                shutil.copytree(path, dest)
+            elif path in rewritten:
+                with open(dest, "w") as f:
+                    f.write(rewritten[path])
+                shutil.copystat(path, dest)
+            else:
+                shutil.copy2(path, dest)  # preserves file metadata
+            staged.append(name)
 
         # Optionally stage portable snapshot bundles (overlay + base + sidecars)
         # into temp_dir/qcows so they travel with the project for 'capture & share'.
@@ -503,13 +597,12 @@ def _do_package(project_dir, output_path, with_snapshots=()):
             ".penguin_packaged_version"
         ]
 
-        # Append external_files directory if we copied anything into it
-        if has_external:
-            tar_cmd.append("external_files")
-
         # Append staged snapshot bundle (qcows/) if present
         if has_snapshots:
             tar_cmd.append("qcows")
+
+        if staged:
+            tar_cmd += ["-C", os.path.join(temp_dir, "staged"), "--", *staged]
 
         logger.debug(f"Running packaging command: {' '.join(tar_cmd)}")
         try:
@@ -590,9 +683,9 @@ Once you have created an initial configuration you can view and edit it if neces
 To run a configuration, use the "run" subcommand. This will run the rehosting as specified in the configuration file and
 report dynamic analysis results in a "results directory." By default this directory will be within the project directory
 at <project directory>/results/<auto-incrementing number>.  You can also specify an output directory with the --output
-flag and replace an existing directory with --force.
+flag; one that is not empty is refused unless --force is given, which deletes what is in it.
 
-    penguin run projects/your_fw/config.yaml --output projects/your_fw/results/0
+    penguin run projects/your_fw
 
 Some dynamic analysis output will be logged into the results directory *during* the emulation, for example the file `console.log`
 within the directory will be updated as console output is produced from the guest. Other output will be generated after the emulation
@@ -743,7 +836,8 @@ def refresh(ctx, project_dir, only, jobs, init_plugin_path, enable, disable, upd
     project's base/fs.tar.gz. Project-local plugins in plugins.d/ are
     included. The config's init_plugins: section selects what runs; the
     patches: list is updated in place (backup in config.yaml.bak) and
-    user-edited patch files are preserved (new content goes to *.yaml.new).
+    user-edited patch files are preserved (new content goes to *.yaml.new;
+    to use it, move it over the patch file).
     If config.yaml sets core.arch, that architecture is used instead of
     detecting one, so the regenerated patches match it. core.arch,
     core.kernel and env.igloo_init in config.yaml are never changed: if the
@@ -753,10 +847,20 @@ def refresh(ctx, project_dir, only, jobs, init_plugin_path, enable, disable, upd
     _startup_checks(ctx.obj['VERBOSE'])
 
     proj = Path(project_dir)
+    if proj.name == "config.yaml" and proj.is_file():
+        proj = proj.parent  # as `penguin run` accepts it
+        project_dir = str(proj)
+    if not proj.is_dir():
+        raise click.ClickException(
+            f"{project_dir} is not a directory. Give a project directory, such as projects/<name>.")
     if not (proj / "config.yaml").is_file():
-        raise ValueError(f"No config.yaml in {project_dir} - not a penguin project?")
+        raise click.ClickException(
+            f"No config.yaml in {project_dir}, so it is not a penguin project. "
+            "Give a project directory, such as projects/<name>.")
     if not (proj / "base" / "fs.tar.gz").is_file():
-        raise ValueError(f"No base/fs.tar.gz in {project_dir} - cannot re-analyze")
+        raise click.ClickException(
+            f"No base/fs.tar.gz in {project_dir}: refresh needs the firmware's root "
+            "filesystem that `penguin init` put there.")
 
     ok = fakeroot_refresh(
         project_dir,
@@ -771,14 +875,13 @@ def refresh(ctx, project_dir, only, jobs, init_plugin_path, enable, disable, upd
     if not ok:
         logger.error(f"Refresh failed for {project_dir}")
         exit(1)
-    logger.info(f"Refreshed init analyses in {project_dir}")
 
 
 @cli.command()
 @click.argument("project_dir", type=str)
 @click.option("--config", type=str, help="Path to a config file. Defaults to <project_dir>/config.yaml.")
 @click.option("--output", type=str, default=None, help="The output directory path. Defaults to results/X in project directory where X auto-increments.")
-@click.option("--force", is_flag=True, default=False, help="Forcefully delete output directory if it exists.")
+@click.option("--force", is_flag=True, default=False, help="Delete the output directory first if it exists. Without this, one that is not empty is refused.")
 @click.option("--timeout", type=int, default=None, help="Number of seconds that run/iteration should last. Default is None (must manually kill)")
 @click.option("-a", "--auto", is_flag=True, help="Run in auto mode (don't start telnet shell).")
 @click.option("--from-snapshot", "from_snapshot", type=str, default=None,
@@ -799,49 +902,46 @@ def run(ctx, project_dir, config, output, force, timeout, auto, from_snapshot,
                                  from_snapshot, ignore_saved_config)], "run")
 
 
+def _empty_output_dir(output, project_dir, config):
+    """Delete ``output`` for ``penguin run --force``, once nothing that is
+    known now would stop the run."""
+    # Compared as files: the wrapper can map one directory under two names.
+    project = Path(project_dir).resolve()
+    if any(os.path.samefile(output, p) for p in (project, *project.parents)):
+        raise click.ClickException(
+            f"--output {output} is the project directory or contains it; "
+            "--force would delete the project. Choose another directory.")
+    _validate_project(project_dir, config)  # stops at a mistake in the config
+    try:
+        shutil.rmtree(output)
+    except OSError as e:
+        raise click.ClickException(
+            f"Could not delete everything in the output directory {output}: {e}. "
+            "Some of it may be deleted already.")
+
+
 def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
          ignore_saved_config):
     _startup_checks(ctx.obj['VERBOSE'])
 
     project_dir, config = _resolve_project_and_config(project_dir, config)
 
-    if force and output and os.path.isdir(output):
-        shutil.rmtree(output, ignore_errors=True)
-
     if not os.path.isdir(os.path.join(project_dir, "base")):
         raise ValueError(
             f"Project directory does not contain a 'base' directory: {project_dir}."
         )
 
-    if output is None:
-        results_base = os.path.join(project_dir, "results")
+    # Empty is fine: the host wrapper creates the directory to map it.
+    if output and os.path.isdir(output) and os.listdir(output):
+        if not force:
+            raise click.ClickException(
+                f"Output directory is not empty: {output}. Use --force to delete what is in it."
+            )
+        _empty_output_dir(output, project_dir, config)
 
-        if not os.path.exists(results_base):
-            os.makedirs(results_base)
-            idx = 0
-        else:
-            def getint(d):
-                try:
-                    return int(d)
-                except ValueError:
-                    return -1
-
-            results = [
-                getint(d)
-                for d in os.listdir(results_base)
-                if os.path.isdir(os.path.join(results_base, d))
-            ]
-            if len(results) == 0:
-                idx = 0
-            else:
-                idx = max(results) + 1
-
-        latest_dir = os.path.join(results_base, "latest")
-        if os.path.islink(latest_dir):
-            os.unlink(latest_dir)
-        os.symlink(f"./{idx}", latest_dir)
-
-        output = os.path.join(results_base, str(idx))
+    allocated = output is None
+    if allocated:
+        output = next_numbered_output_dir(os.path.join(project_dir, "results"))
 
     friendly_config = config
     if friendly_config.startswith(project_dir):
@@ -856,8 +956,6 @@ def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
         )
 
     snapshot_failed = os.path.join(output, snapshots.FAILED_FILE)
-    if os.path.exists(snapshot_failed):
-        os.unlink(snapshot_failed)   # from an earlier run into the same --output
     try:
         end_reason = run_from_config(project_dir, config, output, timeout=timeout, verbose=ctx.obj['VERBOSE'],
                                      from_snapshot=from_snapshot, ignore_saved_config=ignore_saved_config)
@@ -865,6 +963,11 @@ def _run(ctx, project_dir, config, output, force, timeout, from_snapshot,
         if os.path.exists(snapshot_failed):
             logger.error(Path(snapshot_failed).read_text().strip())
         raise
+    finally:
+        if allocated:
+            # A run that stopped before it wrote anything (say, for a mistake
+            # in its config) leaves no results directory.
+            drop_empty_output_dir(output)
     # With stop_after_save, or a restore, the snapshot is what the run was for.
     if os.path.exists(snapshot_failed) and not _exit_status(end_reason):
         raise click.ClickException(Path(snapshot_failed).read_text().strip())

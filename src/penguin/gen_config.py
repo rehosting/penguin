@@ -400,7 +400,8 @@ def refresh_project(
     The user's config.yaml is never rewritten wholesale: only the `patches:`
     and `init_plugins:` sections are updated, after backing the file up to
     config.yaml.bak. Patch files the user edited since generation are
-    preserved (new content lands in <name>.yaml.new).
+    preserved (new content lands in <name>.yaml.new), and so are files with no
+    record of what penguin generated.
 
     core.arch, core.kernel and env.igloo_init that config.yaml sets are left
     out of the regenerated base.yaml (projects from ``penguin init`` keep them
@@ -497,7 +498,7 @@ def refresh_project(
     ran = [c.__name__ for c in all_classes if _norm_name(c.__name__) not in skip]
     logger.info(
         f"Refreshed {len(ran)} init plugins"
-        + (f" ({len(rendered['preserved'])} user-edited patch files preserved)"
+        + (f" ({len(rendered['preserved'])} patch files kept as they were)"
            if rendered["preserved"] else "")
     )
 
@@ -512,7 +513,27 @@ def refresh_project(
         previous=base_manifest_entry(previous_manifest).get("generated") or {},
         base_preserved=BASE_PATCH in rendered["preserved"],
     )
+    logger.info(f"Refreshed init analyses in {proj}")
+    _report_kept_patches(rendered)
     return True
+
+
+def _report_kept_patches(rendered: dict) -> None:
+    """Say last, where it is read, that the project does not use the new
+    version of some patches yet, and how to change that."""
+    if not rendered["preserved"]:
+        return
+    files = {name: f"{ConfigBuilder.PATCH_DIR}/{name}.yaml" for name in rendered["preserved"]}
+    first = next(iter(files.values()))
+    logger.warning(
+        "Refresh kept these patch files, so the project does not use their new versions yet:\n"
+        + "".join(
+            f"  {file} ({'may be edited: no record' if name in rendered['unrecorded'] else 'edited'})\n"
+            for name, file in files.items())
+        + "The new version of each is next to it. In the project directory, for example:\n"
+        f"  compare:  diff {first} {first}.new\n"
+        f"  take it:  mv {first}.new {first}"
+    )
 
 
 def _report_config_values(
@@ -548,8 +569,8 @@ def _report_config_values(
             was = old_base[key]
             if base_preserved:
                 logger.warning(
-                    f"{key}: {base_rel} was edited, so refresh wrote the new "
-                    f"version to {base_rel}.new and {base_rel} still sets "
+                    f"{key}: {base_rel} was edited (or its origin is not "
+                    f"recorded), so refresh wrote the new version to {base_rel}.new and {base_rel} still sets "
                     f"{was!r}, overriding {current!r} from {name}. Merge "
                     f"{base_rel}.new (it leaves {key} out) or delete {key} "
                     f"from {base_rel}."
