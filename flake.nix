@@ -820,7 +820,11 @@
 
           unit-tests = pkgs.runCommand "penguin-unit-tests"
             {
-              nativeBuildInputs = [ testPythonEnv ];
+              nativeBuildInputs = [
+                testPythonEnv
+                pkgs.binutils # strings
+                pkgs.pigz # penguin unpack
+              ];
               PENGUIN_TEST_IGLOO_KO_ISF = iglooKoIsf;
             }
             ''
