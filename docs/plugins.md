@@ -60,8 +60,11 @@ The `health` plugin tracks the system health over time. `health.csv` tracks coun
 of various behaviors of interest over time while `health_final.yaml` just reports
 these values at the end of execution.
 
-The plugin also creates `health_procs.txt` as a sorted list of processes run and
-`health_procs_with_args.txt` as a sorted list of processes with their arguments.
+The plugin also creates `health_procs.txt` as a sorted list of the programs that started and
+`health_procs_with_args.txt` as a sorted list of the same programs with their arguments.
+`health_procs_failed.txt` lists the programs that the guest tried to run and that never started,
+each with the error, for example `ENOENT /usr/sbin/httpd`. A shell looks for a program in each
+directory of its `PATH`, so a program that did start can be here too, under other directories.
 
 ## HookLogger
 "Easy mode" instrumentation: register uprobes and syscall hooks from

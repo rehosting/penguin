@@ -45,3 +45,30 @@ def test_health_writes_device_and_proc_lists(tmp_path):
     procs = (tmp_path / "health_procs.txt").read_text().split()
     assert devs == ["/dev/mtd0"]           # /etc/passwd not a device
     assert procs == ["/sbin/init"]
+
+
+def test_health_counts_programs_that_started(tmp_path):
+    """A shell's PATH search and a missing program are attempts, not programs."""
+    lp = _load_health(tmp_path)
+
+    def run(path, error=0):
+        event = {"procname": path, "argv": [path.rsplit("/", 1)[-1], "-x"]}
+        lp.dispatch("exec_event", event)
+        if error:
+            lp.dispatch("exec_failed", {**event, "retval": error})
+
+    run("/sbin/ls", -2)
+    run("/bin/ls")
+    run("/usr/bin/gone", -2)
+    run("/bin/late", -13)       # not executable yet
+    run("/bin/late")
+    run("/bin/ls", -12)         # started before, so it stays
+    run("/bin/loop", -90)       # ELOOP on MIPS
+    lp.finalize()
+
+    counts = yaml.safe_load((tmp_path / "health_final.yaml").read_text())
+    assert (counts["nexecs"], counts["nexecs_args"]) == (2, 2)
+    assert (tmp_path / "health_procs.txt").read_text().split() == ["/bin/late", "/bin/ls"]
+    assert (tmp_path / "health_procs_with_args.txt").read_text().splitlines() == ["/bin/late late -x", "/bin/ls ls -x"]
+    assert (tmp_path / "health_procs_failed.txt").read_text().splitlines() == [
+        "90 /bin/loop", "ENOENT /sbin/ls", "ENOENT /usr/bin/gone"]
