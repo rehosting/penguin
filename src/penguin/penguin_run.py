@@ -934,14 +934,6 @@ def run_config(
     drive_image = config_image
     snapshot_disk = None
 
-    if snapshot_enabled and snap_cfg.get("backend", "internal") == "file":
-        # The standalone migration-file backend (migrate file:/-incoming with
-        # mapped-ram) is designed but not yet implemented — it is async and
-        # captures only RAM+devices, needing the disk overlay bundled alongside.
-        # Until then, only the qcow2-internal backend is wired.
-        raise NotImplementedError(
-            "core.snapshot.backend='file' is not implemented yet; use 'internal'")
-
     if snapshot_enabled:
         # A snapshot freezes guest state produced by the boot-frozen inputs; a
         # restore is only coherent if those inputs still match.
