@@ -11,7 +11,10 @@ raw frame protocol straight to the vhost-device-vsock socket and:
   * churns more connect/abort cycles than the session cap and confirms a normal
     command still runs (no permit leak / no wedge);
   * floods the agent with oversize/garbage/silent connections and confirms it
-    keeps serving.
+    keeps serving;
+  * reads a large output late and confirms it arrives unchanged;
+  * closes connects before the guest answers and confirms a normal command still
+    runs.
 
 On success the probe writes a marker the ``verifier`` plugin checks; the test
 asserts the marker. Host-side and arch-neutral, so it runs once on x86_64 like
