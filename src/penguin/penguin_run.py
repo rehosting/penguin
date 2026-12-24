@@ -260,7 +260,7 @@ ROOT_SHELL="@@ROOT_SHELL@@"   # true|false
 
 if [ "$ROOT_SHELL" != "true" ]; then
   echo "This run has no serial root shell (core.root_shell is off)." >&2
-  echo "Re-run with 'core.root_shell: true' to use connect.sh." >&2
+  echo "Re-run with 'core.root_shell: true' or 'core.guest_cmd: true' to use connect.sh." >&2
   @@GUEST_CMD_HINT@@
   exit 1
 fi
@@ -366,6 +366,10 @@ def _render_connect_script_vsock(container_name, telnet_port, ssh_port=None,
     ``uds_path`` (this run's vsock UDS) is passed to guest_cmd.py as --socket:
     its auto-discovery refuses when more than one ``*vsocket*`` file exists under
     /tmp, and vsock listeners such as penguest_vsock sit at ``<uds_path>_<port>``.
+
+    ``telnet_port`` is None when the run has no front doors (core.guest_cmd
+    without core.root_shell). Run inside the container, the script needs no
+    engine: it starts the client directly.
     """
     guest_cmd_py = "/igloo_static/guesthopper/guest_cmd.py"
     tmpl = r'''#!/bin/sh
@@ -392,14 +396,20 @@ Connect to this penguin run's guest over the vsock command channel.
                   connect.sh 'a | b > /tmp/c'
   -h, --help    show this help
 
-The guest also answers on its container IP via the front doors listed in
-the header comment above and in results/*/runtime.yaml.
-EOF
+@@DOORS_USAGE@@EOF
 }
 
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
 esac
+
+# Inside the run's own container there is no engine, and none is needed.
+if @@IN_CONTAINER@@; then
+  if [ "$#" -eq 0 ]; then
+    exec python3 "$GUEST_CMD" --shell@@SOCKET_ARGS@@
+  fi
+  exec python3 "$GUEST_CMD"@@SOCKET_ARGS@@ "$@"
+fi
 
 ENGINE=""
 for e in docker podman; do
@@ -447,9 +457,11 @@ exec "$ENGINE" exec -i "$CONTAINER" python3 "$GUEST_CMD"@@SOCKET_ARGS@@ "$@"
     cname = str(container_name or "")
     container_ip = os.environ.get("CONTAINER_IP") or ""
     host = container_ip or "<container-ip>"
-    hint = ["# Front doors onto the SAME session (guest speaks only vsock):"]
-    tport = "" if telnet_port == 23 else f" {telnet_port}"
-    hint.append(f"#   telnet {host}{tport}")
+    hint = []
+    if telnet_port is not None:
+        hint.append("# Front doors onto the SAME session (guest speaks only vsock):")
+        tport = "" if telnet_port == 23 else f" {telnet_port}"
+        hint.append(f"#   telnet {host}{tport}")
     if ssh_port is not None:
         sport = "" if ssh_port == 22 else f" -p {ssh_port}"
         hint.append(f"#   ssh root@{host}{sport}")
@@ -458,13 +470,20 @@ exec "$ENGINE" exec -i "$CONTAINER" python3 "$GUEST_CMD"@@SOCKET_ARGS@@ "$@"
         pport = "" if ssh_port == 22 else f" -P {ssh_port}"
         hint.append(f"#   scp{pport} FILE root@{host}:/tmp/     (copy in; "
                     "swap the arguments to copy out; sftp works too)")
-    if not container_ip:
+    if telnet_port is not None and not container_ip:
         hint.append("#   (container IP is in runtime.yaml; or from the host: "
                     f"'<engine> exec -it {cname} telnet localhost {telnet_port}')")
-    frontdoor_hint = "\n".join(hint) + "\n"
+    frontdoor_hint = "".join(line + "\n" for line in hint)
+    doors_usage = (
+        "The guest also answers on its container IP via the front doors listed in\n"
+        "the header comment above and in results/*/runtime.yaml.\n"
+    ) if hint else ""
+    in_container = f"[ -S {shlex.quote(str(uds_path))} ]" if uds_path else "false"
     socket_args = f" --socket {shlex.quote(str(uds_path))}" if uds_path else ""
     return (tmpl
             .replace("@@SOCKET_ARGS@@", socket_args)
+            .replace("@@IN_CONTAINER@@", in_container)
+            .replace("@@DOORS_USAGE@@", doors_usage)
             .replace("@@CONTAINER@@", cname)
             .replace("@@FRONTDOOR_HINT@@", frontdoor_hint)
             .replace("@@GUEST_CMD@@", guest_cmd_py))
@@ -476,9 +495,11 @@ def _write_connect_script(out_dir, container_name, telnet_port, root_shell,
     """Write results/<n>/connect.sh (executable) for this run."""
     path = os.path.join(out_dir, "connect.sh")
     with open(path, "w") as f:
-        if root_shell and backend == "vsock":
-            f.write(_render_connect_script_vsock(container_name, telnet_port, ssh_port,
-                                                 uds_path))
+        # The command channel is enough: without a root shell there are only no
+        # telnet/SSH doors. No uds_path means no channel (the vpn plugin is off).
+        if backend == "vsock" and (root_shell or (guest_cmd and uds_path)):
+            f.write(_render_connect_script_vsock(container_name, telnet_port if root_shell else None,
+                                                 ssh_port, uds_path))
         else:
             f.write(_render_connect_script(container_name, telnet_port, root_shell,
                                            guest_cmd))

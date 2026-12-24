@@ -142,6 +142,43 @@ def test_write_connect_script_off_falls_through_to_legacy(tmp_path):
     assert isinstance(s, str)
 
 
+def test_connect_script_works_with_guest_cmd_alone(tmp_path):
+    # core.guest_cmd without core.root_shell: the same channel, no front doors.
+    _write_connect_script(str(tmp_path), "c", 2323, False, True, uds_path="/tmp/x/vsocket")
+    s = (tmp_path / "connect.sh").read_text()
+    assert '"$GUEST_CMD" --shell --socket /tmp/x/vsocket' in s
+    assert "telnet" not in s and "ssh" not in s and "front door" not in s
+    # Neither is on, or the channel is missing: say how to turn it on.
+    for guest_cmd, uds in ((False, "/tmp/x/vsocket"), (True, None)):
+        _write_connect_script(str(tmp_path), "c", 2323, False, guest_cmd, uds_path=uds)
+        assert "core.root_shell is off" in (tmp_path / "connect.sh").read_text()
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="no /bin/sh")
+@pytest.mark.parametrize("args, expected", [([], ["--shell", "--socket", "{sock}"]),
+                                            (["echo", "a  b"], ["--socket", "{sock}", "echo", "a  b"])])
+def test_connect_script_inside_the_container(tmp_path, monkeypatch, args, expected):
+    # No docker or podman there; the run's socket is what tells.
+    sock = tmp_path / "vsocket"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python3").write_text('#!/bin/sh\nfor a; do echo "$a"; done; exit 7\n')
+    (bin_dir / "python3").chmod(0o755)
+    _write_connect_script(str(tmp_path), "c", 2323, True, True, uds_path=str(sock))
+
+    def run():
+        return subprocess.run(["/bin/sh", str(tmp_path / "connect.sh"), *args], env={"PATH": str(bin_dir)},
+                              capture_output=True, text=True)
+    r = run()
+    assert r.returncode == 1 and "needs docker or podman" in r.stderr
+    monkeypatch.chdir(tmp_path)   # a socket path has a short length limit
+    with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as s:
+        s.bind("vsocket")
+        r = run()
+    assert r.returncode == 7, r.stderr
+    assert r.stdout.splitlines()[1:] == [a.format(sock=sock) for a in expected]
+
+
 # --- front-door port selection & lifecycle --------------------------------- #
 
 def test_pick_gateway_port_returns_preferred_when_free():
