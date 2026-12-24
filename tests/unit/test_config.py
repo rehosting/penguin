@@ -1050,7 +1050,7 @@ def test_ioctl_write_data_takes_byte_values():
         data([256])
 
 
-@pytest.mark.parametrize("later", [[3, 4], "\x03\x04"])
+@pytest.mark.parametrize("later", [[3, 4], "\x03\x04", [1, 2]])
 def test_patch_replaces_write_data_byte_values(later):
     """Other lists are appended to, which would write past the guest's struct."""
     layers = [structure.Patch(pseudofiles={"/dev/a": {"ioctl": {1: {"model": "write_data", "data": d}}}})
