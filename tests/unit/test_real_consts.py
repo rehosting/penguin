@@ -9,8 +9,13 @@ seven enums), and can't drift: the ISF is pinned to the release, not a copy in t
 repo. The one enum with no host-reachable ISF home, ``igloo_base_hypercalls``, is
 supplied by :class:`RealKffi` (a single ABI-fixed constant).
 """
-from penguin.testing import RealKffi, install_real_consts, load_pyplugin
+import io
+import tarfile
+import urllib.request
 from pathlib import Path
+
+from penguin.testing import RealKffi, install_real_consts, load_pyplugin, resolve_igloo_ko_isf
+from penguin.testing.harness import _ISF_KVER
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCOPE = str(REPO_ROOT / "pyplugins" / "core" / "scope.py")
@@ -48,3 +53,31 @@ def test_install_real_consts_returns_real_kffi(igloo_ko_isf):
     kffi = install_real_consts(igloo_ko_isf)
     assert isinstance(kffi, RealKffi)
     assert kffi.get_enum_dict("HYPER_OP")["HYPER_OP_EXEC"] == 6
+
+
+def test_a_download_reaches_the_shared_isf_cache_only_when_complete(tmp_path, monkeypatch):
+    """Parallel test runs share the cache: none may find half a file there."""
+    data = b"isf" * 100_000
+    tar = io.BytesIO()
+    with tarfile.open(fileobj=tar, mode="w:gz") as tf:
+        info = tarfile.TarInfo(f"kernels/{_ISF_KVER}/igloo.ko.armel.json.xz")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    monkeypatch.delenv("PENGUIN_TEST_IGLOO_KO_ISF", raising=False)
+    monkeypatch.setenv("PENGUIN_TEST_ISF_CACHE", str(tmp_path))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(tar.getvalue()))
+    cache = tmp_path / "1.2.3" / "igloo.ko.armel.json.xz"
+    seen = []
+    extractfile = tarfile.TarFile.extractfile
+
+    def extract(self, member):
+        src = extractfile(self, member)
+        read = src.read
+        src.read = lambda *a: (seen.append(cache.exists()), read(*a))[1]
+        return src
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", extract)
+
+    assert resolve_igloo_ko_isf(version="1.2.3") == str(cache)
+    assert seen == [False], "the file was in the cache before it was written"
+    assert cache.read_bytes() == data
+    assert [p.name for p in cache.parent.iterdir()] == [cache.name]

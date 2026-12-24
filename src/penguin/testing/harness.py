@@ -360,8 +360,12 @@ def resolve_igloo_ko_isf(arch: str = _ISF_ARCH,
                 src = tf.extractfile(member)
                 if src is not None:
                     os.makedirs(os.path.dirname(cache), exist_ok=True)
-                    with open(cache, "wb") as out:
+                    # Rename into place: parallel test runs share this cache,
+                    # and must never see (or, after a kill, keep) half a file.
+                    tmp = f"{cache}.{os.getpid()}.tmp"
+                    with open(tmp, "wb") as out:
                         out.write(src.read())
+                    os.replace(tmp, cache)
                     return cache
         except Exception:  # noqa: BLE001 - offline / missing asset -> fall through
             pass
