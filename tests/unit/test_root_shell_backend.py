@@ -144,12 +144,8 @@ def test_write_connect_script_off_falls_through_to_legacy(tmp_path):
 
 # --- front-door port selection & lifecycle --------------------------------- #
 
-def test_pick_gateway_port_returns_preferred_when_free():
-    # Grab an ephemeral port to learn a currently-free number, release it, then
-    # confirm the picker hands it back (it is bindable).
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("0.0.0.0", 0))
-        free = s.getsockname()[1]
+def test_pick_gateway_port_returns_preferred_when_free(unused_ports):
+    free = unused_ports()
     assert _pick_gateway_port(free) == free
 
 
