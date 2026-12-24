@@ -22,7 +22,8 @@ def guest_cmd(cmd, uds_path=None):
     argv = ["python3", "/igloo_static/guesthopper/guest_cmd.py", "--timeout", "0"]
     if uds_path:
         argv += ["--socket", str(uds_path)]
-    subprocess.Popen(argv + [cmd])
+    # The run's own input is not for the guest.
+    subprocess.Popen(argv + [cmd], stdin=subprocess.DEVNULL)
 
 
 class IndivDebug(Plugin):

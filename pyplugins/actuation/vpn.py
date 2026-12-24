@@ -108,6 +108,7 @@ def guest_cmd(cmd: str, timeout: float = 30.0, uds_path: str | None = None) -> s
         sock_args = ["--socket", str(uds_path)] if uds_path else []
         return subprocess.run(
             ["python3", "/igloo_static/guesthopper/guest_cmd.py", "--timeout", "20", *sock_args, cmd],
+            stdin=subprocess.DEVNULL,  # the run's own input is not for the guest
             capture_output=True,
             timeout=timeout,
         )
