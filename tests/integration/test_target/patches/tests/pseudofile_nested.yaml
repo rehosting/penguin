@@ -1,0 +1,118 @@
+# A path can't be both a file and a directory. For each tree, model a file and a
+# path under it, in both orders:
+#   gen_*   the file is one Penguin generated: it gives way, the path under it works
+#   hand_*  the file was written by hand: it is kept, the path under it is dropped
+plugins:
+  verifier:
+    conditions:
+      pseudofile_nested+console:
+        type: file_contains
+        file: console.log
+        string: "/tests/pseudofile_nested.sh PASS"
+      pseudofile_nested+failures:
+        type: file_contains
+        file: devfs_failures.yaml
+        strings:
+          - "/dev/npn_gen_first:"
+          - "/dev/npn_gen_last:"
+          - "/dev/npn_hand_first/leaf:"
+          - "/dev/npn_hand_last/leaf:"
+
+pseudofiles:
+  /dev/npn_gen_first:
+    read: {model: zero, provenance: expert}
+    write: {model: discard, provenance: expert}
+  /dev/npn_gen_first/leaf:
+    read: {model: one, provenance: default}
+  /dev/npn_gen_last/leaf:
+    read: {model: const_buf, val: "leaf"}
+  /dev/npn_gen_last:
+    read: {model: zero, provenance: expert}
+    write: {model: discard, provenance: expert}
+  /dev/npn_hand_first:
+    read: {model: const_buf, val: "hand"}
+  /dev/npn_hand_first/leaf:
+    read: {model: const_buf, val: "leaf"}
+  /dev/npn_hand_last/leaf:
+    read: {model: const_buf, val: "leaf"}
+  /dev/npn_hand_last:
+    read: {model: const_buf, val: "hand"}
+  /proc/npn_gen_first:
+    read: {model: zero, provenance: expert}
+    write: {model: discard, provenance: expert}
+  /proc/npn_gen_first/leaf:
+    read: {model: one, provenance: default}
+  /proc/npn_gen_last/leaf:
+    read: {model: const_buf, val: "leaf"}
+  /proc/npn_gen_last:
+    read: {model: zero, provenance: expert}
+    write: {model: discard, provenance: expert}
+  /proc/npn_hand_first:
+    read: {model: const_buf, val: "hand"}
+  /proc/npn_hand_first/leaf:
+    read: {model: const_buf, val: "leaf"}
+  /proc/npn_hand_last/leaf:
+    read: {model: const_buf, val: "leaf"}
+  /proc/npn_hand_last:
+    read: {model: const_buf, val: "hand"}
+  /sys/kernel/npn_gen_first:
+    read: {model: zero, provenance: expert}
+    write: {model: discard, provenance: expert}
+  /sys/kernel/npn_gen_first/leaf:
+    read: {model: one, provenance: default}
+  /sys/kernel/npn_gen_last/leaf:
+    read: {model: const_buf, val: "leaf"}
+  /sys/kernel/npn_gen_last:
+    read: {model: zero, provenance: expert}
+    write: {model: discard, provenance: expert}
+  /sys/kernel/npn_hand_first:
+    read: {model: const_buf, val: "hand"}
+  /sys/kernel/npn_hand_first/leaf:
+    read: {model: const_buf, val: "leaf"}
+  /sys/kernel/npn_hand_last/leaf:
+    read: {model: const_buf, val: "leaf"}
+  /sys/kernel/npn_hand_last:
+    read: {model: const_buf, val: "hand"}
+  /proc/sys/npn/npn_gen_first:
+    read: {model: zero, provenance: expert}
+    write: {model: discard, provenance: expert}
+  /proc/sys/npn/npn_gen_first/leaf:
+    read: {model: one, provenance: default}
+  /proc/sys/npn/npn_gen_last/leaf:
+    read: {model: const_buf, val: "leaf"}
+  /proc/sys/npn/npn_gen_last:
+    read: {model: zero, provenance: expert}
+    write: {model: discard, provenance: expert}
+  /proc/sys/npn/npn_hand_first:
+    read: {model: const_buf, val: "hand"}
+  /proc/sys/npn/npn_hand_first/leaf:
+    read: {model: const_buf, val: "leaf"}
+  /proc/sys/npn/npn_hand_last/leaf:
+    read: {model: const_buf, val: "leaf"}
+  /proc/sys/npn/npn_hand_last:
+    read: {model: const_buf, val: "hand"}
+
+static_files:
+  /tests/pseudofile_nested.sh:
+    type: inline_file
+    mode: 73
+    contents: |
+      #!/igloo/utils/sh
+      BB=/igloo/utils/busybox
+      fail=0
+      # want PATH TEXT: the file starts with TEXT (models are installed in
+      # batches after boot, so wait for it)
+      want() {
+        tries=0
+        while [ ! -e "$1" ] && [ $tries -lt 30 ]; do tries=$((tries+1)); $BB sleep 1; done
+        got=$($BB head -c 4 "$1" 2>&1)
+        case "$got" in "$2"*) echo "ok $1" ;; *) echo "BAD $1: '$got', not '$2'"; fail=1 ;; esac
+      }
+      for p in /dev/npn /proc/npn /sys/kernel/npn /proc/sys/npn/npn; do
+        want ${p}_gen_first/leaf 1
+        want ${p}_gen_last/leaf leaf
+        want ${p}_hand_first hand
+        want ${p}_hand_last hand
+      done
+      if [ $fail -eq 0 ]; then echo "/tests/pseudofile_nested.sh PASS"; else echo "/tests/pseudofile_nested.sh FAIL"; fi
+      exit $fail

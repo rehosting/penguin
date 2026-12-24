@@ -257,7 +257,7 @@ built-in device list (`provenance: expert`): to change one of those, put your
 model in a file in `patches/`. penguin warns when a patch overrides a value from
 `config.yaml`.
 
-## Disabling an entry, and `/dev` paths that conflict
+## Disabling an entry, and paths that conflict
 
 Patches merge into earlier patches and can't delete a key. To switch off an
 entry an earlier patch added (for example an auto-generated default), set
@@ -269,15 +269,22 @@ pseudofiles:
     disabled: true
 ```
 
-A `/dev` path can't be both a device node and a directory, so `/dev/foo` and
-`/dev/foo/bar` can't both be modeled. When a config has both, penguin keeps one
-and reports the other as an error that names both paths:
+A path can't be both a file and a directory, so `/dev/foo` and `/dev/foo/bar`
+can't both be modeled. The same goes for `/proc` and `/sys`.
 
-- the device `/dev/foo` is kept and every path under it is dropped, unless
-- `/dev/foo` is an auto-generated default (all its models tagged
-  `provenance: default`) and a path under it is not; then `/dev/foo` is dropped.
+`penguin init` suggests only one of the two. It takes `/dev/foo` for a directory
+and leaves it out. The exception is a device from Penguin's built-in list, if the
+firmware has a device node or a file there or makes one with `mknod` in a script:
+then `init` leaves out the paths under it.
 
-To choose the other way, set `disabled: true` on the entry penguin kept.
+When a config has both, penguin keeps one and reports the other as an error that
+names both paths:
+
+- `/dev/foo` is dropped if penguin generated it (all its models are tagged
+  `provenance: default` or `provenance: expert`);
+- otherwise `/dev/foo` is kept and every path under it is dropped.
+
+To choose the other way, set `disabled: true` on the entries penguin kept.
 
 Every `/dev` node penguin meant to create but didn't (dropped by this rule,
 conflicting with a node a plugin registered, or refused by the guest driver)

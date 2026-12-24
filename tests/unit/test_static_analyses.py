@@ -232,7 +232,8 @@ class TestPseudofilesTailored(unittest.TestCase):
                         "/dev/vendor_knob",
                     ],
                     "proc": [],
-                }
+                },
+                nested={},
             )
         )
 
