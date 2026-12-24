@@ -128,6 +128,14 @@ def test_sequence_advances_then_holds_last(env):
     assert _read(env, seq, 10, 0) == (5, b"ready")  # exhausted -> holds tail
 
 
+def test_sequence_entry_longer_than_the_read(env):
+    mod, _ = env
+    seq = mod.ReadSequence(vals=["abcdef", "next"])
+    assert _read(env, seq, 4, 0) == (4, b"abcd")
+    assert _read(env, seq, 4, 4) == (2, b"ef")
+    assert _read(env, seq, 4, 0) == (4, b"next")
+
+
 def test_sequence_cycle_wraps(env):
     mod, _ = env
     seq = mod.ReadSequence(vals=["a", "b"], cycle=True)
