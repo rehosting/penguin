@@ -2,6 +2,7 @@
  * 1. Guest runs `./send_syscall x y z`
  */
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +19,22 @@ void require(bool condition, const char *s)
     }
 }
 
+/* Syscalls the first argument can name; anything else is a hex number. */
+static const struct { const char *name; long nr; } names[] = {
+    {"write", SYS_write},
+    {"read", SYS_read},
+    {"clone", SYS_clone},
+    {"getpid", SYS_getpid},
+    {"ioctl", SYS_ioctl},
+    {"getsockname", SYS_getsockname},
+    {"getpeername", SYS_getpeername},
+    {"setsockopt", SYS_setsockopt},
+    {"getsockopt", SYS_getsockopt},
+    {"listen", SYS_listen},
+    {"accept", SYS_accept},
+    {"shutdown", SYS_shutdown},
+};
+
 int main(int argc, char **argv)
 {
     require(argc > 1, "Need at least one arg");
@@ -30,22 +47,16 @@ int main(int argc, char **argv)
     for (int i = 0; i < argc - 1 && i < 7; i++) {
         // for tests the first argument can be a set of known syscalls from constants
         if (i == 0){
-            if (strcmp(argv[i + 1], "write") == 0) {
-                syscall_args[i] = SYS_write;
-                continue;
-            } else if (strcmp(argv[i + 1], "read") == 0) {
-                syscall_args[i] = SYS_read;
-                continue;
-            } else if (strcmp(argv[i + 1], "clone") == 0) {
-                syscall_args[i] = SYS_clone;
-                continue;
-            } else if (strcmp(argv[i + 1], "getpid") == 0) {
-                syscall_args[i] = SYS_getpid;
-                continue;
-            } else if (strcmp(argv[i + 1], "ioctl") == 0) {
-                syscall_args[i] = SYS_ioctl;
-                continue;
+            bool known = false;
+            for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
+                if (strcmp(argv[i + 1], names[n].name) == 0) {
+                    syscall_args[i] = names[n].nr;
+                    known = true;
+                    break;
+                }
             }
+            if (known)
+                continue;
         }
         // Try to convert from hex
         char *endptr;
@@ -72,6 +83,8 @@ int main(int argc, char **argv)
         syscall_args[5],
         syscall_args[6]
     );
+    if (ret == -1)
+        printf("send_syscall: errno %d (%s)\n", errno, strerror(errno));
     printf("send_syscall: syscall returned %ld\n", ret);
 
     return (int)ret;
