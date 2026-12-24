@@ -35,6 +35,9 @@ Example Usage
     equal = yield from plugins.mem.memcmp(0x4000, 0x5000, 32)
 """
 
+import functools
+import threading
+
 from penguin import Plugin, plugins
 from hyper.consts import HYPER_OP as hop
 from hyper.portal import PortalCmd
@@ -101,10 +104,29 @@ class Mem(Plugin):
 
     # Class defaults so a Mem built without __init__ (unit tests) still works.
     kernel_floor = 0
-    _deferred = None
     # Queued user writes the guest refused after write_bytes had returned.
     deferred_write_failures = 0
     direct_kernel_reads = False
+
+    @property
+    def _deferred(self):
+        """
+        The list that takes the user writes of the handler this thread runs,
+        or None if they are not queued (see ``__init__``).
+
+        Per thread: each vCPU has its own, and they switch in the middle of a
+        handler. With one list for all, a write could be queued for the
+        handler of another vCPU, and the guest then did it in another process.
+        """
+        return getattr(self._per_thread, "deferred", None)
+
+    @_deferred.setter
+    def _deferred(self, queue) -> None:
+        self._per_thread.deferred = queue
+
+    @functools.cached_property
+    def _per_thread(self):
+        return threading.local()
 
     def __init__(self) -> None:
         """

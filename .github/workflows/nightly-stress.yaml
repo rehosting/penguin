@@ -109,6 +109,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: timeout 30m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t osi_churn.yaml
 
+      - name: smp_activity (${{ matrix.arch }} ${{ matrix.kernel }})
+        if: ${{ !cancelled() }}
+        run: timeout 15m python3 $GITHUB_WORKSPACE/tests/integration/test_target/test.py --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel }} --image rehosting/penguin:${{ github.sha }} -t smp_activity.yaml
+
       - name: Test Report
         uses: dorny/test-reporter@v2.1.1
         if: ${{ !cancelled() }}
