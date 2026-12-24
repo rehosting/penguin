@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from penguin.testing import load_module, load_pyplugin
+from penguin.testing import RealKffi, load_module, load_pyplugin
 from penguin.testing.harness import drive
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -426,7 +426,7 @@ def _hooks_per_syscall(lp, name):
 def test_path_hooks_fall_back_to_unfiltered_on_an_older_driver(tmp_path, isf_without_not_startswith):
     lp = _load(tmp_path, isf_without_not_startswith)
     assert _hooks_per_syscall(lp, "stat64") == 1
-    assert _hooks_per_syscall(lp, "openat") == 1
+    assert _hooks_per_syscall(lp, "openat") == 3, "-ENOENT, -ENXIO, -ENODEV"
 
 
 def test_kernel_path_filter_can_be_turned_off(tmp_path, isf_with_not_startswith):
@@ -598,3 +598,117 @@ def test_a_new_path_does_not_dump_the_others_again(tmp_path, igloo_ko_isf, monke
     assert dumped == [[f"/dev/d{i}"] for i in range(50)]
     # ...and the file is written at once each time, so a killed run keeps it.
     assert list(_failures(SimpleNamespace(plugin=p))[1]) == [f"/dev/d{i}" for i in range(50)]
+
+
+# --- Device nodes without a driver -----------------------------------------
+
+class _NodeKffi(RealKffi):
+    """plugins.kffi double: a guest whose kern_path() finds one inode."""
+
+    def __init__(self, mode, major=0, minor=0, ret=0):
+        self.fields = {"dentry": 0x10, "d_inode": 0x20, "i_mode": mode,
+                       "i_rdev": major << 20 | minor}
+        self.ret, self.calls, self.live = ret, [], 0
+
+    def sizeof(self, type_):
+        return 16
+
+    def kmalloc(self, size):
+        yield from ()
+        self.live += 1
+        return 0x1000
+
+    def kfree(self, addr):
+        yield from ()
+        self.live -= 1
+
+    def call(self, func, *args):
+        yield from ()
+        self.calls.append(func)
+        return self.ret if func == "kern_path" else None
+
+    def read_field(self, addr, type_, field):
+        yield from ()
+        return self.fields[field]
+
+
+class _NodeMem(_Mem):
+    def write_bytes(self, addr, data):
+        yield from ()
+
+
+CHAR, BLOCK, FIFO, SOCK = 0o020644, 0o060644, 0o010644, 0o140755
+
+
+def _load_node(tmp_path, isf, path, kffi, conf=None):
+    RealKffi.__init__(kffi, [isf])  # for the enums; the rest is the double's
+    lp = load_pyplugin(
+        TRACKER, outdir=tmp_path, real_isf=isf, args={"conf": conf} if conf else {},
+        doubles={"mem": _NodeMem(path), "osi": _Osi("init", 1), "kffi": kffi})
+    lp.panda.from_unsigned_guest = lambda v: v
+    return lp
+
+
+def test_node_without_driver_is_recorded_and_marked(tmp_path, igloo_ko_isf):
+    path, kffi = "/dev/nvram", _NodeKffi(CHAR, 228, 0)
+    lp = _load_node(tmp_path, igloo_ko_isf, path, kffi)
+    assert _kernel_dispatch(lp, "sys_open", -6, 0xBEEF, 2, string=path) == 1
+    assert _kernel_dispatch(lp, "sys_openat", -19, -100, 0xBEEF, 0, string=path) == 1
+    lp.finalize()
+    entry = _failures(lp)[1][path]
+    assert entry["callers"] == ["init:1"]
+    assert entry["events"] == {"open": {"count": 2}}, "readers count it like a missing path"
+    assert entry["node"] == {
+        "state": "node exists, no driver", "type": "char", "major": 228, "minor": 0,
+        "calls": {"open": {"ENXIO": 1}, "openat": {"ENODEV": 1}}}
+    assert entry["suggest"] == {"read": {"model": "zero"}, "write": {"model": "discard"}}
+    assert kffi.calls == ["kern_path", "path_put"], "looked at once"
+    assert kffi.live == 0
+
+
+def test_block_node_gets_no_model(tmp_path, igloo_ko_isf):
+    lp = _load_node(tmp_path, igloo_ko_isf, "/dev/mtdblock5", _NodeKffi(BLOCK, 31, 5))
+    _kernel_dispatch(lp, "sys_open", -6, 0xBEEF, 0, string="/dev/mtdblock5")
+    entry = _failures(lp)[1]["/dev/mtdblock5"]
+    assert entry["node"]["type"] == "block" and "suggest" not in entry
+
+
+@pytest.mark.parametrize("path, kffi", [
+    ("/dev/log", _NodeKffi(SOCK)), ("/dev/initctl", _NodeKffi(FIFO)),
+    ("/dev/tty", _NodeKffi(CHAR, 5, 0)),
+])
+def test_ordinary_enxio_is_left_out(tmp_path, igloo_ko_isf, path, kffi):
+    lp = _load_node(tmp_path, igloo_ko_isf, path, kffi)
+    for _ in range(3):
+        _kernel_dispatch(lp, "sys_open", -6, 0xBEEF, 1, string=path)
+    assert _failures(lp)[1] == {}
+    assert kffi.calls == ["kern_path", "path_put"] and kffi.live == 0
+
+
+def test_node_is_recorded_when_the_guest_cannot_describe_it(tmp_path, igloo_ko_isf):
+    kffi = _NodeKffi(CHAR, ret=-2)
+    lp = _load_node(tmp_path, igloo_ko_isf, "/dev/x", kffi)
+    _kernel_dispatch(lp, "sys_open", -6, 0xBEEF, 0, string="/dev/x")
+    lp.finalize()
+    assert _failures(lp)[1]["/dev/x"]["node"] == {
+        "state": "node exists, no driver", "calls": {"open": {"ENXIO": 1}}}
+    assert kffi.calls == ["kern_path"] and kffi.live == 0, "no path to put"
+
+
+def test_error_of_a_model_is_its_answer(tmp_path, igloo_ko_isf):
+    conf = {"pseudofiles": {"/dev/a": {"read": {"model": "zero"}}, "/dev/b": {"disabled": True}}}
+    for path, listed in (("/dev/a", False), ("/dev/b", True)):
+        lp = _load_node(tmp_path, igloo_ko_isf, path, _NodeKffi(CHAR, 10, 1), conf)
+        _kernel_dispatch(lp, "sys_open", -19, 0xBEEF, 0, string=path)
+        assert (path in _failures(lp)[1]) is listed
+
+
+def test_enodev_of_ioctl_mmap_and_other_places_is_not_mixed_in(tmp_path, igloo_ko_isf):
+    lp = _load_node(tmp_path, igloo_ko_isf, "/dev/x", _NodeKffi(CHAR, 10, 1))
+    for err in (-6, -19):
+        assert _kernel_dispatch(lp, "sys_ioctl", err, 3, 0x1234, 0) == 0
+        assert _kernel_dispatch(lp, "sys_open", err, 0xBEEF, 0, string="/proc/x") == 0
+    assert {h["name"] for h in lp.manager.syscall_hooks
+            if any(_filter_matches(type(lp.plugin).__init__.__globals__["ValueFilter"].__init__.__globals__["vft"],
+                                   h["kwargs"].get("retval_filter"), e, None) for e in (-6, -19))
+            } == {"open", "creat", "openat", "openat2"}

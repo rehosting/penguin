@@ -9,6 +9,7 @@ Purpose
 -------
 
 - Monitors syscalls for -ENOENT and -ENOTTY to track missing pseudofile accesses.
+- Records opens of a device node that exists but has no driver (-ENXIO, -ENODEV).
 - Logs access attempts to missing files in `pseudofiles_failures.yaml`, ranked
   by impact and annotated with a suggested starting model per path.
 - Exports the currently configured pseudofile models to `pseudofiles_modeled.yaml`.
@@ -17,6 +18,29 @@ Purpose
 
 Output format
 -------------
+
+A firmware's own /dev often holds nodes that no driver of the guest kernel
+answers. Those are listed like missing paths, with a `node` block:
+
+```yaml
+/dev/nvram:
+  impact: {hits: 40, distinct_callers: 1, crashing_callers: 0, crashing_callers_by_name: 0}
+  callers: [init:1]
+  events:
+    open: {count: 40}
+  node:
+    state: node exists, no driver
+    type: char
+    major: 228
+    minor: 0
+    calls:
+      openat: {ENXIO: 40}
+  suggest:
+    read: {model: zero}
+```
+
+"No driver" includes a driver of the guest kernel that has no device with that
+number. Only opens count: the same errors from ioctl or mmap come from a driver.
 
 Entries in `pseudofiles_failures.yaml` are ranked by impact
 (crashing_callers >> distinct_callers > hits):
@@ -47,10 +71,12 @@ core:
     - pseudofile_tracker
 """
 
+import errno
 import logging
 import os
 import posixpath
 import re
+import stat
 import time
 from os.path import join as pjoin
 from typing import Optional, Union, List
@@ -91,6 +117,9 @@ failures_header = """\
 # then refine: swap a `zero` read for `const_buf` with real contents when a
 # parser consumes the file, and confirm ioctl return values against the real
 # driver's semantics.
+#
+# An entry with a `node` block is a device node that exists, but that no driver
+# answers; its opens fail with the errors listed there. A model replaces the node.
 """
 
 defaults_header = """\
@@ -114,6 +143,13 @@ osi = plugins.osi
 # path_interesting() keeps absolute paths only under these prefixes, so the
 # kernel can drop every other absolute path before it reaches the host.
 KERNEL_PATH_PREFIXES = ("/dev/", "/proc/", "/sys/")
+
+
+NO_DRIVER = "node exists, no driver"
+NO_DRIVER_ERRNOS = (errno.ENXIO, errno.ENODEV)
+LOOKUP_FOLLOW = 1
+# /dev/tty fails with ENXIO for every process without a controlling terminal.
+DEV_TTY = (5, 0)
 
 
 def path_interesting(path: str) -> bool:
@@ -291,6 +327,11 @@ class PseudofileTracker(Plugin):
 
         self.ENOENT = 2
         self.file_failures = {}
+        self._nodes = {}  # /dev path -> its node block, or None if it isn't recorded
+        # A node with a model has a driver: the model. An error is its answer.
+        self._modeled = {
+            path for path, model in ((self.config or {}).get("pseudofiles") or {}).items()
+            if not (isinstance(model, dict) and model.get("disabled"))}
         self._entry_text = {}  # path -> (repr of its entry, that entry as YAML)
         self.start_time = time.time()
         self.default_answers = {}  # (path, op, cmd or None) -> record
@@ -382,6 +423,23 @@ class PseudofileTracker(Plugin):
                     retval_filter=ValueFilter.exact(-self.ENOENT)
                 )(self._handle_enoent_arg1)
 
+        # Opens of a device node without a driver. No other path syscall fails
+        # that way, and an ioctl or mmap that does was answered by a driver.
+        dev_filters = [None] if path_filters == [None] else [
+            ValueFilter.string_startswith("/dev/"), ValueFilter.string_not_startswith("/")]
+        for err in NO_DRIVER_ERRNOS:
+            for f in dev_filters:
+                for sc in ("sys_open", "sys_creat"):
+                    syscalls.syscall(
+                        sc, on_return=True, arg_filters=[f] if f else None,
+                        retval_filter=ValueFilter.exact(-err)
+                    )(self._handle_no_driver_arg0)
+                for sc in ("sys_openat", "sys_openat2"):
+                    syscalls.syscall(
+                        sc, on_return=True, arg_filters=[None, f] if f else None,
+                        retval_filter=ValueFilter.exact(-err)
+                    )(self._handle_no_driver_arg1)
+
         # ---------------------------------------------------------
         # 3. sys_ioctl
         # ---------------------------------------------------------
@@ -451,6 +509,75 @@ class PseudofileTracker(Plugin):
             return {"write"}
         # stat/access/readlink and openat2 carry no O_ACCMODE flags
         return set()
+
+    def _handle_no_driver_arg0(self, regs, proto, syscall, filename_ptr, *args):
+        """Triggered when open or creat fails with -ENXIO or -ENODEV."""
+        yield from self._log_no_driver(proto, syscall, AT_FDCWD, filename_ptr, args)
+
+    def _handle_no_driver_arg1(self, regs, proto, syscall, dfd_raw, filename_ptr, *args):
+        """Triggered when openat or openat2 fails with -ENXIO or -ENODEV."""
+        dfd = self.panda.from_unsigned_guest(dfd_raw)
+        yield from self._log_no_driver(proto, syscall, dfd, filename_ptr, args)
+
+    def _log_no_driver(self, proto, syscall, dfd, filename_ptr, args):
+        """Record a failed open of a device node that no driver answers."""
+        err = -self.panda.from_unsigned_guest(syscall.retval)
+        filename = yield from mem.read_str(filename_ptr)
+        if err not in NO_DRIVER_ERRNOS or not filename:
+            return
+        path = yield from self._resolve_absolute_path(dfd, filename)
+        if not path.startswith("/dev/") or not path_interesting(path) or path in self._modeled:
+            return
+        if path not in self._nodes:
+            found = yield from self._look_at_node(path)
+            self._nodes[path] = None if found is None else {"state": NO_DRIVER, **found, "calls": {}}
+        node = self._nodes[path]
+        if node is None:
+            return
+        errors = node["calls"].setdefault(proto.name.removeprefix("sys_"), {})
+        name = errno.errorcode[err]
+        errors[name] = errors.get(name, 0) + 1
+        self._record_for(path)["node"] = node
+        caller = yield from self._get_caller()
+        self.centralized_log(path, "open", caller=caller,
+                             intents=self._open_intents(proto, args))
+
+    def _look_at_node(self, path):
+        """
+        What is at a /dev path, as {type, major, minor}. None for anything but
+        a device node: opening a socket or a FIFO without a reader fails with
+        -ENXIO too. {} if the guest could not say.
+        """
+        kffi = plugins.kffi
+        addr = None
+        try:
+            name = path.encode("latin-1", errors="replace") + b"\0"
+            size = kffi.sizeof("struct path")
+            addr = yield from kffi.kmalloc(size + len(name))
+            if not addr:
+                return {}
+            yield from mem.write_bytes(addr + size, name)
+            ret = yield from kffi.call("kern_path", addr + size, LOOKUP_FOLLOW, addr)
+            if ret is None or int(ret) != 0:
+                return {}
+            try:
+                dentry = yield from kffi.read_field(addr, "struct path", "dentry")
+                inode = yield from kffi.read_field(dentry, "struct dentry", "d_inode")
+                mode = int((yield from kffi.read_field(inode, "struct inode", "i_mode")))
+                rdev = int((yield from kffi.read_field(inode, "struct inode", "i_rdev")))
+            finally:
+                yield from kffi.call("path_put", addr)
+        except Exception as e:
+            self.logger.debug(f"Could not look at {path}: {type(e).__name__}: {e}")
+            return {}
+        finally:
+            if addr:
+                yield from kffi.kfree(addr)
+        number = (rdev >> 20, rdev & 0xFFFFF)
+        if not (stat.S_ISCHR(mode) or stat.S_ISBLK(mode)) or number == DEV_TTY:
+            return None
+        return {"type": "char" if stat.S_ISCHR(mode) else "block",
+                "major": number[0], "minor": number[1]}
 
     def _get_caller(self):
         """Identify the current process as (name, pid) (one portal round-trip)."""
@@ -601,8 +728,12 @@ class PseudofileTracker(Plugin):
                     f"{name}:{pid}" for name, pid in sorted(record["callers"])
                 ]
             entry["events"] = events
+            node = record.get("node")
+            if node:
+                entry["node"] = node
             suggest = suggest_models(record["events"], record["intents"])
-            if suggest:
+            # These models make a character device: no use where a disk is expected.
+            if suggest and not (node and node.get("type") == "block"):
                 entry["suggest"] = suggest
             rendered[path] = entry
 
