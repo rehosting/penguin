@@ -59,6 +59,11 @@ test = [
     "pytest",
 ]
 
+# `penguin mcp`. The image has it (flake.nix); both major versions work.
+mcp = [
+    "mcp>=1.26,<3; python_version >= '3.10'",
+]
+
 [project.scripts]
 penguin_run = "penguin.penguin_run:main"
 penguin = "penguin.__main__:cli"

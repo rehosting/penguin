@@ -1016,7 +1016,13 @@ penguin_run() {
     fi
 
     # Check if we're in an interactive terminal, if so add -it
-    if [ -t 0 ]; then
+    if [[ ${#cmd[@]} -gt 0 && "${cmd[0]}" == "mcp" ]]; then
+        # An MCP client talks to the server over stdin. Clients kill this script
+        # soon after they close stdin, before it could remove a network, so
+        # don't create one unless asked to.
+        docker_cmd+=("-i")
+        subnet="${subnet:-none}"
+    elif [ -t 0 ]; then
         docker_cmd+=("-it")
     fi
 
@@ -1307,13 +1313,16 @@ penguin_run() {
     # path below; output-file ownership is handled by -u like any other run.
     d=""
     if $dev; then
-        echo "Running in Python development mode (--dev): overlaying live source via PYTHONPATH (edits apply without a rebuild)."
-        echo "  source root: $dev_root"
-        echo "  live (edit -> just re-run): src/ (incl. resources/), pengutils/, pyplugins/"
-        echo "  NOT live: guest-side artifacts baked into the image. For /igloo_static contents"
-        echo "    (kernels, igloo_driver, busybox/console/guesthopper/vpnguin/libnvram) overlay a"
-        echo "    built fragment with --dev-static <dist> -- no rebuild. The qemu fork still needs"
-        echo "    ./penguin --build --override-input <input> path:/abs/checkout."
+        # On stderr: `penguin mcp` talks over stdout.
+        {
+            echo "Running in Python development mode (--dev): overlaying live source via PYTHONPATH (edits apply without a rebuild)."
+            echo "  source root: $dev_root"
+            echo "  live (edit -> just re-run): src/ (incl. resources/), pengutils/, pyplugins/"
+            echo "  NOT live: guest-side artifacts baked into the image. For /igloo_static contents"
+            echo "    (kernels, igloo_driver, busybox/console/guesthopper/vpnguin/libnvram) overlay a"
+            echo "    built fragment with --dev-static <dist> -- no rebuild. The qemu fork still needs"
+            echo "    ./penguin --build --override-input <input> path:/abs/checkout."
+        } >&2
 
         # penguin opens penguin/version.txt at import; it is build-generated and
         # absent from the worktree, so mount a placeholder over the mounted /pkg.
