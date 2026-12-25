@@ -1690,6 +1690,31 @@ class LibInject(PartialModelMixin, BaseModel):
         ),
     ]
 
+    link_programs: Annotated[
+        Optional[bool],
+        Field(
+            False,
+            title="Make programs load the injected library themselves",
+            description=(
+                "For firmware whose loader ignores LD_PRELOAD ('penguin init' "
+                "says so). Adds the injected library to the libraries that each "
+                "dynamic program needs, as the first one. The programs are "
+                "changed in the guest at boot, not in the firmware archive. "
+                "Programs of other loaders are not touched."
+            ),
+            examples=[False, True],
+        ),
+    ]
+    link_programs_except: Annotated[
+        Optional[List[str]],
+        Field(
+            None,
+            title="Programs that link_programs leaves alone",
+            description="Guest paths, for example of programs that check their own file.",
+            examples=[["/usr/sbin/updater"]],
+        ),
+    ]
+
     stubs: Annotated[
         Optional[Stubs],
         Field(

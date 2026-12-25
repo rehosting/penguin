@@ -13,6 +13,7 @@ import hashlib
 import heapq
 import json
 import os
+import shlex
 import subprocess
 import penguin
 from penguin import arch_registry
@@ -427,7 +428,7 @@ def construct_empty_fs(path: str) -> None:
     :param path: Path to create the archive.
     :type path: str
     """
-    subprocess.check_output(f"tar -czf {path} -T /dev/null", shell=True)
+    subprocess.check_output(f"tar -czf {shlex.quote(str(path))} -T /dev/null", shell=True)
 
 
 def get_kernel(conf: dict, proj_dir: str) -> str:

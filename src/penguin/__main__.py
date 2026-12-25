@@ -1227,6 +1227,12 @@ def pack(ctx, project_dir, out, with_snapshot):
     _do_package(project_dir, out, with_snapshots=with_snapshot)
 
 
+def _is_plain_name(name) -> bool:
+    """Whether ``name`` is a single path component that names an entry."""
+    return (isinstance(name, str) and name not in ("", ".", "..")
+            and "/" not in name and "\0" not in name)
+
+
 @cli.command()
 @click.argument("archive", type=click.Path(exists=True))
 @click.option("-o", "--output", type=str, default="./projects", help="Output directory path. Defaults to ./projects in current directory.")
@@ -1259,9 +1265,6 @@ def unpack(ctx, archive, output, force):
             output = os.path.abspath(output)
     else:
         output = os.path.abspath(output)
-
-    # Ensure output directory exists
-    os.makedirs(output, exist_ok=True)
 
     # Verify the archive contains the version file and extract metadata
     try:
@@ -1302,14 +1305,24 @@ def unpack(ctx, archive, output, force):
             logger.error(f"Failed to extract metadata: {e}")
             exit(1)
 
-    # Set target directory based on metadata
+    # The name comes from the archive. The project goes directly into the output
+    # directory, so it must be a plain name. Check before deleting or creating.
+    if not _is_plain_name(base_name):
+        raise ValueError(
+            f"Archive names its project {base_name!r}, which is not a plain "
+            "directory name. Not extracting it."
+        )
     target_dir = os.path.join(output, base_name)
 
-    # Check if target directory exists
-    if os.path.exists(target_dir):
+    # Check if target directory exists (or is a symlink, even a dangling one)
+    if os.path.lexists(target_dir):
         if force:
             logger.info(f"Deleting existing directory: {target_dir}")
-            shutil.rmtree(target_dir, ignore_errors=True)
+            # Don't extract over what could not be deleted, nor through a link.
+            if os.path.islink(target_dir) or not os.path.isdir(target_dir):
+                os.unlink(target_dir)
+            else:
+                shutil.rmtree(target_dir)
         else:
             raise ValueError(
                 f"Output directory already exists: {target_dir}. Use --force to delete."
@@ -1317,8 +1330,8 @@ def unpack(ctx, archive, output, force):
 
     logger.info(f"Extracting {archive} to {target_dir}...")
 
-    # Create the target directory
-    os.makedirs(target_dir, exist_ok=True)
+    # Create the target directory (and the output directory if needed)
+    os.makedirs(target_dir)
 
     try:
         subprocess.run(

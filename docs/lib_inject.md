@@ -8,6 +8,32 @@ behind three user-facing config knobs, all under `lib_inject:`.
 Because injection is a real `LD_PRELOAD`, it only affects **dynamically linked**
 guest binaries; statically linked programs are unaffected.
 
+## Firmware whose loader ignores `LD_PRELOAD`
+
+Some uClibc loaders were built without `LD_PRELOAD` support. Then none of the
+above works, and neither do configured NVRAM values. `penguin init` says so. To
+work around it:
+
+```yaml
+lib_inject:
+  link_programs: true
+  link_programs_except: [/usr/sbin/updater]   # optional
+```
+
+This puts the injected library first among the libraries that each dynamic
+program needs, which gives it the same place as `LD_PRELOAD` would. The programs
+are changed in the guest at boot (as `binary_patch`, so `binary_patches.yaml` in
+the results lists each edit); the firmware archive stays as it is.
+
+- Programs that can't be changed safely are left alone, and the log names them:
+  no room in the file, a damaged header, setuid or setgid, or replaced by
+  `static_files`.
+- A program that checks its own file will notice. Penguin can't tell; list it
+  under `link_programs_except`.
+- Programs that are unpacked or downloaded at run time are not covered.
+- A changed program doesn't start where the library is missing, for example in a
+  `chroot` directory that the firmware copies it to.
+
 ## `lib_inject.aliases` — point a symbol at an existing shim
 
 ```yaml

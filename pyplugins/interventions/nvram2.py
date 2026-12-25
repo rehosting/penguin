@@ -32,7 +32,7 @@ If logging is enabled, NVRAM operations are logged to `nvram.csv` in the specifi
 
 """
 
-from penguin import Plugin, plugins, PluginArgs, arch_registry
+from penguin import Plugin, plugins, PluginArgs, arch_registry, getColoredLogger
 from penguin.abi_info import arch_abi_info, headers_digest
 from pydantic import Field
 import subprocess
@@ -45,6 +45,7 @@ import yaml
 from pathlib import Path
 
 log = "nvram.csv"
+logger = getColoredLogger("plugins.nvram2")
 
 # Must match the NVRAM_LOG_* defines in libnvram/nvram.c.
 NVRAM_LOG_GET = 1
@@ -419,6 +420,27 @@ def prep_config(conf, cache_dir, proj_dir=None, build_log_path=None):
             except stubs_mod.StubError as e:
                 print(f"FATAL: {e}")
                 raise
+
+    if lib_inject.get("link_programs") and lib_inject.get("enabled") is not False and proj_dir:
+        link_programs(conf, proj_dir, build_log_path)
+
+
+def link_programs(conf, proj_dir, build_log_path=None):
+    """Make programs load lib_inject themselves if their loader ignores LD_PRELOAD."""
+    from penguin import loader_preload, stubs
+
+    static_files = conf["static_files"]
+    plan = loader_preload.plan(os.path.join(proj_dir, conf["core"]["fs"]), static_files,
+                               conf["lib_inject"].get("link_programs_except") or [])
+    stubs.merge_patches_into_static_files(static_files, plan.patches)
+    static_files.update(loader_preload.links(static_files, plan.names))
+    if plan.patches:
+        logger.info(f"lib_inject: added to {len(plan.patches)} programs, since their loader ignores LD_PRELOAD")
+    elif not plan.untouched:
+        logger.info("lib_inject.link_programs: nothing to do, no program has a loader that ignores LD_PRELOAD")
+    for path, why in plan.untouched.items():
+        logger.warning(f"lib_inject has no effect in {path}, which was left as it is: {why}")
+    _append_build_log(build_log_path, f"link_programs: edited {sorted(plan.patches)}, left {plan.untouched}")
 
 
 class Nvram2(Plugin):

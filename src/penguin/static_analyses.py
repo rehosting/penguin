@@ -8,6 +8,7 @@ pyplugins/init/ (the analysis classes themselves live there).
 
 import os
 import re
+import shlex
 import stat
 
 from collections import Counter
@@ -47,7 +48,7 @@ class FileSystemHelper:
         try:
             # Get list of files containing matches
             file_list_output = check_output(
-                f"rg --files-with-matches -a '{pattern_str}' '{extract_path_str}'",
+                f"rg --files-with-matches -a {shlex.quote(pattern_str)} {shlex.quote(extract_path_str)}",
                 stderr=PIPE,
                 shell=True,
             )
@@ -137,6 +138,49 @@ class FileSystemHelper:
         return results
 
 
+def resolve_in_root(fsroot: str, rel: str) -> str | None:
+    """
+    Resolve ``rel`` (a path inside the extracted filesystem) to a host path the
+    way the guest kernel would, with ``fsroot`` as "/". Every component is
+    resolved here, so a symlink anywhere on the path (a directory link such as
+    ``bin -> /usr/bin`` included) is followed inside ``fsroot``, never on the
+    host: an absolute target starts again at ``fsroot``, and ".." stops at
+    ``fsroot`` as it stops at "/" in the guest. The returned path contains no
+    symlinks. Returns None for a missing path or a symlink loop.
+    """
+    resolved: list[str] = []
+    todo = [c for c in rel.split("/") if c]
+    links = 0
+    while todo:
+        comp = todo.pop(0)
+        if comp == ".":
+            continue
+        if comp == "..":
+            if resolved:
+                resolved.pop()
+            continue
+        full = os.path.join(fsroot, *resolved, comp)
+        if os.path.islink(full):
+            links += 1
+            if links > 40:          # the kernel's limit (ELOOP)
+                return None
+            target = os.readlink(full)
+            if target.startswith("/"):
+                resolved = []
+            todo = [c for c in target.split("/") if c] + todo
+            continue
+        if not os.path.lexists(full):
+            return None
+        resolved.append(comp)
+    return os.path.join(fsroot, *resolved)
+
+
+def isfile_in_root(fsroot: str, rel: str) -> bool:
+    """os.path.isfile() for a path inside the extracted filesystem."""
+    full = resolve_in_root(fsroot, rel)
+    return full is not None and os.path.isfile(full)
+
+
 def is_kernel_version(name: str) -> bool:
     """
     Check if a string matches a kernel version pattern.
@@ -198,12 +242,13 @@ _MODULE_NAME = re.compile(r"\.ko(\.(gz|xz|zst|bz2))?$")
 _VERMAGIC = re.compile(rb"vermagic=(\d{1,3}\.\d{1,3}\.\d{1,3})(?!\d)([^\s\0]*)")
 
 
-def _version_dirs(modules_dir: str) -> set[str]:
-    """Subdirectories of a lib/modules directory that are named as kernel versions."""
+def _version_dirs(extract_dir: str) -> set[str]:
+    """Subdirectories of lib/modules that are named as kernel versions."""
     try:
         return {
-            e.name for e in os.scandir(modules_dir)
-            if e.is_dir() and is_kernel_version(e.name)
+            name for name in os.listdir(os.path.join(extract_dir, "lib/modules"))
+            if is_kernel_version(name)
+            and os.path.isdir(resolve_in_root(extract_dir, f"lib/modules/{name}") or "")
         }
     except OSError:
         return set()
@@ -278,7 +323,7 @@ def find_kernel_versions(extract_dir: str, search_modules: bool = True) -> dict[
     in_tree = os.path.commonpath([root, os.path.realpath(modules_dir)]) == root
 
     if in_tree:
-        potential_kernels = _version_dirs(modules_dir)
+        potential_kernels = _version_dirs(extract_dir)
     if potential_kernels:
         source = "lib/modules"
         firmware_kernel = max(potential_kernels, key=lambda v: (_version_key(v), v))
