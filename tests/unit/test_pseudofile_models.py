@@ -16,8 +16,10 @@ test_target fixture, not here.
 """
 
 import importlib.util
+import logging
 import os
 import sys
+import tarfile
 
 import pytest
 
@@ -90,6 +92,8 @@ def test_registry_covers_all_mixin_domains(registry):
 # Provenance tagging at init (Workstream 5: observability)
 # --------------------------------------------------------------------------- #
 class _FakeFinder:
+    nested: dict = {}
+
     def __init__(self, pseudofiles):
         self.pseudofiles = pseudofiles
 
@@ -146,6 +150,86 @@ def test_tailored_patch_output_counts_as_auto_default():
     out = _run_tailored_patch({"dev": ["/dev/x/y"], "proc": ["/proc/z"]})
     for node in out["pseudofiles"].values():
         assert pf._is_auto_default(node)
+
+
+class _Archive:
+    """An InitContext with the parts that PseudofileFinder.nested reads."""
+
+    def __init__(self, root, *members):
+        self.extracted_fs, self.archive_files = root, []
+        for name, kind in members:
+            info = tarfile.TarInfo(name)
+            info.type = kind
+            self.archive_files.append(info)
+
+
+def _run_pseudofile_patches(found, ctx):
+    """What the expert and the tailored patch model, as two sets of paths."""
+    pfp = _load("init.pseudofile_patches", "pyplugins/init/pseudofile_patches.py")
+    pff = _load("init.pseudofile_finder", "pyplugins/init/pseudofile_finder.py")
+
+    class Finder(pff.PseudofileFinder):
+        pseudofiles = found
+        logger = logging.getLogger("test")
+    plugins = _FakePlugins(found)
+    plugins.PseudofileFinder = Finder.__new__(Finder)
+    plugins.PseudofileFinder.ctx = ctx
+    out = []
+    for cls in (pfp.PseudofilesExpert, pfp.PseudofilesTailored):
+        inst = cls.__new__(cls)
+        inst.plugins = plugins
+        out.append(set((inst.patch(ctx) or {"pseudofiles": {}})["pseudofiles"]))
+    return out
+
+
+GPIO = {"dev": ["/dev/gpio/in", "/dev/gpio/out"]}
+
+
+def test_built_in_device_is_not_suggested_beside_paths_under_it(tmp_path):
+    from penguin.defaults import expert_knowledge_pseudofiles
+    # The bare path in a program is no sign of a device: it can be for a mkdir()
+    (tmp_path / "prog").write_bytes(b"\0/dev/gpio\0/dev/gpio/in\0/dev/gpio/out\0")
+    ctx = _Archive(tmp_path, ("./dev/gpio", tarfile.DIRTYPE), ("./dev/gpio/in", tarfile.CHRTYPE))
+    expert, tailored = _run_pseudofile_patches(GPIO, ctx)
+    assert expert == set(expert_knowledge_pseudofiles) - {"/dev/gpio"}
+    assert tailored == set(GPIO["dev"])
+
+
+@pytest.mark.parametrize("members,script", [
+    ([("./dev/gpio", tarfile.CHRTYPE)], ""),
+    ([("dev/gpio", tarfile.REGTYPE)], ""),
+    ([], "mknod /dev/gpio c 252 0"),
+    ([], "[ -e /dev/gpio ] || mknod -m 666 /dev/gpio c 252 0"),
+])
+def test_paths_under_a_known_device_node_are_not_suggested(tmp_path, members, script):
+    from penguin.defaults import expert_knowledge_pseudofiles
+    (tmp_path / "rcS").write_text(script)
+    expert, tailored = _run_pseudofile_patches(
+        {"dev": [*GPIO["dev"], "/dev/other"]}, _Archive(tmp_path, *members))
+    assert expert == set(expert_knowledge_pseudofiles)
+    assert tailored == {"/dev/other"}
+
+
+def test_mknod_of_a_path_under_it_does_not_make_it_a_device(tmp_path):
+    (tmp_path / "rcS").write_text("mkdir /dev/gpio; mknod /dev/gpio/in c 127 0")
+    expert, tailored = _run_pseudofile_patches(GPIO, _Archive(tmp_path))
+    assert "/dev/gpio" not in expert and tailored == set(GPIO["dev"])
+
+
+def test_found_directory_of_a_built_in_path_is_not_suggested(tmp_path):
+    # The other way round: the built-in list has the path under the one found.
+    expert, tailored = _run_pseudofile_patches(
+        {"proc": ["/proc/simple_config"]}, _Archive(tmp_path))
+    assert "/proc/simple_config/reset_button_s" in expert
+    assert tailored == set()
+
+
+def test_built_in_devices_do_not_need_the_analysis():
+    from penguin.defaults import expert_knowledge_pseudofiles
+    pfp = _load("init.pseudofile_patches", "pyplugins/init/pseudofile_patches.py")
+    inst = pfp.PseudofilesExpert.__new__(pfp.PseudofilesExpert)
+    inst.plugins = object()     # the analysis is disabled
+    assert inst.patch(None) == {"pseudofiles": expert_knowledge_pseudofiles}
 
 
 def test_board_gpio_patch_disables_the_gpio_device(tmp_path):

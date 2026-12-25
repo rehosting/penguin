@@ -25,13 +25,21 @@ CRITICAL_DEV_NODES: tuple[str, ...] = (
 
 class PseudofilesExpert(InitPlugin):
     '''
-    Fixed set of pseudofile models from FirmAE.
+    Fixed set of pseudofile models from FirmAE, except those that can't exist
+    beside a path this firmware uses.
     '''
     patch_name = "pseudofiles.expert_knowledge"
     order = 80
 
     def patch(self, ctx: InitContext) -> dict:
-        return {'pseudofiles': expert_knowledge_pseudofiles}
+        try:
+            nested = self.plugins.PseudofileFinder.nested
+        except Exception:
+            # The analysis is disabled, or failed and reported it. The list
+            # doesn't depend on it.
+            nested = {}
+        return {'pseudofiles': {path: model for path, model in expert_knowledge_pseudofiles.items()
+                                if path not in nested}}
 
 
 class PseudofilesTailored(InitPlugin):
@@ -44,10 +52,14 @@ class PseudofilesTailored(InitPlugin):
 
     def patch(self, ctx: InitContext) -> dict | None:
         pseudofiles = self.plugins.PseudofileFinder.pseudofiles
+        nested = self.plugins.PseudofileFinder.nested
         results = {}
 
         for section, file_names in pseudofiles.items():
             for file_name in file_names:
+                if file_name in nested:
+                    continue
+
                 # Never (re)model a critical char device or anything nested
                 # under one - see CRITICAL_DEV_NODES / penguin#830.
                 if file_name in CRITICAL_DEV_NODES or any(

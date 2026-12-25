@@ -297,6 +297,9 @@ def test_is_auto_default():
     assert not from_pf._is_auto_default({**AUTO, "plugin": "file:X"})
     # one hand-set model is enough to make the entry explicit
     assert not from_pf._is_auto_default({**AUTO, "read": {"model": "one"}})
+    # the built-in device list is generated too
+    from penguin.defaults import expert_knowledge_pseudofiles
+    assert all(map(from_pf._is_auto_default, expert_knowledge_pseudofiles.values()))
 
 
 def test_hand_parent_beats_auto_child():
@@ -325,6 +328,44 @@ def test_nested_chain_resolves_from_the_top():
     made, failures = _populate({"/dev/a": AUTO, "/dev/a/b": HAND, "/dev/a/b/c": AUTO})
     assert made == ["/dev/a/b"]
     assert set(failures) == {"/dev/a", "/dev/a/b/c"}
+
+
+def test_built_in_device_gives_way_to_paths_found_under_it():
+    # The built-in list has the device for every firmware; the paths under it
+    # come from this one, and show that it is a directory.
+    from penguin.defaults import expert_knowledge_pseudofiles
+    made, failures = _populate({"/dev/gpio": expert_knowledge_pseudofiles["/dev/gpio"],
+                                "/dev/gpio/in": AUTO, "/dev/gpio/out": AUTO})
+    assert made == ["/dev/gpio/in", "/dev/gpio/out"]
+    assert list(failures) == ["/dev/gpio"]
+    for path in ("/dev/gpio/in", "/dev/gpio/out"):      # both must go to get the device back
+        assert path in failures["/dev/gpio"]["reason"]
+
+
+def test_generated_chain_names_only_paths_that_are_modeled():
+    made, failures = _populate({"/dev/a": AUTO, "/dev/a/b": AUTO, "/dev/a/b/c": AUTO})
+    assert made == ["/dev/a/b/c"]
+    assert failures["/dev/a"]["conflicts_with"] == "/dev/a/b/c"
+    assert "Modeling /dev/a/b/c, NOT /dev/a " in failures["/dev/a"]["reason"]
+
+
+@pytest.mark.parametrize("tree", ["/proc", "/proc/sys", "/sys/kernel"])
+@pytest.mark.parametrize("parent,dropped", [(AUTO, "/foo"), (HAND, "/foo/bar")])
+@pytest.mark.parametrize("order", [1, -1])
+def test_conflicts_outside_dev(tree, parent, dropped, order):
+    procfs, sysctl, sysfs = _Procfs(), _Sysctl(), _Sysfs()
+    p = load_pyplugin(PSEUDOFILES, call_init=False, class_name="Pseudofiles",
+                      doubles={"procfs": procfs, "sysctl": sysctl, "sysfs": sysfs}).plugin
+    p._tracking = False
+    entries = [(tree + "/foo", parent), (tree + "/foo/bar", HAND)]
+    p.config = {"pseudofiles": dict(entries[::order])}
+    errors = []
+    p.logger.error = errors.append
+    p._populate_hf_config()
+    made = [path for path, _ in procfs.calls + sysctl.calls + sysfs.calls]
+    assert made == [path for path, _ in entries if path != tree + dropped]
+    assert len(errors) == 1
+    assert tree + "/foo " in errors[0] and tree + "/foo/bar " in errors[0]
 
 
 def test_disabled_entry_is_skipped_and_ends_the_conflict():

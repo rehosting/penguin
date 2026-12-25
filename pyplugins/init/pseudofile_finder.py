@@ -8,6 +8,7 @@ import re
 from collections import defaultdict
 
 from penguin.config_patchers import RESOURCES
+from penguin.defaults import expert_knowledge_pseudofiles
 from penguin.init_plugin import InitPlugin, cached_analysis
 from penguin.static_analyses import FileSystemHelper
 
@@ -427,6 +428,49 @@ class PseudofileFinder(InitPlugin):
             "dev": [f"/dev/{x}" for x in dev_files],
             "proc": [f"/proc/{x}" for x in proc_files],
         }
+
+    @cached_analysis
+    def nested(self) -> dict[str, list[str]]:
+        """
+        Paths not to model because of another one: a path can't be both a file
+        and a directory. Covers the paths found against the built-in device list;
+        _filter_files() has already dropped directories among the paths found.
+
+        A path with others under it is a directory and must not be modeled,
+        unless the firmware shows that it is a device node or a file: then
+        those under it must not.
+
+        :return: Dict of each such path to the paths modeled instead.
+        """
+        paths = sorted({*expert_knowledge_pseudofiles, *sum(self.pseudofiles.values(), [])})
+        dropped: dict[str, list[str]] = {}
+        for parent in paths:
+            under = [p for p in paths if p.startswith(parent + "/")]
+            if parent in dropped or not under:
+                continue
+            if self._is_device_node(parent):
+                dropped.update((p, [parent]) for p in under)
+            else:
+                dropped[parent] = under
+        result = {p: [k for k in kept if k not in dropped] for p, kept in dropped.items()}
+        for path, kept in result.items():
+            self.logger.info(f"Not modeling {path}, which can't exist beside {', '.join(kept)}")
+        return result
+
+    def _is_device_node(self, path: str) -> bool:
+        """
+        Whether the firmware shows that ``path`` is a device node or a file: its
+        archive has one there, or one of its scripts makes one with mknod. The
+        bare path in a program shows nothing, it may be for a mkdir().
+        """
+        if not path.startswith("/dev/"):
+            return False
+        for member in self.ctx.archive_files:
+            if (os.path.normpath(os.path.join("/", member.name)) == path
+                    and (member.ischr() or member.isblk() or member.isreg())):
+                return True
+        mknod = re.compile(r"mknod[ \t]+(?:-m[ \t]*[0-9]+[ \t]+)?" + re.escape(path) + r"[ \t]+[bcu]")
+        return bool(FileSystemHelper.find_regex(mknod, str(self.ctx.extracted_fs)))
 
     def static_result(self) -> dict[str, list[str]]:
         return self.pseudofiles
