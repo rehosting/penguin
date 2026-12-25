@@ -56,7 +56,16 @@ To reduce logging verbosity, enable quiet mode:
         quiet: true
 
 Both lists can be used together. Denylist takes precedence over allowlist.
-Module names should not include the .ko extension or path.
+Module names should not include the .ko extension or path. As in the kernel,
+``-`` and ``_`` in names are the same.
+
+A program can also pass a module to init_module straight from memory, with no
+.ko file in its arguments or open files. The module's name is then read from the
+module itself, so both lists still apply. If it has no readable name, the load is
+blocked like any unlisted one and the reason is logged.
+
+The default block does not apply to a program called ``modprobe`` that uses
+init_module: those modules load unless the denylist names them.
 When quiet is set to true, only errors are logged; otherwise, info-level logs are shown (default).
 
 By default a blocked load (not on the allowlist, or on the denylist) is skipped
@@ -76,7 +85,8 @@ Outputs
 -------
 
 - modules.log: List of all kernel modules that were attempted to be loaded
-- kmods.csv: One row per load attempt: module path, what happened (``allowed``,
+- kmods.csv: One row per load attempt: module path (for modprobe, or a load from
+  memory, the module's name), what happened (``allowed``,
   ``faked`` or ``denied``), the result returned to the guest (empty when the
   real syscall ran) and how many times that module
   has been attempted so far, so a firmware retrying a load stands out.
@@ -85,6 +95,8 @@ Outputs
 import csv
 import errno
 import logging
+import re
+import struct
 from collections import Counter
 from typing import Literal, Optional, List
 from pydantic import Field
@@ -105,6 +117,32 @@ KMODS_CSV_HEADER = "path,action,retval,count\n"
 # Warn when one module's blocked load has been attempted this many times
 # (and at every further power of ten).
 REPEAT_WARN_AT = 10
+
+# modprobe options that take a value as the next argument
+MODPROBE_VALUE_OPTIONS = ("-C", "--config", "-d", "--dirname", "-S", "--set-version")
+# Most bytes read from one part of a module's ELF file
+MAX_ELF_PART = 0x20000
+
+
+def _same_name(name: str) -> str:
+    """The kernel's form of a module name."""
+    return name.replace("-", "_")
+
+
+def _is_modprobe(arg: str) -> bool:
+    return arg.endswith("modprobe")
+
+
+def _modprobe_module(args: List[str]) -> Optional[str]:
+    """The module a modprobe command line asks for."""
+    start = next(i for i, arg in enumerate(args) if _is_modprobe(arg)) + 1
+    words = iter(args[start:])
+    for word in words:
+        if word in MODPROBE_VALUE_OPTIONS:
+            next(words, None)
+        elif word and not word.startswith("-"):
+            return word
+    return None
 
 
 class KmodTracker(Plugin):
@@ -201,7 +239,7 @@ class KmodTracker(Plugin):
         # Extract module name from path (remove directory and .ko extension)
         module_name = self._extract_module_name(kmod_path)
 
-        return module_name in self.allowlist
+        return _same_name(module_name) in map(_same_name, self.allowlist)
 
     def is_denied(self, kmod_path: str) -> bool:
         """
@@ -220,7 +258,69 @@ class KmodTracker(Plugin):
         # Extract module name from path (remove directory and .ko extension)
         module_name = self._extract_module_name(kmod_path)
 
-        return module_name in self.denylist
+        return _same_name(module_name) in map(_same_name, self.denylist)
+
+    def _name_in_image(self, image: int, size: int):
+        """
+        Read a module's name from the ELF file passed to init_module.
+
+        modprobe also loads the modules that the requested one depends on, so
+        its arguments don't tell which one this is. Other programs may not name
+        a file at all.
+
+        Returns:
+            Tuple[Optional[str], str]: The name, or None and why it can't be read
+        """
+        def read(offset, length):
+            if length <= 0 or length > MAX_ELF_PART or offset + length > size:
+                raise ValueError("damaged ELF file")
+            data = yield from plugins.mem.read_bytes(image + offset, length, required=True)
+            if data is None:
+                raise ValueError("can't read guest memory")
+            return data
+
+        try:
+            header = yield from read(0, 64)
+            if header[:4] != b"\x7fELF":
+                return None, "not an ELF file"
+            is_64 = header[4] == 2
+            order = ">" if header[5] == 2 else "<"
+            table, = struct.unpack_from(order + ("Q" if is_64 else "I"), header, 40 if is_64 else 32)
+            entry_size, count, names_index = struct.unpack_from(order + "3H", header, 58 if is_64 else 46)
+            headers = yield from read(table, entry_size * count)
+            place = order + ("QQ" if is_64 else "II")
+            sections = [
+                (struct.unpack_from(order + "I", headers, i * entry_size)[0],
+                 *struct.unpack_from(place, headers, i * entry_size + (24 if is_64 else 16)))
+                for i in range(count)]
+            names = yield from read(*sections[names_index][1:])
+            found = {names[name:].split(b"\0", 1)[0]: (offset, length)
+                     for name, offset, length in sections}
+            name = None
+            if b".modinfo" in found:
+                info = yield from read(*found[b".modinfo"])
+                name = next((e[5:] for e in info.split(b"\0") if e.startswith(b"name=")), None)
+            if not name and b".gnu.linkonce.this_module" in found:
+                # Before Linux 4.13: struct module { state; list; name[]; ... }
+                offset, _ = found[b".gnu.linkonce.this_module"]
+                name = (yield from read(offset + (24 if is_64 else 12), 56)).split(b"\0", 1)[0]
+            if name and re.fullmatch(rb"[\w.-]+", name):
+                return name.decode(), ""
+        except ValueError as e:
+            return None, str(e)
+        except (IndexError, struct.error):
+            return None, "damaged ELF file"
+        return None, "it has no valid name"
+
+    def _load_unless_denied(self, syscall, name: Optional[str]) -> None:
+        """For loads the default block does not apply to."""
+        if name:
+            self.track_kmod(name)
+            if self.is_denied(name):
+                self.logger.info(f"Blocking denied module: {name}")
+                self._block(syscall, name, denied=True)
+                return
+        self.record_outcome(name, "allowed")
 
     def track_kmod(self, kmod_path: str):
         """
@@ -298,8 +398,9 @@ class KmodTracker(Plugin):
         matching_ko = [arg for arg in args if arg.endswith('.ko')]
         if any(matching_ko):
             kmod_path = matching_ko[-1]
-        elif any(arg for arg in args if arg.endswith('modprobe')):
-            self.logger.info(f"modprobe detected, cannot determine module path from args: {args}")
+        elif any(_is_modprobe(arg) for arg in args):
+            name, _ = yield from self._name_in_image(module_image, size)
+            self._load_unless_denied(syscall, name or _modprobe_module(args))
             return
         else:
             # Check open fds for .ko file
@@ -311,7 +412,11 @@ class KmodTracker(Plugin):
                     break
 
         if not kmod_path:
-            self.logger.info(f"Could not determine kernel module path from args: {args}")
+            # Loaded from memory: go by the module's own name
+            kmod_path, reason = yield from self._name_in_image(module_image, size)
+            if not kmod_path:
+                self.logger.warning(
+                    f"Blocking a module with no known name, loaded by {args}: {reason}")
 
         # Track the module
         if kmod_path:
@@ -356,6 +461,11 @@ class KmodTracker(Plugin):
         fdname = yield from plugins.osi.get_fd_name(fd)
         if not fdname:
             self.logger.error(f"Could not determine kernel module path from fd: {fd}")
+            args = yield from plugins.osi.get_args()
+            name = next((arg for arg in reversed(args) if arg.endswith(".ko")), None)
+            if not name and any(_is_modprobe(arg) for arg in args):
+                name = _modprobe_module(args)
+            self._load_unless_denied(syscall, name)
             return
         self.track_kmod(fdname)
 
