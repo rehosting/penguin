@@ -12,7 +12,10 @@ The zero-window immediate-announce behaviour and the netbinds.csv shape are
 covered in test_pyplugin_harness.py; the in-guest path is covered by the
 tests/integration/test_target netbinds*.yaml fixtures.
 """
+import socket
 from pathlib import Path
+
+import pytest
 
 from penguin.testing import load_pyplugin
 
@@ -283,3 +286,59 @@ def test_snapshot_promotes_pending_on_restore(tmp_path, monkeypatch):
     assert ("tcp", 4, "0.0.0.0", 8501, "slowsvc") in _on_binds(dst)
     row = [r for r in _read(tmp_path / "b", "netbinds.csv").splitlines() if ",8501," in r]
     assert len(row) == 1 and row[0].split(",")[7] == "listening"
+
+
+class _GuestMem:
+    """Guest memory in which an IPv6 address is where its text says."""
+
+    def read_bytes_panda(self, cpu, addr, size):
+        return socket.inet_pton(socket.AF_INET6, addr)
+
+
+@pytest.mark.parametrize("endianness", ["little", "big"])
+@pytest.mark.parametrize("ip", ["::", "::1", "fe80::1234"])
+def test_ipv6_bind_and_release_name_the_same_address(tmp_path, endianness, ip):
+    lp = load_pyplugin(str(NETBINDS), outdir=tmp_path, endianness=endianness,
+                       args={"shutdown_on_www": False, "announce_debounce_s": 0,
+                             "debounce_period": 0, "transient_threshold": 3},
+                       doubles={"mem": _GuestMem()})
+    port = 80 if endianness == "big" else socket.htons(80)
+    lp.dispatch("igloo_ipv6_setup", None, "httpd", ip)
+    lp.dispatch("igloo_ipv6_bind", None, f"{port}:9", True)
+    lp.dispatch("igloo_ipv6_release", None, f"[{ip}]:80", True)
+    lp.finalize()
+    assert list(lp.plugin.sockets) == [(6, "tcp", ip, 80)]
+    row = _read(tmp_path, "netbinds.csv").splitlines()[1].split(",")
+    assert (row[3], row[7]) == (f"[{ip}]", "closed")
+
+
+def test_shared_udp_port_closes_with_its_last_socket(tmp_path, monkeypatch):
+    lp, g, clock = _load(tmp_path, monkeypatch, announce_debounce_s=0)
+    for pid in (10, 11, 12):
+        _bind(lp, 1900, stream=False, pid=pid)
+
+    def state_after_close():
+        _close(lp, 1900, stream=False)
+        clock.advance(1)
+        _bind(lp, 9)  # any event finalizes closes that are due
+        return _rec(lp, 1900, sock_type="udp")["state"]
+    assert state_after_close() == "listening"
+
+    # The count is part of a snapshot; one from before it had a count has one user.
+    lp.plugin.load_state(lp.plugin.save_state())
+    lp.plugin.on_restore("tag")
+    assert state_after_close() == "listening"
+    assert state_after_close() == "closed"
+
+    _bind(lp, 1900, stream=False)
+    assert state_after_close() == "closed"
+
+
+def test_tcp_bind_without_listen_does_not_keep_a_service_open(tmp_path, monkeypatch):
+    """The first socket never listens, so the guest reports no release of it."""
+    lp, g, clock = _load(tmp_path, monkeypatch, announce_debounce_s=0)
+    _bind(lp, 8080, pid=10)
+    _bind(lp, 8080, pid=11)
+    _close(lp, 8080)
+    lp.finalize()
+    assert _rec(lp, 8080)["state"] == "closed"

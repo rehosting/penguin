@@ -12,15 +12,10 @@ class Health(Plugin):
 
         # XXX no longer used to track time
         self.events = {  # Class: [(time, score)]
-            "nproc": [(0, 0)],
-            "nproc_args": [(0, 0)],
-            "nfiles": [(0, 0)],
             "nuniquedevs": [(0, 0)],
             "nbound_sockets": [(0, 0)],
-            "nsyscalls": [(0, 0)],
             "nexecs": [(0, 0)],
             "nexecs_args": [(0, 0)],
-            "nioctls": [(0, 0)],
         }
 
         self.final_events = {k: 0 for k in self.events.keys()}

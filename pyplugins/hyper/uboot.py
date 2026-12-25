@@ -62,7 +62,9 @@ class UBoot(Plugin):
         """
         self.outdir = self.get_arg("outdir")
         open(os.path.join(self.outdir, UBOOT_LOG), "w").close()
-        self.uboot_log = set()
+        # What the log has already: names read while unset, (name, value) written
+        self.logged_reads = set()
+        self.logged_writes = set()
 
         if self.get_arg_bool("verbose"):
             self.logger.setLevel("DEBUG")
@@ -82,8 +84,8 @@ class UBoot(Plugin):
         **Returns:**
         - `(int, str)`: Tuple containing status code (0 for success) and an empty string.
         """
-        if var not in self.uboot_log:
-            self.uboot_log.add(var)
+        if (var, val) not in self.logged_writes:
+            self.logged_writes.add((var, val))
             with open(os.path.join(self.outdir, UBOOT_LOG), "a") as f:
                 f.write(f"{var}={val}\n")
         self.uboot_env[var] = val
@@ -104,8 +106,8 @@ class UBoot(Plugin):
         try:
             return 0, self.uboot_env[var]
         except KeyError:
-            if var not in self.uboot_log:
-                self.uboot_log.add(var)
+            if var not in self.logged_reads:
+                self.logged_reads.add(var)
                 with open(os.path.join(self.outdir, UBOOT_LOG), "a") as f:
                     f.write(var + "\n")
             self.logger.debug(f"fw_getenv {var}")

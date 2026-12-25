@@ -32,6 +32,8 @@ def test_health_counts_distinct_events(tmp_path):
     assert counts["nexecs_args"] == 2      # two distinct argv combos
     assert counts["nbound_sockets"] == 1
     assert counts["nuniquedevs"] == 1
+    # Nothing is reported that isn't counted.
+    assert set(counts) == {"nexecs", "nexecs_args", "nbound_sockets", "nuniquedevs"}
 
 
 def test_health_writes_device_and_proc_lists(tmp_path):
