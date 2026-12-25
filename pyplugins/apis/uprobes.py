@@ -37,6 +37,7 @@ class Uprobes(Plugin):
         self._hooks: Dict[int, tuple] = {}
         self._hook_info = {}
         self._pending_uprobes = []
+        self._failed_handles = set()
 
         # Mappings for unregistering
         self._handle_to_probe_ids: Dict[Callable,
@@ -211,9 +212,27 @@ class Uprobes(Plugin):
                 self.logger.debug(
                     f"Registered uprobe ID {probe_id} for {uprobe_config['path']}:{uprobe_config.get('offset', 0):#x}")
             else:
+                self._failed_handles.add(handle)
                 self.logger.error("Failed to register uprobe")
 
         return False
+
+    def placement(self, handle: Callable) -> Dict[str, Any]:
+        """
+        Whether the probes of a handle returned by :meth:`uprobe` are in the guest.
+
+        Registration happens later than the call to :meth:`uprobe`, at the
+        guest's next chance, so its result cannot be returned there.
+
+        Returns
+        -------
+        Dict[str, Any]
+            ``state`` ("placed", "failed" or "pending") and ``offsets``, the
+            file offsets of the placed probes.
+        """
+        offsets = [self._hook_info[i].get("offset") for i in self._handle_to_probe_ids.get(handle, ())]
+        state = "placed" if offsets else "failed" if handle in self._failed_handles else "pending"
+        return {"state": state, "offsets": offsets}
 
     def _register_uprobe(self, config: Dict[str, Any]) -> Iterator[Optional[int]]:
         on_enter = config.get("on_enter", True)

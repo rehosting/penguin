@@ -377,6 +377,9 @@
               # (/igloo_static/guesthopper/ssh_gateway.py), launched by
               # penguin_run for the vsock console. Pulls in cryptography.
               asyncssh
+              # The MCP SDK, for `penguin mcp` (src/penguin/mcp/server.py, the
+              # only module that imports it).
+              mcp
             ]
           )
           # ratarmountcore[full]: penguin reads the firmware rootfs tarball at

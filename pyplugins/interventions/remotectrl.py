@@ -35,6 +35,8 @@ These commands interface directly with the ``HookLogger`` plugin to register dyn
 
 - **``list``**
     - Returns a list of all active hooks, their IDs, targets, and output destinations.
+      ``state`` is ``pending`` until the guest has placed the hook, then ``placed``
+      or ``failed``. ``uprobe`` and ``syscall`` answer before that is known.
 
 - **``disable``**
     - ``id`` *(int, optional)*: The specific hook ID to unregister. If omitted, **ALL** hooks are disabled.

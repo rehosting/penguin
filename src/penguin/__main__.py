@@ -921,6 +921,36 @@ def validate(ctx, project_dir, config, effective, explain_key):
 
 
 @cli.command()
+@click.argument("project_dir", type=str)
+@click.option("--allow-host-config", is_flag=True,
+              help="Let the agent set every config option. Some reach host files and programs, or "
+                   "open the guest to the network.")
+@click.option("--allow-live", is_flag=True,
+              help="Let the agent also work on the running guest: run commands in it as root, trace "
+                   "functions, and save and restore checkpoints.")
+@verbose_option
+@click.pass_context
+def mcp(ctx, project_dir, allow_host_config, allow_live):
+    """
+    Serve one project to an AI agent, over MCP on stdin and stdout.
+
+    Not meant to be started by hand: put `penguin mcp PROJECT_DIR` in your MCP
+    client's settings. The agent can change the config through one patch file,
+    run the project and read its results. See the `mcp` documentation page.
+    """
+    _startup_checks(ctx.obj['VERBOSE'])
+    try:
+        from penguin.mcp.server import serve
+    except ModuleNotFoundError as e:
+        raise click.ClickException(f"this installation has no MCP SDK ({e})")
+    from penguin.mcp.project import ToolError
+    try:
+        serve(project_dir, unrestricted=allow_host_config, allow_live=allow_live)
+    except ToolError as e:
+        raise click.ClickException(str(e))
+
+
+@cli.command()
 @verbose_option
 @click.pass_context
 def shell(ctx):

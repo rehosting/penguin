@@ -142,6 +142,7 @@ For additional help, you can run any of the `penguin` subcommands with a `--help
 * Plugin documentation:       [docs/plugins.md](docs/plugins.md) - describes each of the dynamic analysis plugins.
 * Config file documentation:  [docs/schema_doc.md](docs/schema_doc.md) - describes the configuration file format.
 * VM snapshots:               [docs/snapshots.md](docs/snapshots.md) - how to save a booted guest and start runs from it, and what does not work in them.
+* AI agents:                  [docs/mcp.md](docs/mcp.md) - describes the MCP server that lets an AI agent work on a project.
 * Testing pyplugins:          [docs/testing.md](docs/testing.md) - how to test a plugin's host-side logic with no guest boot.
 * Nix build:                  [docs/nix.md](docs/nix.md) - describes building the penguin image reproducibly from the Nix flake.
 
