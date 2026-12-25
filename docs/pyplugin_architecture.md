@@ -138,8 +138,11 @@ static_files:
 ```
 
 `vars:` is consumed at load time and does not appear in the realized config.
-Files containing no `{{ }}`/`{% %}` are left untouched. `{{ kernel_version }}`
-is resolved after the kernel path is selected.
+Strings containing no `{{` or `{%` are left untouched, so shell text such as
+`${#var}` needs no quoting (Jinja's `{# #}` comments are not supported; use YAML
+comments). To keep a literal `{{` or `{%`, wrap the text in
+`{% raw %}...{% endraw %}`. `{{ kernel_version }}` is resolved after the kernel
+path is selected.
 
 ## Plugin File Locations and Discovery
 

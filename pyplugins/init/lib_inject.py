@@ -18,6 +18,7 @@ from penguin.defaults import (
     default_libinject_string_introspection,
 )
 from penguin.init_plugin import InitContext, InitPlugin
+from penguin.static_analyses import isfile_in_root, resolve_in_root
 
 logger = getColoredLogger("penguin.init.lib_inject")
 
@@ -42,15 +43,19 @@ class LibInjectSymlinks(InitPlugin):
 
         # Iterate over the found libc.so files to generate symlinks based on ABI
         for p in libc_paths:
-            if not os.path.isfile(p) or (os.path.islink(p) and not os.path.exists(p)):
+            rel = os.path.relpath(p, self.filesystem_root_path)
+            if not isfile_in_root(self.filesystem_root_path, rel):
                 # Skip broken symlinks
                 continue
 
-            with open(p, 'rb') as file:
+            with open(resolve_in_root(self.filesystem_root_path, rel), 'rb') as file:
                 try:
                     e = ELFFile(file)
-                except ELFError:
-                    # Not an ELF. It could be, for example, a GNU ld script.
+                except ELFError as err:
+                    # It could be, for example, a GNU ld script.
+                    file.seek(0)
+                    if file.read(4) == b"\x7fELF":
+                        logger.warning(f"Could not read {p} ({err}). Programs that use it run without lib_inject")
                     continue
 
                 # Assume `arch_filter` is a function that extracts the ABI from an ELF file.

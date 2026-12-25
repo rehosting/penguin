@@ -73,6 +73,10 @@ REPORT_ERROR = 0xfa14487
 # insmod so the knobs land in PID1's env instead of riding the kernel cmdline.
 BOOT_ENV_FILENAME = "igloo_env.sh"
 
+# hyp_file_op transfers at most this much per call (its MAX_MALLOC_SIZE).
+MAX_TRANSFER_SIZE = 32 * 1024 * 1024
+GUEST_LOG_NAME = "live_image_guest.log"
+
 # Staged tools that run a target program in their own environment.
 LAUNCHER_TOOLS = {"gdb", "gdbserver", "ltrace", "strace"}
 
@@ -89,6 +93,8 @@ class LiveImage(Plugin):
         self.proj_dir = Path(self.get_arg("proj_dir")).resolve()
         self.script_generated = False
         self.fs_generated = False
+        self._setup_finished = False  # also True in a guest restored after setup
+        self._refused = False  # a guest request was refused (logged once)
         self.patch_queue = []
         self._patch_base_offset = {}
         self._staged_modes = {}  # staged path -> guest mode, see _make_writable
@@ -111,6 +117,12 @@ class LiveImage(Plugin):
         if func is not None:
             return decorator(func)
         return decorator
+
+    def save_state(self):
+        return {"setup_finished": True} if self._setup_finished else None
+
+    def load_state(self, data) -> None:
+        self._setup_finished = bool(data and data.get("setup_finished"))
 
     def _plan_actions(self) -> Iterator[Tuple[str, Dict]]:
         """
@@ -967,14 +979,10 @@ class LiveImage(Plugin):
         """Handles a single hypercall to patch all files in the queue."""
         self.logger.info(f"Batch patching {len(self.patch_queue)} files...")
 
-        staged_dir = getattr(self, "staged_dir", None)
-        if staged_dir is None:
-            staged_dir = tempfile.gettempdir()
-
         records = []
         for i, (guest_path, action) in enumerate(self.patch_queue):
             shared_file_name = f"patch_{i}"
-            host_side_path = Path(staged_dir) / shared_file_name
+            host_side_path = Path(self.staged_dir) / shared_file_name
 
             self.logger.debug(
                 f"Patching guest file '{guest_path}' via staged file '{host_side_path}'")
@@ -1038,7 +1046,10 @@ class LiveImage(Plugin):
 
     @plugins.portalcall.portalcall(GEN_LIVE_IMAGE_ACTION_FINISHED)
     def _on_live_image_finished(self):
+        if self._setup_finished:  # it finishes once
+            return self._refuse("finished report") or -1
         self.fs_generated = True
+        self._setup_finished = True
         for cb in self._init_callbacks:
             cb_to_call = resolve_bound_method_from_class(cb)
             cb_to_call()
@@ -1046,7 +1057,11 @@ class LiveImage(Plugin):
 
     @plugins.portalcall.portalcall(REPORT_ERROR)
     def _on_report_error(self, line_num):
-        """Handles guest error reporting via hypercall."""
+        """Handles guest error reporting via hypercall. It ends the run. Only the
+        boot-time setup script sends it, so it counts until setup has finished."""
+        if self._setup_finished:
+            self._refuse("error report")
+            return -1
         self.logger.error("LiveImage guest error reported via hypercall.")
         self.logger.error(
             f"Error reported at line {line_num} in guest script.")
@@ -1057,7 +1072,7 @@ class LiveImage(Plugin):
             output += f"{i+1}\t| {line.rstrip()}\n"
         self.logger.error(output)
         # Print last few lines from guest log
-        log_path = Path(self.staged_dir) / "live_image_guest.log"
+        log_path = Path(self.staged_dir) / GUEST_LOG_NAME
         try:
             output = "live_image_guest.log contents:\n"
             with open(log_path, "r") as f:
@@ -1099,13 +1114,52 @@ class LiveImage(Plugin):
             self._boot_env_script_bytes = render_env_blob(blob_env).encode()
         return self._boot_env_script_bytes
 
+    def _staged_path(self, path: str) -> Optional[Path]:
+        """
+        The staged file for a name the guest sent, or None if there is none to
+        serve. The name must stay inside the staging directory once symlinks
+        are resolved. Only the boot-time setup script makes these calls, so
+        they are refused once it has finished.
+        """
+        if self._setup_finished or not self.staged_dir:
+            return self._refuse(path)
+        try:
+            root = Path(self.staged_dir).resolve()
+            target = (root / path.lstrip("/")).resolve()
+        except (OSError, RuntimeError, ValueError):  # e.g. too long, a loop
+            return self._refuse(path)
+        if root not in target.parents:
+            return self._refuse(path)
+        return target
+
+    def _refuse(self, path: str) -> None:
+        # Warn once: a guest may repeat the request many times.
+        log = self.logger.debug if self._refused else self.logger.warning
+        self._refused = True
+        log(f"Refused a guest live_image request for {path[:200]!r}"
+            + (" after setup finished" if self._setup_finished else ""))
+        return None
+
+    def _put_limit(self, path: str) -> Optional[int]:
+        """How large an upload named ``path`` may get; None if the setup
+        script uploads no such file."""
+        if path == GUEST_LOG_NAME:
+            return MAX_TRANSFER_SIZE
+        for i, (_, action) in enumerate(self.patch_queue):
+            if path == f"patch_{i}":
+                return self._patch_window(action)[1]
+        return None
+
     @plugins.portalcall.portalcall(MAGIC_GET)
     def portalcall_get(self, path_ptr, offset, chunk_size, buffer_ptr):
         path = yield from plugins.mem.read_str(path_ptr)
         self.logger.debug(
             f"portalcall_get: path={path}, offset={offset}, chunk_size={chunk_size}, buffer_ptr={buffer_ptr}")
+        if chunk_size > MAX_TRANSFER_SIZE:
+            self._refuse(path)
+            return -1
         # On-demand generation for virtual (never-staged) files.
-        if path in ("gen_live_image.sh", BOOT_ENV_FILENAME):
+        if not self._setup_finished and path in ("gen_live_image.sh", BOOT_ENV_FILENAME):
             if path == BOOT_ENV_FILENAME:
                 script_bytes = self._get_boot_env_script_bytes()
             else:
@@ -1121,21 +1175,16 @@ class LiveImage(Plugin):
                 f"portalcall_get: {path}, writing {len(data)} bytes")
             yield from plugins.mem.write_bytes(buffer_ptr, data, owned=True)
             return len(data)
-        staged_dir = getattr(self, "staged_dir", None)
-        if staged_dir is None:
-            staged_dir = tempfile.gettempdir()
-        file_path = Path(staged_dir) / path.lstrip("/")
+        file_path = self._staged_path(path)
+        if file_path is None or not os.path.isfile(file_path):
+            self.logger.debug(f"portalcall_get: no file {path!r}")
+            return -1
+        size = file_path.stat().st_size
         if offset == 0 and chunk_size == 0:
-            if not file_path.exists():
-                self.logger.debug(
-                    f"portalcall_get: file not found {file_path}")
-                return -1
-            size = file_path.stat().st_size
             self.logger.debug(f"portalcall_get: file size {size}")
             return size
-        if not file_path.exists():
-            self.logger.debug(f"portalcall_get: file not found {file_path}")
-            return -1
+        if offset >= size:
+            return 0
         with open(file_path, "rb") as f:
             f.seek(offset)
             data = f.read(chunk_size)
@@ -1149,10 +1198,13 @@ class LiveImage(Plugin):
     @plugins.portalcall.portalcall(MAGIC_PUT)
     def portalcall_put(self, path_ptr, offset, chunk_size, buffer_ptr):
         path = yield from plugins.mem.read_str(path_ptr)
-        staged_dir = getattr(self, "staged_dir", None)
-        if staged_dir is None:
-            staged_dir = tempfile.gettempdir()
-        file_path = Path(staged_dir) / path.lstrip("/")
+        limit = self._put_limit(path)
+        if limit is None or chunk_size > MAX_TRANSFER_SIZE or offset + chunk_size > limit:
+            self._refuse(path)
+            return -1
+        file_path = self._staged_path(path)
+        if file_path is None:
+            return -1
         data = yield from plugins.mem.read_bytes(buffer_ptr, chunk_size)
         with open(file_path, "r+b" if file_path.exists() else "wb") as f:
             f.seek(offset)
@@ -1162,11 +1214,8 @@ class LiveImage(Plugin):
     @plugins.portalcall.portalcall(MAGIC_GET_PERM)
     def portalcall_get_perm(self, path_ptr):
         path = yield from plugins.mem.read_str(path_ptr)
-        staged_dir = getattr(self, "staged_dir", None)
-        if staged_dir is None:
-            staged_dir = tempfile.gettempdir()
-        file_path = Path(staged_dir) / path.lstrip("/")
-        if not file_path.exists():
+        file_path = self._staged_path(path)
+        if file_path is None or not os.path.isfile(file_path):
             return -1
         try:
             mode = file_path.stat().st_mode & 0o7777
@@ -1177,16 +1226,16 @@ class LiveImage(Plugin):
     @plugins.portalcall.portalcall(MAGIC_GETSIZE)
     def portalcall_getsize(self, path_ptr):
         path = yield from plugins.mem.read_str(path_ptr)
+        if self._setup_finished:
+            self._refuse(path)
+            return -1
         if path == "gen_live_image.sh":
             script_bytes = self._get_gen_live_image_script_bytes()
             return len(script_bytes)
         if path == BOOT_ENV_FILENAME:
             return len(self._get_boot_env_script_bytes())
-        staged_dir = getattr(self, "staged_dir", None)
-        if staged_dir is None:
-            staged_dir = tempfile.gettempdir()
-        file_path = Path(staged_dir) / path.lstrip("/")
-        if not file_path.exists():
+        file_path = self._staged_path(path)
+        if file_path is None or not os.path.isfile(file_path):
             return -1
         try:
             size = file_path.stat().st_size

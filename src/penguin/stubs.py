@@ -86,7 +86,11 @@ def _exported_symbols(stream):
     elf = ELFFile(stream)
     dynsym = elf.get_section_by_name(".dynsym")
     if not isinstance(dynsym, SymbolTableSection):
-        raise StubError("no .dynsym section (object is stripped or not dynamic)")
+        # STB_GLOBAL, STB_WEAK; STT_OBJECT, STT_FUNC, STT_GNU_IFUNC
+        names = {s.name for s in _loader_symbols(stream) if s.bind in (1, 2) and s.type in (1, 2, 10)}
+        if not names:
+            raise StubError("no exported symbols (object is stripped)")
+        return names
     names = set()
     for sym in dynsym.iter_symbols():
         if not sym.name or sym["st_shndx"] == "SHN_UNDEF":
@@ -100,6 +104,17 @@ def _exported_symbols(stream):
     if not names:
         raise StubError("no exported symbols (object is stripped)")
     return names
+
+
+def _loader_symbols(stream):
+    """Defined dynamic symbols of an object without section headers. Raises :class:`StubError`."""
+    from penguin.elf_image import ElfImage, ElfImageError
+
+    stream.seek(0)
+    try:
+        return ElfImage(stream.read()).symbols()
+    except ElfImageError as e:
+        raise StubError(f"no .dynsym section (object is stripped or not dynamic): {e}")
 
 
 def _norm_guest_path(member_name):
@@ -180,6 +195,10 @@ def _symbol_file_offset(stream, symbol):
         syms = sec.get_symbol_by_name(symbol)
         if syms:
             return _vaddr_to_file_offset(elf, syms[0]["st_value"])
+    if not elf.num_sections():
+        for sym in _loader_symbols(stream):
+            if sym.name == symbol:
+                return _vaddr_to_file_offset(elf, sym.value)
     raise StubError(f"symbol {symbol!r} not found (no .symtab/.dynsym entry)")
 
 

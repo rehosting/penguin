@@ -1,0 +1,37 @@
+plugins:
+  loader_failures: {}
+  verifier:
+    conditions:
+      loader_failures+pass:
+        type: file_contains
+        file: shared/tests/loader_failures.sh/stdout
+        string: "/tests/loader_failures.sh PASS"
+      loader_failures+recorded:
+        type: file_contains
+        file: cannot_start.yaml
+        strings:
+          - "missing: libgone.so.1"
+          - "exit_status: 127"
+      loader_failures+needs_the_exit_status:
+        type: file_not_contains
+        file: cannot_start.yaml
+        string: "libfine.so.1"
+
+static_files:
+  /tests/loader_failures.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+
+      # There is no firmware loader here, so a shell prints glibc's words on
+      # its standard error, which is /dev/null, and exits as glibc's loader does.
+      say() {
+        /igloo/utils/sh -c 'trap "exit $1" EXIT
+          : ${gone:?error while loading shared libraries: $2: cannot open shared object file: No such file or directory}' sh "$1" "$2" 2>/dev/null
+      }
+      say 127 libgone.so.1
+      [ $? = 127 ] || exit 1
+      say 3 libfine.so.1
+      [ $? = 3 ] || exit 1
+      echo "/tests/loader_failures.sh PASS"
+    mode: 73

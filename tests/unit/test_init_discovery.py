@@ -22,6 +22,7 @@ EXPECTED_BUILTINS = {
     # analyses
     "ArchId", "InitFinder", "EnvFinder", "PseudofileFinder", "InterfaceFinder",
     "ClusterCollector", "LibrarySymbols", "KernelVersionFinder",
+    "MissingLibraries",
     # patchers
     "BasePatch", "RootShell", "DynamicExploration", "SingleShotFICD",
     "SingleShot", "ManualInteract", "NetdevsDefault", "NetdevsTailored",

@@ -166,6 +166,47 @@ instruction. Use a purpose-built `signal_monitor` consumer, such as
 `sigill_bypass.py`, when the handler needs to advance the PC, emulate an
 instruction, or otherwise repair guest state.
 
+## Loader failures
+The `loader_failures` plugin writes `cannot_start.yaml`: the programs that the
+guest tried to run and that could not start, because a shared library they need
+or their loader is missing. The same list is `cannot_start` in `summary.json`.
+
+```yaml
+cannot_start:
+- program: /usr/sbin/httpd
+  missing: libssl.so.1.0.0
+  loader: false
+  needed_by: null
+  preload: false
+  exit_status: 127
+  count: 2
+  firmware: 'agrees: the firmware has no such file'
+```
+
+Each entry is something that happened. The program's loader (glibc, uClibc,
+uClibc-ng or musl) printed that it can't find the library, and the same process
+then exited with the status that loader uses. The message counts even if the
+firmware sends it to `/dev/null`. The message without that exit is not recorded.
+
+- `loader: true`: the loader itself is missing. The kernel then answers "No such
+  file or directory" for a program that does exist. This needs the result of
+  `penguin init` below.
+- `needed_by`: the library that needs it. Only musl says so.
+- `preload: true`: `LD_PRELOAD` names the library, not the program (uClibc only;
+  the other loaders go on without it).
+- `firmware`: whether `penguin init` found the same in the unpacked firmware.
+  `null` if the project has no such result. It disagrees if, for example, the
+  config deletes the library.
+
+An entry does not say that the guest needs the program.
+
+`penguin init` looks for the same in the unpacked firmware and writes
+`static/MissingLibraries.yaml`. `cant_start` lists libraries that no search
+folder of the program has. In `maybe`, something hints that the library is there
+at run time: it is in a folder that only `LD_LIBRARY_PATH` would add, or the
+program also searches a folder that is empty and that a script mounts something
+on. `why` says which. Programs that the firmware never runs are listed too.
+
 ## Mounts
 Track which file systems are mounted (or attempted to be mounted) at which paths.
 Results stored in `mounts.csv`. Note this plugin will track some penguin-internal

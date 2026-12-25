@@ -35,6 +35,7 @@ from .init_runner import (
     load_manifest,
 )
 from penguin.penguin_config import CONFIG_VALUES, dump_config, load_unpatched_config
+from penguin.penguin_config.templating import escape_literals
 
 logger = getColoredLogger("penguin.gen_config")
 
@@ -222,7 +223,9 @@ class ConfigBuilder:
         :return: Initial configuration dictionary.
         :rtype: dict
         '''
-        values = values or {}
+        # config.yaml is rendered as a template too, and the init path is a file
+        # name from the firmware.
+        values = escape_literals(values or {})
 
         patch_filenames = []
 
@@ -542,6 +545,8 @@ def _report_config_values(
     base_rel = f"{ConfigBuilder.PATCH_DIR}/{BASE_PATCH}.yaml"
     proposals = {}
     agree = True
+    # Compare and propose values as config.yaml spells them.
+    values, previous = escape_literals(values), escape_literals(previous)
     for key, new in values.items():
         current = _get_path(config, key)
         if old_base.get(key) is not None:
