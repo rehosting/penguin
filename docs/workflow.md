@@ -10,6 +10,11 @@ download a copy of the target firmware from
 
 Rename `stride_firmware_5.3.174.zip` to `stride.bin` for convenience.
 
+`penguin init stride.bin` does the next two steps at once. We take them one at a time here
+to look at the root filesystem in between. What fw2tar said is then in
+`base/extraction/` of the project. If the image has more than one filesystem, see
+[filesystems.md](filesystems.md).
+
 ## Convert firmware blob to root filesystem archive
 
 To begin, we'll convert the firmware blob into a root filesystem archive with `fw2tar`.
