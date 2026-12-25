@@ -13,10 +13,20 @@
  * The uprobes are registered with process_filter="uprobes_test.sh", which
  * matches the kernel task comm. Set comm to that name before the probed calls.
  */
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+
+/* printf calls vfprintf from inside libc; this calls it from another file. */
+static int call_vfprintf(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int ret = vfprintf(stdout, format, args);
+    va_end(args);
+    return ret;
+}
 
 int main(void) {
     /* PR_SET_NAME caps comm at 15 chars; "uprobes_test.sh" fits exactly. */
@@ -25,15 +35,17 @@ int main(void) {
     /* Volatile sink so no optimization level can drop the unused results. */
     volatile long sink = 0;
 
-    /* Two distinct buffers with identical contents: comparing one buffer to
-     * itself, strncmp(m, m, n), gets folded to a constant 0 even at -O0, so no
-     * call is emitted and the uprobe never fires. */
+    /* Call through a volatile pointer: the compiler may otherwise replace
+     * strncmp with inline code (gcc does on powerpc64le), so libc is never
+     * called and the uprobe never fires. */
+    int (*volatile call_strncmp)(const char *, const char *, size_t) = strncmp;
     const char *msg = "Hello from uprobe_test\n";
     char msg_copy[] = "Hello from uprobe_test\n";
-    sink += strncmp(msg, msg_copy, strlen(msg));
+    sink += call_strncmp(msg, msg_copy, strlen(msg));
 
     printf("Hello from uprobe_test %d %d %d %d %d %d %d %d %d %d %d\n",
            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    sink += call_vfprintf("Direct call %d\n", 42);
 
     FILE *fp = fopen("/proc/self/cmdline", "r");
     sink += (long)(fp != NULL);

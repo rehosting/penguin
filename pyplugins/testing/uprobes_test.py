@@ -41,6 +41,12 @@ class UprobesTest(Plugin):
 
         self.printf_offset = lib_syms["printf"]
 
+        # By name, not by offset. printf calls vfprintf from inside libc, which
+        # on PowerPC64 skips the first instructions.
+        self.vfprintf_calls = []
+        uprobes.uprobe(path="/uprobes_libc.so", symbol="vfprintf")(self.uprobe_vfprintf)
+        uprobes.uretprobe(path="/uprobes_libc.so", symbol="vfprintf")(self.uprobe_vfprintf_ret)
+
         # Unregister test setup
         self.atoi_count = 0
         self.atol_count = 0
@@ -153,6 +159,33 @@ class UprobesTest(Plugin):
             if e.stderr:
                 self.logger.error(f"stderr: {e.stderr}")
             return {}
+
+    def uprobe_vfprintf(self, pt_regs):
+        call = [pt_regs.get_arg(0), None, None]
+        self.vfprintf_calls.append(call)
+        call[1] = yield from mem.read_str(pt_regs.get_arg(1))
+
+    def uprobe_vfprintf_ret(self, pt_regs):
+        for call in reversed(self.vfprintf_calls):
+            if call[2] is None:
+                call[2] = pt_regs.retval
+                break
+
+    def check_vfprintf(self):
+        """Each kind of call is seen once, with its arguments and return value."""
+        want = {
+            "from libc": ("Hello from uprobe_test %d %d %d %d %d %d %d %d %d %d %d\n",
+                          len("Hello from uprobe_test 0 1 2 3 4 5 6 7 8 9 10\n")),
+            "from the program": ("Direct call %d\n", len("Direct call 42\n")),
+        }
+        calls = [(fmt, ret) for _, fmt, ret in self.vfprintf_calls]
+        same_stream = len({stream for stream, _, _ in self.vfprintf_calls}) == 1
+        with open(join(self.outdir, "uprobe_vfprintf_test.txt"), "w") as f:
+            for name, call in want.items():
+                ok = same_stream and calls.count(call) == 1
+                f.write(f"vfprintf called {name}: {'passed' if ok else 'FAILED'}\n")
+            f.write(f"exactly two calls: {'passed' if len(calls) == 2 else 'FAILED'}\n")
+            f.write(f"calls: {self.vfprintf_calls}\n")
 
     def uprobe_strncmp(self, pt_regs):
         a, b, c = pt_regs.get_args(3)
@@ -315,6 +348,7 @@ class UprobesTest(Plugin):
 
     def uninit(self):
         """Write a summary of all test results to a file when the plugin is unloaded"""
+        self.check_vfprintf()
         with open(join(self.outdir, "uprobe_tests_summary.txt"), "w") as f:
             all_passed = True
             for func_name, results in self.test_results.items():

@@ -77,9 +77,11 @@ patches:
   - ./patches/tests/argv.yaml
   - ./patches/tests/kffi.yaml
   - ./patches/tests/uprobes.yaml
+  - ./patches/tests/uprobe_targets.yaml
   - ./patches/tests/kprobes.yaml
   - ./patches/tests/kretprobe_maxactive.yaml
   - ./patches/tests/scripting.yaml
+  - ./patches/tests/trace_records.yaml
   - ./patches/tests/live_image.yaml
   - ./patches/tests/syscalls_logger.yaml
   - ./patches/tests/syscall_strfilter.yaml
