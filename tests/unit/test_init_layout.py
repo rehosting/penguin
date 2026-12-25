@@ -89,6 +89,15 @@ def init(tmp_path, monkeypatch):
     return run
 
 
+@pytest.fixture
+def log(caplog, monkeypatch):
+    """What `penguin init` logs. Penguin's loggers don't propagate, so caplog
+    must listen on them itself."""
+    for logger in (cli.logger, fw.logger):
+        monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    return caplog
+
+
 def id_of(wanted):
     return next(fs["id"] for fs in INDEX["filesystems"] if fs["sha256"] == wanted["sha256"])
 
@@ -97,22 +106,22 @@ def places(layout):
     return {id_of(m["filesystem"]): m["at"] for m in layout["mounts"]}
 
 
-def test_without_options_the_rest_is_named_and_left_out(image, init, caplog):
+def test_without_options_the_rest_is_named_and_left_out(image, init, log):
     result = init()
     assert result.exit_code == 0, result.output
     assert init.content == "rootfs\n"
     # Only the one whose place is known: a hint that may be wrong is not worth a warning.
-    assert "/opt (7 files)" in caplog.text
-    assert "--layout suggested" in caplog.text and "/data" not in caplog.text
+    assert "/opt (7 files)" in log.text
+    assert "--layout suggested" in log.text and "/data" not in log.text
     assert json.loads((init.record / fs_layout.INDEX).read_text()) == INDEX
     assert not (init.record / fs_layout.LAYOUT).exists()
 
 
-def test_nothing_is_said_if_nothing_is_missing(image, init, tmp_path, caplog):
+def test_nothing_is_said_if_nothing_is_missing(image, init, tmp_path, log):
     alone = {**INDEX, "filesystems": INDEX["filesystems"][:1]}
     (tmp_path / "index.json").write_text(json.dumps(alone))
     assert init().exit_code == 0
-    assert "Left out" not in caplog.text
+    assert "Left out" not in log.text
     assert not (init.record / fs_layout.SUGGESTED).exists()
 
 
@@ -160,12 +169,12 @@ def test_a_rootfs_archive_has_no_layout(tmp_path):
     assert result.exit_code == 2 and "need the firmware image" in result.output
 
 
-def test_an_older_fw2tar(image, init, monkeypatch, caplog):
+def test_an_older_fw2tar(image, init, monkeypatch, log):
     monkeypatch.setenv("CAN", "")
     assert init().exit_code == 0
     assert init.content == "rootfs\n"
     assert init("--force", "--layout", "suggested").exit_code == 1
-    assert "cannot list the filesystems" in caplog.text
+    assert "cannot list the filesystems" in log.text
 
 
 def ask(answers, index=INDEX, plan=None):
