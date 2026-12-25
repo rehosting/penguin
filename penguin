@@ -149,12 +149,13 @@ wait_for_name_free() {
     done
 }
 
-# Walk up from the current directory to / looking for a config file. Echoes the
-# first match's path and returns 0; returns 1 if none is found. Used to discover
-# per-tree defaults (.penguin-image, .penguin-subnet) without an env var.
+# Walk up from a directory ($2, default: the current one) to / looking for a
+# config file. Echoes the first match's path and returns 0; returns 1 if none is
+# found. Used to discover per-tree defaults (.penguin-image, .penguin-subnet)
+# without an env var.
 find_up() {
     local filename="$1" dir
-    dir="$(pwd)"
+    dir="${2:-$(pwd)}"
     while [ -n "$dir" ]; do
         if [ -f "$dir/$filename" ]; then
             echo "$dir/$filename"
@@ -162,6 +163,26 @@ find_up() {
         fi
         [ "$dir" = "/" ] && break
         dir="$(dirname "$dir")"
+    done
+    return 1
+}
+
+# Echo the absolute path of the project a penguin command ("$@") works on: the
+# first argument that is a project directory (it has a config.yaml or a
+# compose.yaml) or a YAML config file. Returns 1 if there is none.
+command_project_dir() {
+    local arg dir
+    shift || return 1  # the subcommand
+    for arg in ${1+"$@"}; do
+        if [ -d "$arg" ] && { [ -f "$arg/config.yaml" ] || [ -f "$arg/compose.yaml" ]; }; then
+            dir="$arg"
+        elif [ -f "$arg" ] && [[ "$arg" == *.yaml || "$arg" == *.yml ]]; then
+            dir="$(dirname "$arg")"
+        else
+            continue
+        fi
+        (CDPATH="" cd -- "$dir" >/dev/null && pwd)
+        return
     done
     return 1
 }
@@ -232,7 +253,9 @@ penguin_run() {
                 echo "  --replace: If a container with the resolved --name already exists, remove it and proceed (alias: --force-name)."
                 echo "             Useful in iterative loops where an unclean exit leaves the prior container running."
                 echo "  --image: Which image to run. Default: rehosting/penguin:latest"
-                echo "           May also be set via PENGUIN_IMAGE or a .penguin-image file (walked up from cwd)."
+                echo "           May also be set via PENGUIN_IMAGE or a .penguin-image file, searched for upwards from the"
+                echo "           project given on the command line, then upwards from the cwd. Its first line is the image name."
+                echo "           (--build ignores the file: a local build must not take a release's name.)"
                 echo "           Precedence: --image > PENGUIN_IMAGE > .penguin-image > rehosting/penguin (built-in default)."
                 echo "  --extra_docker_args: Extra arguments to pass to the container engine. For example --extra_docker_args \"-p 8000:80\" to expose container port 80 on host port 8000."
                 echo "  --docker: Force use of the docker engine."
@@ -336,12 +359,17 @@ penguin_run() {
     resolve_engine "$engine_override"
 
     # Resolve the default image when --image was not given explicitly.
-    # Precedence: --image > PENGUIN_IMAGE > .penguin-image (walked up) > built-in.
+    # Precedence: --image > PENGUIN_IMAGE > .penguin-image > built-in. The
+    # project named on the command line is searched before the cwd, so its own
+    # pin applies wherever penguin is run from.
+    local image_file=""
     if ! $image_explicit; then
-        local image_file=""
+        local cmd_project=""
+        cmd_project="$(command_project_dir ${cmd[@]+"${cmd[@]}"})" || cmd_project=""
         if [ -n "${PENGUIN_IMAGE:-}" ]; then
             image="$PENGUIN_IMAGE"
-        elif image_file="$(find_up ".penguin-image")"; then
+        elif { [ -n "$cmd_project" ] && image_file="$(find_up ".penguin-image" "$cmd_project")"; } \
+            || image_file="$(find_up ".penguin-image")"; then
             image="$(head -n1 "$image_file" | tr -d '[:space:]')"
         else
             image="rehosting/penguin:latest"
@@ -1014,6 +1042,18 @@ penguin_run() {
     if ! $build && ! $reproduce && $image_is_default; then
         echo "${BOLD}WARNING:${RESET} using moving image '${image}' (resolves to :latest). Pin a release via --image, PENGUIN_IMAGE, or a .penguin-image file for reproducible runs." >&2
     fi
+    if ! $build && ! $reproduce && [ -n "$image_file" ]; then
+        # The file's format is fixed: released wrappers read the first line of
+        # it, less all white space. So an empty first line, a comment or a note
+        # after the name is an error, rather than something only new wrappers
+        # understand.
+        case "$image" in
+            "" | [!A-Za-z0-9[]* | *[!][A-Za-z0-9._:/@-]*)
+                echo "${RED}ERROR:${RESET} the first line of ${image_file} must be an image name and nothing else, such as rehosting/penguin:v3.1.0 (it is '$(head -n1 "$image_file")')." >&2
+                exit 1 ;;
+        esac
+        echo "Using image ${image} from ${image_file}" >&2
+    fi
 
     # Check if we're in an interactive terminal, if so add -it
     if [ -t 0 ]; then
@@ -1198,12 +1238,12 @@ penguin_run() {
         # (and the resolved image is just the built-in default), build to a
         # local :dev tag instead of clobbering :latest. The same invocation then
         # runs that :dev image. (--build-singularity sets build=true above, so
-        # this covers it too.) Override any time with --image / PENGUIN_IMAGE /
-        # .penguin-image.
-        if ! $image_explicit && [ "$image" = "rehosting/penguin:latest" ]; then
+        # this covers it too.) Override any time with --image / PENGUIN_IMAGE.
+        # A .penguin-image pin names a release, and the build is not that.
+        if ! $image_explicit && { [ "$image" = "rehosting/penguin:latest" ] || [ -n "$image_file" ]; }; then
             image="localhost/penguin:dev"
             echo "No --image given for --build; building and running ${BOLD}$image${RESET} so the local"
-            echo "build doesn't shadow rehosting/penguin:latest. Pass --image to choose another tag."
+            echo "build doesn't shadow a released image. Pass --image to choose another tag."
         fi
         echo "Running with container rebuild (--build) via Nix. Entire image will be rebuilt."
         cd "$(dirname "$(realpath "$0")")"
@@ -1352,6 +1392,16 @@ penguin_run() {
     # SIGTERM, so a longer timeout would only make the stop slower.
     if ! $shell_mode; then
         docker_cmd+=("--stop-timeout" "$stop_timeout")
+    fi
+
+    # Tell the run which image it is in, for its runtime.yaml. The ID is only
+    # known if the image is already here; otherwise the engine pulls it below.
+    docker_cmd+=("-e" "CONTAINER_IMAGE=$image")
+    local image_id
+    image_id="$("$ENGINE" image inspect --format '{{.Id}}' "$image" 2>/dev/null)" || image_id=""
+    if [ -n "$image_id" ]; then
+        # podman leaves out docker's "sha256:"
+        docker_cmd+=("-e" "CONTAINER_IMAGE_ID=sha256:${image_id#sha256:}")
     fi
 
     docker_cmd+=("$image")

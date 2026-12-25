@@ -17,4 +17,18 @@ echo echo "Penguin installed successfully to /usr/local/bin/penguin"
 echo echo
 /usr/local/bin/fw2tar_install
 
-echo "docker image tag rehosting/penguin rehosting/fw2tar"
+# fw2tar's wrapper runs the rehosting/fw2tar image by default, and this image can
+# stand in for it. Replace a tag an earlier Penguin install made, but not an
+# fw2tar image the user got some other way.
+cat << 'SCRIPT'
+if docker image inspect rehosting/fw2tar >/dev/null 2>&1 \
+    && ! docker image inspect rehosting/fw2tar | grep -qi penguin; then
+    echo "Keeping your existing rehosting/fw2tar image. To use Penguin's copy of fw2tar instead, run:"
+    echo "  docker image tag rehosting/penguin rehosting/fw2tar"
+elif docker image tag rehosting/penguin rehosting/fw2tar; then
+    echo "Tagged rehosting/penguin as rehosting/fw2tar, the image fw2tar runs"
+else
+    echo "Could not tag rehosting/penguin as rehosting/fw2tar, the image fw2tar runs. With podman, run:"
+    echo "  podman image tag rehosting/penguin rehosting/fw2tar"
+fi
+SCRIPT

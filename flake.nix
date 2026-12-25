@@ -754,8 +754,11 @@
               ./.github/workflows/nightly-stress.yaml
               ./nix/mk-native-helpers.nix
               # test_run_teardown.py drives the wrapper's `down` against a
-              # fake container engine.
+              # fake container engine; test_wrapper_image.py runs it and the
+              # install scripts.
               ./penguin
+              ./src/resources/penguin_install
+              ./src/resources/penguin_install.local
             ];
           };
           # Self-test for nix/check-built-against.nix, on synthetic manifests
