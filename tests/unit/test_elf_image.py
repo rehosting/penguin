@@ -1,6 +1,7 @@
 """Exported symbols of libraries without section headers, which nm can fail to read."""
 
 import io
+import logging
 import os
 import random
 import struct
@@ -119,7 +120,9 @@ def test_init_finds_functions_and_default_values(tmp_path, bits, end, arch):
     assert info["nvram"]["/usr/lib/libnvram.so"] == {"lan_ipaddr": "192.168.1.1", "wan_proto": "dhcp"}
 
 
-def test_init_names_a_library_it_cannot_read(tmp_path, caplog):
+def test_init_names_a_library_it_cannot_read(tmp_path, caplog, monkeypatch):
+    # Penguin's loggers don't propagate, so caplog must listen on this one itself.
+    monkeypatch.setattr(logging.getLogger("penguin.init.library_symbols"), "handlers", [caplog.handler])
     good = library()
     info = analyze(tmp_path, good[:len(good) - 40])
     assert info["symbols"]["/usr/lib/libnvram.so"] == {}
