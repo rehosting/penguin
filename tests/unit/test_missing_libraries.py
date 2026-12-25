@@ -321,6 +321,14 @@ def run_plugin(tmp_path, isf, static=None):
     return lp, guest
 
 
+@pytest.fixture
+def plugin_log(caplog, monkeypatch):
+    """What the run plugin logs. Its logger doesn't propagate, so caplog must
+    listen on that logger itself."""
+    monkeypatch.setattr(logging.getLogger("plugins.loader_failures"), "handlers", [caplog.handler])
+    return caplog
+
+
 def call(handler, *args, **event):
     for _ in handler(None, None, types.SimpleNamespace(**event), *args):
         pass
@@ -421,11 +429,11 @@ GOOD = {"missing": "libx.so.1", "loader": False, "why": "gone", "programs": {"/s
     "cant_start: !!python/object:os.x {}",
     *(yaml.safe_dump({"maybe": [GOOD, {k: v for k, v in GOOD.items() if k != left_out}], "cant_start": []})
       for left_out in GOOD)], ids=str)
-def test_run_plugin_damaged_static_result(tmp_path, igloo_ko_isf, text, caplog):
+def test_run_plugin_damaged_static_result(tmp_path, igloo_ko_isf, text, plugin_log):
     (tmp_path / "static").mkdir()
     (tmp_path / "static/MissingLibraries.yaml").write_bytes(text if isinstance(text, bytes) else text.encode())
     lp, guest = run_plugin(tmp_path, igloo_ko_isf)
-    assert [r.levelname for r in caplog.records if "is damaged" in r.getMessage()] == ["WARNING"]
+    assert [r.levelname for r in plugin_log.records if "is damaged" in r.getMessage()] == ["WARNING"]
     guest.proc, guest.memory = process(3, "/sbin/web"), {1: GLIBC_LINE.encode()}
     call(lp.plugin.on_write, 2, 1, len(GLIBC_LINE))
     call(lp.plugin.on_exit, 127)
@@ -433,9 +441,9 @@ def test_run_plugin_damaged_static_result(tmp_path, igloo_ko_isf, text, caplog):
 
 
 @pytest.mark.parametrize("static", [None, {"programs": 1, "cant_start": [], "maybe": [GOOD]}])
-def test_run_plugin_no_warning_without_damage(tmp_path, igloo_ko_isf, static, caplog):
+def test_run_plugin_no_warning_without_damage(tmp_path, igloo_ko_isf, static, plugin_log):
     run_plugin(tmp_path, igloo_ko_isf, static)
-    assert not caplog.records
+    assert not plugin_log.records
 
 
 def test_compare_without_a_result():
