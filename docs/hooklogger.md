@@ -17,16 +17,30 @@ architecture-specific:
 ```
 
 - `func_name` — the function or syscall to hook (`malloc`, `sys_read`).
-- `(...)` — formats for the arguments, captured at **entry**.
+- `(...)` — formats for the arguments, captured at **entry**. Without a
+  function name the parentheses are optional: `print %fd, %d` is the same as
+  `print(%fd, %d)`.
 - `= ...` — optional; formats for the return value(s), captured at **exit**.
 - `bp` / `break` — drop into a Python debugger (PDB) when the hook fires.
+
+The name is only for the reader: the hook goes where `path`/`symbol` or `name`
+say. An action that does not follow this form is refused when it is registered.
+
+A hook on a system call that the guest's kernel does not have is refused too, if
+the guest is already running. The name is the kernel's own, which can differ
+from the C library's: `sys_newuname` for `uname`, or `sys_mips_mmap2` for `mmap2`
+on MIPS. The error lists similar names.
+
+A hook with a return value or an `:out` argument logs one line when the call
+returns. Any other hook logs when the call starts.
 
 ### Format specifiers
 
 | Specifier | Meaning | Source |
 |---|---|---|
-| `%d` / `%i` | signed integer | register/stack value |
-| `%u` | unsigned integer | register/stack value |
+| `%d` / `%i` | signed 32-bit integer | register/stack value |
+| `%u` | unsigned 32-bit integer | register/stack value |
+| `%ld` / `%lu` / `%lx` | register-width integer (`long`, `size_t`) | register/stack value |
 | `%x` / `%X` | hexadecimal | register/stack value |
 | `%p` | pointer (`0x...`) | register/stack value |
 | `%s` | string (`char *`) | dereferenced at entry, read to the NUL |
@@ -44,6 +58,12 @@ entry but the memory read at exit. Append `:out` to defer it:
 
 - `%s:out` — capture the `char *` at entry, read the string at exit.
 - `%x64:out` — capture the pointer at entry, read 64 bits at exit.
+
+Strings are printed as in C: a quote, a backslash or a character that can't be
+printed is escaped (`\"`, `\\`, `\n`, `\x1b`), so one call is always one line.
+
+The string is read up to its NUL, so it can run past the bytes that the call
+wrote.
 
 So to see the data a `read()` actually returned:
 

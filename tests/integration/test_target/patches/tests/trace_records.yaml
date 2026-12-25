@@ -1,0 +1,43 @@
+plugins:
+  exec_logger: {}
+  trace_records_test: {}
+  verifier:
+    conditions:
+      # HookLogger's documented action strings, with a negative argument
+      trace_records_uprobe:
+        type: file_contains
+        file: trace_records.txt
+        string: "uprobe: passed"
+      trace_records_syscall:
+        type: file_contains
+        file: trace_records.txt
+        string: "syscall: passed"
+      # The probed function and its direct caller
+      trace_records_backtrace:
+        type: file_contains
+        file: trace_records.txt
+        string: "backtrace: passed"
+      # Name and process ID of an exec
+      trace_records_exec_row:
+        type: file_contains
+        file: trace_records.txt
+        string: "exec row: passed"
+
+static_files:
+  /trace_records/prog:
+    type: host_file
+    host_path: "/igloo_static/utils.bin/test_executable.{{ arch }}"
+    mode: 0o755
+  /trace_records/text:
+    type: inline_file
+    contents: "trace records"
+    mode: 0o644
+  /tests/trace_records.sh:
+    type: inline_file
+    contents: |
+      #!/igloo/utils/sh
+      /trace_records/prog 3 -5
+      /igloo/utils/busybox dd if=/trace_records/text of=/dev/null bs=64 count=1
+      /igloo/utils/busybox cat /tmp/trace_records_done > /dev/null 2>&1
+      exit 0
+    mode: 73
