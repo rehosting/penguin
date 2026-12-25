@@ -45,7 +45,7 @@ import json
 import shutil
 import stat
 import os
-from typing import Iterator, Dict, Tuple, Optional, Callable
+from typing import Iterator, Dict, List, Tuple, Optional, Callable
 from pathlib import Path
 import tempfile
 try:
@@ -67,6 +67,9 @@ MAGIC_PUT = 0xf113c0e2
 MAGIC_GET_PERM = 0xf113c0e3
 MAGIC_GETSIZE = 0xf113c0e4
 REPORT_ERROR = 0xfa14487
+SYMLINK_NOT_MADE = 0xfa14488
+# Most paths in one chmod command
+CHMOD_BATCH = 200
 
 # Virtual file (generated on demand, never staged) holding penguin's internal
 # boot env as `export K=V` lines. preinit.sh fetches and sources it after
@@ -230,19 +233,25 @@ class LiveImage(Plugin):
         paths_to_delete = []
         self.patch_queue = []  # Reset for this run
         self._patch_base_offset = {}  # index -> window base offset (set in Phase 4)
-        move_sources_to_remove = []
         staging_dir = Path(self.staged_dir)
         from collections import defaultdict
-        mode_groups = defaultdict(list)  # mode(str without leading 0) -> [paths]
         needed_parent_dirs = set()
-        path_modes = {}  # track mode per path for later glob compression
+        path_modes = {}  # path -> mode (octal digits); a later entry wins
+        self._symlink_lines = {}  # line of the guest script -> (path, target)
+        moves = []  # (source, destination)
 
         def record_mode(path: str, mode_val: int):
             if mode_val is None:
                 return
-            mode_str = oct(mode_val)[2:]
-            mode_groups[mode_str].append(path)
-            path_modes[path] = mode_str
+            path_modes[path] = oct(mode_val)[2:]
+
+        def record_copy_mode(path: str, copied: Path, mode_val: int):
+            """The mode of a host_file entry also applies to what is in a copied directory."""
+            record_mode(path, mode_val)
+            if copied.is_dir():
+                for child in sorted(copied.rglob("*")):
+                    if not child.is_symlink():
+                        record_mode(f"{path.rstrip('/')}/{child.relative_to(copied)}", mode_val)
 
         def record_parent_dirs(p: str):
             # Record the immediate parent; deeper parents will be recorded as we see their children.
@@ -250,6 +259,7 @@ class LiveImage(Plugin):
             if parent != '/' and parent != '.':
                 needed_parent_dirs.add(parent)
 
+        static_files = self.get_arg("conf")["static_files"]
         shim_orig_names = set()
         shim_orig_counts = {}
         libnvram = staging_dir / "igloo" / "libnvram"
@@ -317,7 +327,7 @@ class LiveImage(Plugin):
                                 shutil.copy(host_src, staged_file_path)
                             self._make_writable(staged_file_path)
                             if 'mode' in action:
-                                record_mode(str(Path(dest_dir) / host_src.name if dest_dir.is_absolute() else (dest_dir / host_src.name)), action['mode'])
+                                record_copy_mode(str(dest_dir / host_src.name), host_src, action['mode'])
                     # Only expand globs in the source, never in the destination
                     elif '*' in source_path_pattern.name or '?' in source_path_pattern.name:
                         self.logger.debug(
@@ -345,7 +355,7 @@ class LiveImage(Plugin):
                                 shutil.copy(host_src, staged_file_path)
                             self._make_writable(staged_file_path)
                             if 'mode' in action:
-                                record_mode(str(Path(file_path) / host_src.name), action['mode'])
+                                record_copy_mode(str(Path(file_path) / host_src.name), host_src, action['mode'])
                     else:  # Handle single file
                         host_src = source_path_pattern
                         if not host_src.exists():
@@ -365,7 +375,7 @@ class LiveImage(Plugin):
                             shutil.copy(host_src, staged_path)
                         self._make_writable(staged_path)
                         if 'mode' in action:
-                            record_mode(file_path, action['mode'])
+                            record_copy_mode(file_path, host_src, action['mode'])
 
                 # A placed host_file/inline_file may carry 'patches' to apply
                 # after it lands in the guest. Expand them into the same Phase 4
@@ -382,8 +392,9 @@ class LiveImage(Plugin):
                 paths_to_delete.append(file_path)
             elif action_type == "symlink":
                 record_parent_dirs(file_path)
-                post_tar_commands.append(
-                    f"ln -sf {shlex.quote(action['target'])} {shlex.quote(file_path)}")
+                post_tar_commands.append((
+                    f"make_symlink {shlex.quote(action['target'])} {shlex.quote(file_path)}",
+                    (file_path, action['target'])))
             elif action_type == "shim":
                 # Place .orig in /igloo/shims and ensure unique name
                 base_name = Path(file_path).name
@@ -409,17 +420,11 @@ class LiveImage(Plugin):
                 post_tar_commands.append(
                     f"ln -sf {shlex.quote(action['target'])} {shlex.quote(file_path)}")
             elif action_type == "move":
-                post_tar_commands.append(
-                    "sh -c "
-                    + shlex.quote(
-                        f"test -e {shlex.quote(action['from'])} || "
-                        f"{{ echo {shlex.quote('ERROR: static_files move source missing: ' + action['from'])} >&2; exit 1; }}"
-                    ))
-                post_tar_commands.append(
-                    f"cp {shlex.quote(action['from'])} {shlex.quote(file_path)}")
+                if Path(action['from']) in Path(file_path).parents:
+                    raise ValueError(f"cannot move {action['from']} into itself ({file_path})")
                 if action.get('mode') is not None:
                     record_mode(file_path, action['mode'])
-                move_sources_to_remove.append(action['from'])
+                moves.append((action['from'], file_path))
             elif action_type == "dev":
                 # Ensure parent directory exists in the tarball
                 parent_dir = Path(file_path).parent
@@ -512,6 +517,53 @@ class LiveImage(Plugin):
             "    mkdir -p \"$d\" || true",
             "  fi",
             "}",
+            "",
+            "# target, path. A directory with files in it stays, and is reported.",
+            "make_symlink() {",
+            "  if [ -d \"$2\" ] && [ ! -L \"$2\" ] && ! /igloo/boot/busybox rmdir \"$2\"; then",
+            f"    /igloo/boot/send_portalcall {SYMLINK_NOT_MADE:#x} $hex_line",
+            "    return 0",
+            "  fi",
+            "  ln -sfn \"$1\" \"$2\"",
+            "}",
+            "",
+            "# source, destination. Keeps the owner and permissions.",
+            "copy_moved() {",
+            "  if [ -f \"$1\" ]; then",
+            "    cp -p \"$1\" \"$2\"",
+            "  elif [ -d \"$2\" ]; then",
+            "    echo \"ERROR: static_files move: $2 already exists\" >&2",
+            "    return 1",
+            "  else",
+            "    cp -a \"$1\" \"$2\"",
+            "  fi",
+            "}",
+            "",
+            "exists() { [ -e \"$1\" ] || [ -L \"$1\" ]; }",
+            "",
+            "# Sources that move_first has moved, each followed by a newline",
+            "moved=",
+            "was_moved() { case \"$nl$moved\" in *\"$nl$1$nl\"*) return 0 ;; esac; return 1; }",
+            "nl='",
+            "'",
+            "",
+            "# source, destination. Moves the firmware's file, if it has that one.",
+            "move_first() {",
+            "  exists \"$1\" || return 0",
+            "  ensure_dir \"$(dirname \"$2\")\"",
+            "  copy_moved \"$1\" \"$2\" && moved=\"$moved$1$nl\"",
+            "}",
+            "",
+            "# source, destination. Moves the file that is there now, unless move_first did.",
+            "move_rest() {",
+            "  was_moved \"$1\" && return 0",
+            "  exists \"$1\" || { echo \"ERROR: static_files move source missing: $1\" >&2; return 1; }",
+            "  copy_moved \"$1\" \"$2\"",
+            "}",
+            "",
+            "# The old path of what move_first or move_rest moved",
+            "remove_first() { ! was_moved \"$1\" || rm -rf \"$1\"; }",
+            "remove_rest() { was_moved \"$1\" || rm -rf \"$1\"; }",
             ""
         ]
 
@@ -529,6 +581,8 @@ class LiveImage(Plugin):
                 )
             )
 
+        for cmd in self._commands_to_do_first(moves, static_files):
+            add_run_or_report(cmd)
         if paths_to_delete:
             add_run_or_report(f"rm -rf {' '.join([shlex.quote(p) for p in paths_to_delete])}")
         # Use hyp_file_op to get the tarball and extract
@@ -575,75 +629,66 @@ class LiveImage(Plugin):
             for cmd in patch_return_cmds:
                 add_run_or_report(cmd)
 
+        for move in self._moves_in_order(moves, lambda move, other: other[1] == move[0]):
+            add_run_or_report(shlex.join(["move_rest", *move]))
         for cmd in post_tar_commands:
+            if isinstance(cmd, tuple):
+                cmd, link = cmd
+                self._symlink_lines[len(script_lines) + 1] = link
             add_run_or_report(cmd)
-        # Add grouped chmod commands with /igloo/<folder>/* compression
-        # Build map folder -> set of modes for its descendant paths
-        igloo_folder_modes = defaultdict(set)  # /igloo/<folder> -> {mode_str}
-        igloo_folder_paths = defaultdict(list)  # /igloo/<folder> -> [paths]
-        for p, m in path_modes.items():
-            if p.startswith('/igloo/'):
-                parts = p.split('/')
-                if len(parts) >= 3:  # / igloo <folder> ...
-                    folder_root = '/'.join(parts[:3])  # /igloo/<folder>
-                    # Consider only descendants, not the folder root itself for wildcard scope
-                    if p != folder_root:
-                        igloo_folder_modes[folder_root].add(m)
-                        igloo_folder_paths[folder_root].append(p)
-        # Determine compressible folders
-        compress_globs = []  # (mode_str, glob_pattern)
-        compressed_paths = set()
-        MIN_COMPRESS_COUNT = 10
-        for folder, modeset in igloo_folder_modes.items():
-            # Build per-mode lists for this folder
-            per_mode_paths = defaultdict(list)
-            for p in igloo_folder_paths[folder]:
-                per_mode_paths[path_modes[p]].append(p)
-            # Case 1: all descendants same mode -> single wildcard
-            if len(per_mode_paths) == 1:
-                mode_str = next(iter(per_mode_paths.keys()))
-                compress_globs.append((mode_str, f"{folder}"))
-                compressed_paths.update(per_mode_paths[mode_str])
-            else:
-                # Case 2: multiple modes; compress any mode with large count
-                for mode_str, plist in per_mode_paths.items():
-                    if len(plist) >= MIN_COMPRESS_COUNT:
-                        compress_globs.append((mode_str, f"{folder}"))
-                        compressed_paths.update(plist)
-        # Remove compressed paths from mode_groups
-        for mode_str, paths in list(mode_groups.items()):
-            if paths:
-                mode_groups[mode_str] = [p for p in paths if p not in compressed_paths]
-        # Emit compressed glob chmods first per mode
-        by_mode_globs = defaultdict(list)
-        for mode_str, glob_pat in compress_globs:
-            by_mode_globs[mode_str].append(glob_pat)
-        for mode_str, globs in by_mode_globs.items():
-            # combine globs in chunks
-            chunk = []
-            for g in globs:
-                chunk.append(g)
-                if len(chunk) >= 20:
-                    add_run_or_report(f"chmod -R {mode_str} {' '.join(chunk)}")
-                    chunk = []
-            if chunk:
-                add_run_or_report(f"chmod -R {mode_str} {' '.join(chunk)}")
-        # Emit remaining explicit paths
+        # Plain chmod, not -R: files that no entry names keep their permissions
+        mode_groups = defaultdict(list)
+        for path, mode_str in path_modes.items():
+            mode_groups[mode_str].append(shlex.quote(path))
         for mode_str, paths in mode_groups.items():
-            if not paths:
-                continue
-            chunk = []
-            for p in paths:
-                chunk.append(shlex.quote(p))
-                if len(chunk) >= 50:
-                    add_run_or_report(f"chmod -R {mode_str} {' '.join(chunk)}")
-                    chunk = []
-            if chunk:
-                add_run_or_report(f"chmod -R {mode_str} {' '.join(chunk)}")
-        if move_sources_to_remove:
-            add_run_or_report(f"rm -f {' '.join([shlex.quote(p) for p in move_sources_to_remove])}")
+            for i in range(0, len(paths), CHMOD_BATCH):
+                add_run_or_report(f"chmod {mode_str} {' '.join(paths[i:i + CHMOD_BATCH])}")
+        # At the end, as one source can be inside another
+        for source in dict.fromkeys(source for source, _ in moves):
+            add_run_or_report(shlex.join(["remove_rest", source]))
         add_run_or_report(f"/igloo/boot/send_portalcall {GEN_LIVE_IMAGE_ACTION_FINISHED:#x}")
         return "\n".join(script_lines) + "\n"
+
+    @staticmethod
+    def _moves_in_order(moves: List[Tuple[str, str]], comes_after: Callable) -> List[Tuple[str, str]]:
+        """``moves`` in their order, but one that ``comes_after`` another waits for that."""
+        order, begun = [], set()
+
+        def add(move):
+            if move in order:
+                return
+            if move in begun:
+                raise ValueError(f"static_files entries move {move[0]} in a circle")
+            begun.add(move)
+            for other in moves:
+                if comes_after(move, other):
+                    add(other)
+            order.append(move)
+
+        for move in moves:
+            add(move)
+        return order
+
+    def _commands_to_do_first(self, moves: List[Tuple[str, str]], static_files: Dict) -> Iterator[str]:
+        """
+        Move away the firmware's files whose path another entry fills, e.g. with
+        a new file or a symlink. Later, the move would take the new file. If the
+        firmware has no such file, the move is of the other entry's file, and
+        ``move_rest`` does it later.
+        """
+        # A shim or patch changes the file that is there, so it is a copy that moves
+        remove = dict.fromkeys(source for source, _ in moves if source in static_files
+                               and static_files[source].get("type") not in ("shim", "binary_patch"))
+        # What is moved away from a destination goes before what is moved there
+        for source, dest in self._moves_in_order(moves, lambda move, other: other[0] == move[1]):
+            if source not in static_files:
+                continue
+            if dest in remove:
+                del remove[dest]
+                yield shlex.join(["remove_first", dest])
+            yield shlex.join(["move_first", source, dest])
+        for source in remove:
+            yield shlex.join(["remove_first", source])
 
     @staticmethod
     def _parse_hex(s: str) -> bytes:
@@ -1044,6 +1089,16 @@ class LiveImage(Plugin):
             cb_to_call()
         return 0
 
+    @plugins.portalcall.portalcall(SYMLINK_NOT_MADE)
+    def _on_symlink_not_made(self, line_num):
+        if self.fs_generated:  # only the setup script reports this
+            return -1
+        path, target = self._symlink_lines.get(line_num, (f"line {line_num}", "?"))
+        self.logger.error(
+            f"static_files: {path} is a directory with files in it, so it was not replaced with a "
+            f"symlink to {target}. To replace it, move it away with an entry of type 'move'.")
+        return 0
+
     @plugins.portalcall.portalcall(REPORT_ERROR)
     def _on_report_error(self, line_num):
         """Handles guest error reporting via hypercall."""
@@ -1086,7 +1141,7 @@ class LiveImage(Plugin):
                     f"{type(e).__name__}: {e}. Halting system.")
                 self.panda.end_analysis()
                 raise
-            self._gen_live_image_script_bytes = script_content.encode()
+            self._gen_live_image_script_bytes = script_content.encode(errors="surrogateescape")
         return self._gen_live_image_script_bytes
 
     def _get_boot_env_script_bytes(self):
