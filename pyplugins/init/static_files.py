@@ -11,6 +11,7 @@ from collections import defaultdict
 from penguin import getColoredLogger
 from penguin.config_patchers import FileHelper, TarHelper
 from penguin.init_plugin import InitContext, InitPlugin
+from penguin.static_analyses import isfile_in_root, resolve_in_root
 
 logger = getColoredLogger("penguin.init.static_files")
 
@@ -257,13 +258,14 @@ class GenerateMissingFiles(InitPlugin):
         }
 
         for fname, data in model.items():
-            if not os.path.isfile(os.path.join(self.extract_dir, fname[1:])):
+            if not isfile_in_root(self.extract_dir, fname):
                 result['static_files'][fname] = data
 
         # Ensure we have an entry for localhost in /etc/hosts. So long as we have an /etc/ directory
         hosts = ""
-        if os.path.isfile(os.path.join(self.extract_dir, "etc/hosts")):
-            with open(os.path.join(self.extract_dir, "etc/hosts"), "r") as f:
+        if isfile_in_root(self.extract_dir, "/etc/hosts"):
+            with open(resolve_in_root(self.extract_dir, "/etc/hosts"), "r",
+                      encoding="utf-8", errors="replace") as f:
                 hosts = f.read()
 
         # if '127.0.0.1 localhost' not in hosts:
@@ -296,7 +298,7 @@ class DeleteFiles(InitPlugin):
 
         # TODO: does securetty matter if our root shell is disabled?
         for f in ["/etc/securetty", "/etc/scripts/sys_resetbutton"]:
-            if os.path.isfile(os.path.join(self.extract_dir, f[1:])):
+            if isfile_in_root(self.extract_dir, f):
                 result["static_files"][f] = {
                     "type": "delete",
                 }

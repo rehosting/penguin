@@ -14,7 +14,10 @@ with a sentinel that ``resolve_kernel_version`` substitutes once it is known.
 Configs that contain no ``{{ }}``/``{% %}`` are returned untouched.
 """
 
+import re
+
 import jinja2
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 # First-pass placeholder for the late-bound kernel_version variable.
 # Printable but improbable: a literal control character here breaks the Sphinx
@@ -23,20 +26,57 @@ import jinja2
 KERNEL_VERSION_SENTINEL = "__IGLOO_KERNEL_VERSION_SENTINEL_b3f0c1__"
 
 
+class Template(str):
+    """
+    A string an init plugin means as a template, e.g.
+    ``Template("/libs/{{ arch_dir }}/*")``. In generated files every other
+    string is literal text (see :func:`escape_literals`).
+    """
+
+
 class TemplateError(Exception):
     """Raised when a config template references an undefined var or is malformed."""
 
 
 def _env():
-    return jinja2.Environment(
+    # Sandboxed and immutable: a template reads the values in the context and
+    # can't change them or use Python attributes. Generated patches also carry
+    # text found in the firmware.
+    return ImmutableSandboxedEnvironment(
         undefined=jinja2.StrictUndefined,
         autoescape=False,
         keep_trailing_newline=True,
+        # Jinja comments are effectively off: "{#" is common in shell text
+        # (${#var}). Jinja needs some delimiter, so use one that starts with
+        # "{%" and is not valid template syntax otherwise.
+        comment_start_string="{%#",
+        comment_end_string="#%}",
     )
 
 
 def _looks_templated(s):
-    return "{{" in s or "{%" in s or "{#" in s
+    return "{{" in s or "{%" in s
+
+
+def escape_literals(obj):
+    """
+    Return a copy of ``obj`` (dicts, lists, scalars) whose strings, dict keys
+    included, render back to exactly themselves. :class:`Template` strings are
+    kept as templates. The result holds only plain ``str`` strings.
+    """
+    if isinstance(obj, Template):
+        return str(obj)
+    if isinstance(obj, str):
+        if not _looks_templated(obj):
+            return str(obj)
+        # Break up each delimiter by printing its "{" from an expression.
+        # Jinja also turns "\r" in template text into "\n", so print that too.
+        return re.sub(r"\{(?=[{%\r])|\r", lambda m: "{{ %r }}" % m.group(), obj)
+    if isinstance(obj, dict):
+        return {escape_literals(k): escape_literals(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [escape_literals(v) for v in obj]
+    return obj
 
 
 def _render_str(s, ctx, env, where):
@@ -51,6 +91,9 @@ def _render_str(s, ctx, env, where):
         )
     except jinja2.TemplateSyntaxError as e:
         raise TemplateError(f"template syntax error in {where}: {e}")
+    except Exception as e:  # noqa: BLE001 - e.g. SecurityError, a bad operand
+        raise TemplateError(
+            f"cannot render template in {where}: {type(e).__name__}: {e}")
 
 
 def substitute(obj, ctx, env=None, where="config"):

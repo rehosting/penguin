@@ -33,7 +33,7 @@ class ClusterCollector(InitPlugin):
             if entry.is_file and entry.executable:
                 executables.add(entry.name)
 
-                hash_value = self.compute_file_hash(entry.path)
+                hash_value = self.compute_file_hash(entry.real)
                 if hash_value:
                     executable_hashes.add(hash_value)
 

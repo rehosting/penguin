@@ -9,7 +9,7 @@ from collections import defaultdict
 
 from penguin.config_patchers import RESOURCES
 from penguin.init_plugin import InitPlugin, cached_analysis
-from penguin.static_analyses import FileSystemHelper
+from penguin.static_analyses import FileSystemHelper, resolve_in_root
 
 
 class PseudofileFinder(InitPlugin):
@@ -439,10 +439,10 @@ class PseudofileFinder(InitPlugin):
         :param extracted_dir: Directory containing extracted filesystem.
         :return: List of device file paths.
         """
-        dev_dir = os.path.join(extracted_dir, "dev")
+        dev_dir = resolve_in_root(extracted_dir, "/dev")
         results = []
 
-        if os.path.exists(dev_dir):
+        if dev_dir is not None:
             for root, dirs, files in os.walk(dev_dir):
                 # os.walk order is filesystem-dependent; sort so the discovered
                 # device list is reproducible across machines and extractions.

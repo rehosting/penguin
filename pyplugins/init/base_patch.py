@@ -18,7 +18,7 @@ from penguin.defaults import (
     default_plugins,
     static_dir as STATIC_DIR,
 )
-from penguin.init_plugin import InitContext, InitPlugin
+from penguin.init_plugin import InitContext, InitPlugin, Template
 from penguin.utils import get_arch_subdir
 
 logger = getColoredLogger("penguin.init.base_patch")
@@ -177,7 +177,8 @@ class BasePatch(InitPlugin):
                 "/igloo/dylibs/*": {
                     "type": "host_file",
                     "mode": 0o755,
-                    "host_path": os.path.join(STATIC_DIR, "dylibs", "{{ dylib_dir }}", "*"),
+                    "host_path": Template(
+                        os.path.join(STATIC_DIR, "dylibs", "{{ dylib_dir }}", "*")),
                 },
 
                 # Startup scripts
@@ -221,7 +222,7 @@ class BasePatch(InitPlugin):
         # {{ arch_dir }} is resolved at config-load time from core.arch.
         result["static_files"]["/igloo/utils/*"] = {
             "type": "host_file",
-            "host_path": f"{STATIC_DIR}/{{{{ arch_dir }}}}/*",
+            "host_path": Template(f"{STATIC_DIR}/{{{{ arch_dir }}}}/*"),
             "mode": 0o755,
         }
 
