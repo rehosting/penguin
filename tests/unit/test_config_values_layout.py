@@ -481,6 +481,21 @@ def test_old_layout_edited_base_keeps_it_and_says_to_merge(tmp_path, monkeypatch
     assert _load_raw_kernel(proj, monkeypatch) == "4.10"
 
 
+def test_init_path_with_template_characters_is_literal(tmp_path, genlog):
+    """The init path is a file name from the firmware."""
+    DETECTED["init"] = "/sbin/{{ x }}"
+    proj = _init(tmp_path)
+    assert _load(proj)["env"]["igloo_init"] == "/sbin/{{ x }}"
+    # Refresh sees the same path, not a changed one.
+    assert gen_config.refresh_project(str(proj), jobs=1)
+    assert not (proj / "config.yaml.new").exists()
+    # A path it newly detects is proposed in a form that loads back unchanged.
+    DETECTED["init"] = "/sbin/{% y %}"
+    assert gen_config.refresh_project(str(proj), jobs=1)
+    (proj / "config.yaml.new").replace(proj / "config.yaml")
+    assert _load(proj)["env"]["igloo_init"] == "/sbin/{% y %}"
+
+
 # ------------------------------------------------------- loader / warnings
 
 def test_stale_arch_check_normalizes_detection_spelling(tmp_path, warnings):

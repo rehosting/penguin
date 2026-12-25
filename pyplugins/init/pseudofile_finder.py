@@ -9,7 +9,7 @@ from collections import defaultdict
 
 from penguin.config_patchers import RESOURCES
 from penguin.init_plugin import InitPlugin, cached_analysis
-from penguin.static_analyses import FileSystemHelper
+from penguin.static_analyses import FileSystemHelper, resolve_in_root
 
 
 class PseudofileFinder(InitPlugin):
@@ -53,6 +53,11 @@ class PseudofileFinder(InitPlugin):
         "rfkill", "uinput", "kvm", "vhost-net", "vhci", "cuse",
         "log", "initctl", "gpiochip0",
     ]
+
+    # Directories whose entries programs create at run time: POSIX shared memory,
+    # terminals and open files. A model there returns zeros in place of the
+    # program's own data.
+    DEV_IGNORE: list[str] = ["shm", "pts", "fd"]
 
     IGLOO_PROCFS: list[str] = [
         "buddyinfo",
@@ -408,7 +413,7 @@ class PseudofileFinder(InitPlugin):
 
         # Filter device files
         dev_files = self._filter_files(
-            extract_dir, dev_pattern, [], self.IGLOO_ADDED_DEVICES
+            extract_dir, dev_pattern, self.DEV_IGNORE, self.IGLOO_ADDED_DEVICES
         )
 
         # Filter proc files, applying PROC_IGNORE and known procfs entries
@@ -439,10 +444,10 @@ class PseudofileFinder(InitPlugin):
         :param extracted_dir: Directory containing extracted filesystem.
         :return: List of device file paths.
         """
-        dev_dir = os.path.join(extracted_dir, "dev")
+        dev_dir = resolve_in_root(extracted_dir, "/dev")
         results = []
 
-        if os.path.exists(dev_dir):
+        if dev_dir is not None:
             for root, dirs, files in os.walk(dev_dir):
                 # os.walk order is filesystem-dependent; sort so the discovered
                 # device list is reproducible across machines and extractions.

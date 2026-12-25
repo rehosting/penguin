@@ -30,21 +30,25 @@ def module(root, rel, vermagic=None, magic=b"\x7fELF"):
     return path
 
 
+def summary(result):
+    return {k: result[k] for k in ("potential_kernels", "source", "selected_kernel")}
+
+
 def test_top_level_directory(tmp_path):
     (tmp_path / "lib/modules/4.4.60").mkdir(parents=True)
     (tmp_path / "opt/pkg/lib/modules/5.15.1").mkdir(parents=True)
     module(tmp_path, "lib/modules/extra.ko", b"5.10.0")
     result = find_kernel_versions(str(tmp_path))
     # /lib/modules decides alone when it names a version, as before.
-    assert result == {"potential_kernels": ["4.4.60"], "source": "lib/modules",
-                      "selected_kernel": "4.10"}
+    assert summary(result) == {"potential_kernels": ["4.4.60"], "source": "lib/modules",
+                               "selected_kernel": "4.10"}
 
 
 def test_compressed_modules_use_the_directory_name(tmp_path):
     module(tmp_path, "opt/pkg/lib/modules/5.15.1-vendor/a.ko.xz", magic=b"\xfd7zXZ")
     result = find_kernel_versions(str(tmp_path))
-    assert result == {"potential_kernels": ["5.15.1-vendor"],
-                      "source": "kernel modules", "selected_kernel": "6.13"}
+    assert summary(result) == {"potential_kernels": ["5.15.1-vendor"],
+                               "source": "kernel modules", "selected_kernel": "6.13"}
 
 
 def test_directories_without_modules_do_not_count(tmp_path):
@@ -64,15 +68,15 @@ def test_vermagic(tmp_path, vermagic, version):
     module(tmp_path, "usr/drivers/a.ko")
     module(tmp_path, "usr/drivers/b.ko", vermagic)
     result = find_kernel_versions(str(tmp_path))
-    assert result == {"potential_kernels": [version], "source": "kernel modules",
-                      "selected_kernel": "6.13"}
+    assert summary(result) == {"potential_kernels": [version], "source": "kernel modules",
+                               "selected_kernel": "6.13"}
 
 
 def test_nothing_found_uses_the_default(tmp_path, warnings):
     module(tmp_path, "usr/drivers/a.ko")
     result = find_kernel_versions(str(tmp_path))
-    assert result == {"potential_kernels": [], "source": "none",
-                      "selected_kernel": static_analyses.DEFAULT_KERNEL}
+    assert summary(result) == {"potential_kernels": [], "source": "none",
+                               "selected_kernel": static_analyses.DEFAULT_KERNEL}
     assert not warnings
 
 
@@ -105,6 +109,7 @@ def test_most_modules_decide(tmp_path, warnings):
         module(tmp_path, f"drivers/{i}.ko", b"4.4.60")
     result = find_kernel_versions(str(tmp_path))
     assert result["potential_kernels"] == ["4.4.60", "5.15.1"]
+    assert result["firmware_kernel"] == "4.4.60"
     assert result["selected_kernel"] == "4.10"
     assert len(warnings) == 1 and "'4.4.60': 60, '5.15.1': 3" in warnings[0]
 
@@ -145,5 +150,5 @@ def test_boot_time_lookup_does_not_search(tmp_path):
     """Old projects without core.kernel keep the kernel they always got."""
     module(tmp_path, "usr/drivers/a.ko", b"5.15.1")
     result = find_kernel_versions(str(tmp_path), search_modules=False)
-    assert result == {"potential_kernels": [], "source": "none",
-                      "selected_kernel": static_analyses.DEFAULT_KERNEL}
+    assert summary(result) == {"potential_kernels": [], "source": "none",
+                               "selected_kernel": static_analyses.DEFAULT_KERNEL}

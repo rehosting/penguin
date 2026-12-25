@@ -15,6 +15,7 @@ from elftools.elf.elffile import ELFFile
 from penguin import getColoredLogger
 from penguin.arch import arch_filter
 from penguin.init_plugin import InitPlugin, cached_analysis
+from penguin.static_analyses import resolve_in_root
 
 logger = getColoredLogger("penguin.init.arch_id")
 
@@ -336,28 +337,13 @@ class ArchId(InitPlugin):
     @classmethod
     def _shell_arch(cls, fsbase: str) -> Optional[str]:
         """Arch of the ELF that /bin/sh resolves to inside the rootfs, if any."""
-        path = cls._resolve_in_root(fsbase, "/bin/sh")
-        if path is None:
+        path = resolve_in_root(fsbase, "/bin/sh")
+        if path is None or not os.path.isfile(path):
             return None
         info = cls._elf_info(path)
         if not info or info.arch is None:
             return None
         return info.arch
-
-    @staticmethod
-    def _resolve_in_root(fsbase: str, guest_path: str, max_hops: int = 16) -> Optional[str]:
-        """Follow symlinks for guest_path, treating fsbase as /."""
-        cur = guest_path
-        for _ in range(max_hops):
-            host = os.path.join(fsbase, cur.lstrip("/"))
-            if os.path.islink(host):
-                target = os.readlink(host)
-                if not target.startswith("/"):
-                    target = os.path.join(os.path.dirname(cur), target)
-                cur = os.path.normpath(target)
-                continue
-            return host if os.path.isfile(host) else None
-        return None
 
     @staticmethod
     def _binary_filter(fsbase: str, name: str) -> bool:

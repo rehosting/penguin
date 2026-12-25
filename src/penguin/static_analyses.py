@@ -46,15 +46,17 @@ class FileSystemHelper:
 
         try:
             # Get list of files containing matches
+            # Hidden files and .ignore files are part of the firmware too.
             file_list_output = check_output(
-                f"rg --files-with-matches -a '{pattern_str}' '{extract_path_str}'",
+                ["rg", "--files-with-matches", "--null", "-a", "--hidden",
+                 "--no-ignore", "-e", pattern_str, extract_path_str],
                 stderr=PIPE,
-                shell=True,
             )
 
             # Process each file with Python's regex to extract actual matches
             if file_list_output:
-                for filepath in file_list_output.decode().splitlines():
+                # rg's order varies between runs; names need not be UTF-8.
+                for filepath in sorted(os.fsdecode(file_list_output).split("\0")):
                     if not os.path.isfile(filepath) or os.path.islink(filepath):
                         continue
 
@@ -75,7 +77,7 @@ class FileSystemHelper:
                         results[match]["count"] += 1
                         results[match]["files"].add(filepath)
         except (SubprocessError, FileNotFoundError) as e:
-            if e.returncode == 1:
+            if getattr(e, "returncode", None) == 1:
                 return {}
             else:
                 logger.warning(f"Failed to run ripgrep: {e} - falling back to pure Python regex")
@@ -137,6 +139,57 @@ class FileSystemHelper:
         return results
 
 
+def resolve_in_root(fsroot: str, rel: str) -> str | None:
+    """
+    Resolve ``rel`` (a path inside the extracted filesystem) to a host path the
+    way the guest kernel would, with ``fsroot`` as "/". Every component is
+    resolved here, so a symlink anywhere on the path (a directory link such as
+    ``bin -> /usr/bin`` included) is followed inside ``fsroot``, never on the
+    host: an absolute target starts again at ``fsroot``, and ".." stops at
+    ``fsroot`` as it stops at "/" in the guest. The returned path contains no
+    symlinks. Returns None for a missing path or a symlink loop.
+    """
+    resolved: list[str] = []
+    todo = [c for c in rel.split("/") if c]
+    links = 0
+    while todo:
+        comp = todo.pop(0)
+        if comp == ".":
+            continue
+        if comp == "..":
+            if resolved:
+                resolved.pop()
+            continue
+        full = os.path.join(fsroot, *resolved, comp)
+        if os.path.islink(full):
+            links += 1
+            if links > 40:          # the kernel's limit (ELOOP)
+                return None
+            target = os.readlink(full)
+            if target.startswith("/"):
+                resolved = []
+            todo = [c for c in target.split("/") if c] + todo
+            continue
+        if not os.path.lexists(full):
+            return None
+        resolved.append(comp)
+    return os.path.join(fsroot, *resolved)
+
+
+def isfile_in_root(fsroot: str, rel: str) -> bool:
+    """os.path.isfile() for a path inside the extracted filesystem."""
+    full = resolve_in_root(fsroot, rel)
+    return full is not None and os.path.isfile(full)
+
+
+def islink_in_root(fsroot: str, rel: str) -> bool:
+    """os.path.islink() for a path inside the extracted filesystem: whether the
+    path itself is a link, dangling or not. Links in its directory are followed."""
+    parent, name = os.path.split(rel)
+    full = resolve_in_root(fsroot, parent)
+    return full is not None and os.path.islink(os.path.join(full, name))
+
+
 def is_kernel_version(name: str) -> bool:
     """
     Check if a string matches a kernel version pattern.
@@ -176,11 +229,16 @@ def select_best_kernel(kernel_versions: set[str]) -> str:
 
     major_matches = [v for v in available_versions if v[0] == guest_major]
 
+    # Releases since 3.0. The last ones of each series are 3.19, 4.20 and 5.19,
+    # so 3.18 is 12 releases from 4.10 and not, as its digits suggest, 9.
+    first_release = {3: 0, 4: 20, 5: 41, 6: 61}
+
+    def release_number(v):
+        major, minor = (*v, 0)[:2]
+        return first_release.get(major, 61 + 20 * (major - 6)) + minor
+
     def version_distance(v):
-        maxlen = max(len(v), len(guest_version))
-        v_pad = v + (0,) * (maxlen - len(v))
-        g_pad = guest_version + (0,) * (maxlen - len(guest_version))
-        return sum(abs(a - b) for a, b in zip(v_pad, g_pad))
+        return abs(release_number(v) - release_number(guest_version))
 
     if major_matches:
         best = min(major_matches, key=version_distance)
@@ -198,12 +256,13 @@ _MODULE_NAME = re.compile(r"\.ko(\.(gz|xz|zst|bz2))?$")
 _VERMAGIC = re.compile(rb"vermagic=(\d{1,3}\.\d{1,3}\.\d{1,3})(?!\d)([^\s\0]*)")
 
 
-def _version_dirs(modules_dir: str) -> set[str]:
-    """Subdirectories of a lib/modules directory that are named as kernel versions."""
+def _version_dirs(extract_dir: str) -> set[str]:
+    """Subdirectories of lib/modules that are named as kernel versions."""
     try:
         return {
-            e.name for e in os.scandir(modules_dir)
-            if e.is_dir() and is_kernel_version(e.name)
+            name for name in os.listdir(os.path.join(extract_dir, "lib/modules"))
+            if is_kernel_version(name)
+            and os.path.isdir(resolve_in_root(extract_dir, f"lib/modules/{name}") or "")
         }
     except OSError:
         return set()
@@ -266,7 +325,8 @@ def find_kernel_versions(extract_dir: str, search_modules: bool = True) -> dict[
         version.
     :return: Dict with ``potential_kernels`` (versions found in the
         filesystem), ``source`` (where: ``lib/modules``, ``kernel modules`` or
-        ``none``) and ``selected_kernel`` (the kernel the guest will run).
+        ``none``), ``firmware_kernel`` (the one of them the firmware is taken
+        to use, or None) and ``selected_kernel`` (the kernel the guest will run).
     """
     source = "none"
     potential_kernels = set()
@@ -278,7 +338,7 @@ def find_kernel_versions(extract_dir: str, search_modules: bool = True) -> dict[
     in_tree = os.path.commonpath([root, os.path.realpath(modules_dir)]) == root
 
     if in_tree:
-        potential_kernels = _version_dirs(modules_dir)
+        potential_kernels = _version_dirs(extract_dir)
     if potential_kernels:
         source = "lib/modules"
         firmware_kernel = max(potential_kernels, key=lambda v: (_version_key(v), v))
@@ -305,5 +365,6 @@ def find_kernel_versions(extract_dir: str, search_modules: bool = True) -> dict[
     return {
         "potential_kernels": sorted(potential_kernels),
         "source": source,
+        "firmware_kernel": firmware_kernel,
         "selected_kernel": selected_kernel,
     }

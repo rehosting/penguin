@@ -18,6 +18,7 @@ from penguin.defaults import (
     default_libinject_string_introspection,
 )
 from penguin.init_plugin import InitContext, InitPlugin
+from penguin.static_analyses import isfile_in_root, resolve_in_root
 
 logger = getColoredLogger("penguin.init.lib_inject")
 
@@ -42,11 +43,12 @@ class LibInjectSymlinks(InitPlugin):
 
         # Iterate over the found libc.so files to generate symlinks based on ABI
         for p in libc_paths:
-            if not os.path.isfile(p) or (os.path.islink(p) and not os.path.exists(p)):
+            rel = os.path.relpath(p, self.filesystem_root_path)
+            if not isfile_in_root(self.filesystem_root_path, rel):
                 # Skip broken symlinks
                 continue
 
-            with open(p, 'rb') as file:
+            with open(resolve_in_root(self.filesystem_root_path, rel), 'rb') as file:
                 try:
                     e = ELFFile(file)
                 except ELFError:

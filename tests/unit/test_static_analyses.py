@@ -72,6 +72,13 @@ class TestPseudofileFinder(unittest.TestCase):
         self.assertNotIn("/dev/shm", result["dev"])
         self.assertIn("/dev/vendor_knob", result["dev"])
 
+    def test_drops_entries_programs_create_themselves(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "s.sh").write_text(
+                "/dev/shm/invented_sem /dev/pts/0 /dev/fd/3 /dev/shmem_vendor\n")
+            result = make_plugin(PseudofileFinder, tmpdir).pseudofiles
+        self.assertEqual(result["dev"], ["/dev/shmem_vendor"])
+
     def test_drops_glued_paths_under_critical_devices(self):
         """penguin#830: a greedy scrape glues strings into a path nested under
         /dev/null; modeling it recreates /dev/null as a directory. Drop it."""

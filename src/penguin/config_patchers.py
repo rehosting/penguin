@@ -17,6 +17,8 @@ from collections import defaultdict
 from pathlib import Path
 
 from penguin import getColoredLogger
+from penguin.init_plugin import FileIndex
+from penguin.static_analyses import resolve_in_root
 
 logger = getColoredLogger("penguin.config_patchers")
 
@@ -93,9 +95,9 @@ class FileHelper:
         target_dirs. Pass an InitContext.file_index to avoid re-walking."""
         if not target_dirs:
             target_dirs = {"/"}
-        for file_path in FileHelper._iter_executables(tmp_dir, index):
-            if any(str(file_path).endswith(d) for d in target_dirs):
-                yield file_path
+        for e in FileHelper._iter_executables(tmp_dir, index):
+            if any(e.path.endswith(d) for d in target_dirs):
+                yield Path(e.real)
 
     @staticmethod
     def find_strings_in_file(file_path: str, pattern: str) -> list[str]:
@@ -106,31 +108,18 @@ class FileHelper:
     def find_shell_scripts(tmp_dir: str, index=None):
         """Executable *.sh files outside /igloo. Pass an
         InitContext.file_index to avoid re-walking."""
-        for file_path in FileHelper._iter_executables(tmp_dir, index):
-            if str(file_path).endswith(".sh"):
-                yield file_path
+        for e in FileHelper._iter_executables(tmp_dir, index):
+            if e.path.endswith(".sh"):
+                yield Path(e.real)
 
     @staticmethod
     def _iter_executables(tmp_dir: str, index=None):
-        if index is not None:
-            for e in index.entries:
-                # Exclude the '/igloo' path
-                if "/igloo" in os.path.dirname(e.path):
-                    continue
-                if e.is_file and e.executable:
-                    yield Path(e.path)
-            return
-        for root, dirs, files in os.walk(tmp_dir):
-            # Deterministic traversal: os.walk order is filesystem-dependent.
-            dirs.sort()
+        for e in (index or FileIndex(tmp_dir)).entries:
             # Exclude the '/igloo' path
-            if "/igloo" in root:
+            if "/igloo" in os.path.dirname(e.path):
                 continue
-
-            for file in sorted(files):
-                file_path = Path(root) / file
-                if file_path.is_file() and os.access(file_path, os.X_OK):
-                    yield file_path
+            if e.is_file and e.executable:
+                yield e
 
     @staticmethod
     def exists(tmp_dir: str, target: str) -> bool:
@@ -148,36 +137,7 @@ class FileHelper:
         assert target.startswith("/")
         assert os.path.exists(tmp_dir)
 
-        # Strip the leading slash from the target to work with relative paths
-        target = target[1:]  # Remove leading '/'
-        parts = target.split("/")
-
-        # Initialize path traversal from tmp_dir
-        current_path = tmp_dir
-
-        for part in parts:
-            next_path = os.path.join(current_path, part)
-
-            if os.path.islink(next_path):
-                # Resolve symlink
-                resolved = os.readlink(next_path)
-
-                # If symlink is absolute, restart from tmp_dir
-                if resolved.startswith("/"):
-                    current_path = os.path.realpath(os.path.join(tmp_dir, resolved[1:]))
-                else:
-                    # Resolve relative symlink against the current path
-                    current_path = os.path.realpath(os.path.join(current_path, resolved))
-            else:
-                # Move one level deeper in the path
-                current_path = next_path
-
-            # If the resolved path doesn't exist at any point, return False
-            if not os.path.exists(current_path):
-                return False
-
-        # Final check: Ensure the fully resolved path exists
-        return os.path.exists(current_path)
+        return resolve_in_root(tmp_dir, target) is not None
 
 
 class NvramHelper:
@@ -321,37 +281,33 @@ class NvramHelper:
         if full_path:
             # Check the exact paths
             for path in nvram_paths:
-                abs_path = os.path.join(fs_path, path.lstrip("/"))
-                if os.path.exists(abs_path):
+                abs_path = resolve_in_root(fs_path, path)
+                if abs_path is not None and os.path.isfile(abs_path):
                     # Found a default nvram file, parse it
                     with open(abs_path, "rb") as f:
                         result = NvramHelper.parse_nvram_file(path, f)
                         # result is key -> value. We want to store path as well
                         for k, v in result.items():
-                            path_nvrams[k.decode()] = v.decode()
+                            path_nvrams.setdefault(
+                                k.decode(errors="replace"),
+                                v.decode(errors="replace"))
         else:
             # Check every file to see if it has a matching basename
-            if index is not None:
-                candidates = ((e.path, e.name) for e in index.entries)
-            else:
-                candidates = (
-                    (os.path.join(root, file), file)
-                    for root, _, files in os.walk(fs_path)
-                    for file in sorted(files)
-                )
-            for abs_path, file in candidates:
-                rel_path = "./" + os.path.relpath(abs_path, fs_path)
+            for e in (index or FileIndex(fs_path)).entries:
+                rel_path = "." + e.rel
 
                 if rel_path in nvram_paths:
                     # Exact match - we already checked this
                     continue
 
-                if any(file == fname for fname in nvram_basenames):
+                if e.name in nvram_basenames and e.is_file:
                     # Found a matching basename, parse the file
-                    with open(abs_path, "rb") as f:
+                    with open(e.real, "rb") as f:
                         result = NvramHelper.parse_nvram_file(rel_path, f)
                         for k, v in result.items():
-                            path_nvrams[k.decode()] = v.decode()
+                            path_nvrams.setdefault(
+                                k.decode(errors="replace"),
+                                v.decode(errors="replace"))
 
         return path_nvrams
 
@@ -371,8 +327,8 @@ def make_shims(files, shim_targets: dict[str, str]) -> dict:
                 "Unexpected /igloo/utils present in input filesystem archive"
             )
 
-        # It's a guest file/symlink. If it's one of our targets and executable, we want to shim!
-        if not (fname.isfile() or fname.issym()) or not fname.mode & (
+        # It's a guest file/symlink/hard link. If it's one of our targets and executable, we want to shim!
+        if not (fname.isfile() or fname.issym() or fname.islnk()) or not fname.mode & (
             stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
         ):
             # Skip if it's not a file or non-executable
