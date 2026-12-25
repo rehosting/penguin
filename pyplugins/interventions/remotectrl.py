@@ -46,6 +46,8 @@ Allows for dynamic loading and toggling of other Penguin analysis plugins.
 - **``load_plugin``**: Import and initialize a new plugin from disk.
     - ``name``: Plugin filename or module name.
     - ``args``: Dictionary of arguments for the plugin.
+    - Loading a loaded plugin again does nothing, and is an error if there are ``args``.
+      A plugin that the config disables is not loaded, which is an error too.
 - **``enable_plugin``**: Call the ``enable()`` method of a loaded plugin.
 - **``disable_plugin``**: Call the ``disable()`` method of a loaded plugin.
 
@@ -215,13 +217,22 @@ class RemoteCtrl(Plugin):
         args = cmd.get('args', {})
         if not name:
             raise ValueError("Missing 'name'")
+        if plugins.get_plugin_by_name(name):
+            if args:
+                return {"status": "error",
+                        "message": f"Plugin '{name}' is already loaded, so its arguments can't be set"}
+            return {"status": "success", "message": f"Plugin '{name}' is already loaded"}
+        before = dict(plugins.plugins)
         try:
             plugins.load_plugin(name, extra_args=args)
-            self.logger.info(f"Loaded plugin: {name} with args: {args}")
-            return {"message": f"Plugin '{name}' loaded successfully", "status": "success"}
         except Exception as e:
-            self.logger.error(f"Plugin '{name}' not found: {e}")
-            return {"status": "error", "message": f"Plugin '{name}' not found: {e}"}
+            self.logger.error(f"Plugin '{name}' could not be loaded: {e}")
+            return {"status": "error", "message": f"Plugin '{name}' could not be loaded: {e}"}
+        if plugins.plugins == before:
+            return {"status": "error",
+                    "message": f"Plugin '{name}' was not loaded: the config disables it (enabled: false)"}
+        self.logger.info(f"Loaded plugin: {name} with args: {args}")
+        return {"message": f"Plugin '{name}' loaded successfully", "status": "success"}
 
     def _handle_enable_plugin(self, cmd):
         name = cmd.get('name')
