@@ -151,14 +151,20 @@ def test_move_a_directory(guest):
     assert (guest.root / "new/a").exists() and not (guest.root / "old").exists()
 
 
-def test_move_keeps_owner_and_mode(guest):
+@pytest.mark.parametrize("mode", [0o1751, 0o4755])
+def test_move_keeps_owner_and_mode(guest, mode):
     """The owner needs root to check; preserving times shows the same option works."""
-    _file(guest.root / "su", 0o4755)
+    try:
+        _file(guest.root / "su", mode)
+    except PermissionError:
+        if not mode & stat.S_ISUID:
+            raise
+        pytest.skip("a Nix build may not make setuid files")
     os.utime(guest.root / "su", (1000, 1000))
     _, proc, _ = guest({"su2": {"type": "move", "from": "su"}, "su3": {"type": "move", "from": "su"}})
     assert proc.returncode == 0, proc.stderr
     for name in ("su2", "su3"):
-        assert _mode(guest.root / name) == 0o4755
+        assert _mode(guest.root / name) == mode
         assert (guest.root / name).stat().st_mtime == 1000
     assert not (guest.root / "su").exists()
 
