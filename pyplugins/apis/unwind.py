@@ -76,7 +76,6 @@ class StackUnwinder(Plugin):
         self._fde_cache = {}
         self._arch_info = None
         self._reverse_sym_cache = {}
-        self._is_pie_cache = {}
         self._md = None
         self.logger.setLevel("DEBUG")
 
@@ -121,10 +120,6 @@ class StackUnwinder(Plugin):
                 return None
             elf = ELFFile(f)
             self._elf_cache[path] = elf
-            try:
-                self._is_pie_cache[path] = (elf.header.e_type == 'ET_DYN')
-            except Exception:
-                self._is_pie_cache[path] = True
             return elf
         except Exception:
             return None
@@ -132,44 +127,31 @@ class StackUnwinder(Plugin):
     def _prepare_reverse_lookup(self, path: str):
         if path in self._reverse_sym_cache:
             return
-        offsets = []
         try:
-            sym_db = plugins.symbols._load_symbols_db()
-            if sym_db and path in sym_db:
-                offsets = sorted(
-                    [(off, name) for name, off in sym_db[path].items() if isinstance(off, int)])
-        except AttributeError:
-            pass
-        if not offsets:
-            try:
-                plugins.symbols.lookup(path, "__force_load__")
-                sym_db = plugins.symbols._load_symbols_db()
-                if sym_db and path in sym_db:
-                    offsets = sorted(
-                        [(off, name) for name, off in sym_db[path].items() if isinstance(off, int)])
-            except Exception:
-                pass
+            offsets = sorted((off, name) for name, off in plugins.symbols.load_symbols(path).items())
+        except Exception as e:
+            self.logger.debug(f"No symbols for {path}: {e}")
+            offsets = []
         self._reverse_sym_cache[path] = offsets
 
-    def _resolve_symbol(self, path: str, address: int) -> Tuple[str, int]:
+    def _resolve_symbol(self, path: str, offset: int) -> Tuple[str, int]:
         self._prepare_reverse_lookup(path)
         sorted_syms = self._reverse_sym_cache.get(path, [])
         if not sorted_syms:
             return "unknown", 0
-        idx = bisect.bisect_right(sorted_syms, (address, ""))
+        idx = bisect.bisect_left(sorted_syms, (offset + 1, ""))
         if idx == 0:
             return "unknown", 0
-        sym_addr, sym_name = sorted_syms[idx - 1]
-        diff = address - sym_addr
+        sym_offset, sym_name = sorted_syms[idx - 1]
+        diff = offset - sym_offset
         if diff > 0x10000:
             return "unknown", 0
         return sym_name, diff
 
-    def _normalize_mappings(self, raw_mappings: Any) -> Tuple[List[Any], Dict[str, int]]:
+    def _normalize_mappings(self, raw_mappings: Any) -> List[Any]:
         self.logger.debug(f"Normalizing {len(raw_mappings)} mappings...")
         sorted_maps = sorted(list(raw_mappings), key=lambda x: x.base)
         normalized = []
-        lib_bases = {}
         last_named_map = None
         for m in sorted_maps:
             name = m.name
@@ -179,12 +161,8 @@ class StackUnwinder(Plugin):
                     name = m.name
             if name and not name.startswith("[") and name != "/dev/zero":
                 last_named_map = m
-                if name not in lib_bases:
-                    lib_bases[name] = m.base
-                else:
-                    lib_bases[name] = min(lib_bases[name], m.base)
             normalized.append(m)
-        return normalized, lib_bases
+        return normalized
 
     def unwind(self, regs: PtRegsWrapper) -> Generator[Any, None, List[Dict[str, Any]]]:
         self.logger.info("--- Starting Multi-Arch Unwind ---")
@@ -220,7 +198,7 @@ class StackUnwinder(Plugin):
                     current_dwarf_regs[i] = val
 
         raw_mappings = yield from plugins.osi.get_mappings()
-        sorted_maps, lib_bases = self._normalize_mappings(raw_mappings)
+        sorted_maps = self._normalize_mappings(raw_mappings)
 
         visited_sps = {current_sp}
 
@@ -236,17 +214,10 @@ class StackUnwinder(Plugin):
             if mapping:
                 module_name = mapping.name
                 map_offset = current_ip - mapping.base
-                if module_name and not module_name.startswith("["):
-                    # PIE logic
-                    is_pie = self._is_pie_cache.get(module_name, True)
-                    lookup = current_ip
-                    if is_pie:
-                        if module_name in lib_bases:
-                            lookup = current_ip - lib_bases[module_name]
-                        else:
-                            lookup = current_ip - mapping.base
+                # Without an inode it is anonymous memory next to the file's.
+                if mapping.inode and module_name and not module_name.startswith("["):
                     sym_name, sym_diff = self._resolve_symbol(
-                        module_name, lookup)
+                        module_name, map_offset + mapping.offset)
 
             repr_str = f"{current_ip:#x}"
             if sym_name != "unknown":

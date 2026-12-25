@@ -46,6 +46,14 @@ plugins:
         type: file_contains
         file: uprobe_tests_summary.txt
         string: "All uprobe tests PASSED!"
+      # The same function, called from inside its library and from outside
+      uprobes_vfprintf_by_name:
+        type: file_contains
+        file: uprobe_vfprintf_test.txt
+        strings:
+          - "vfprintf called from libc: passed"
+          - "vfprintf called from the program: passed"
+          - "exactly two calls: passed"
       uprobes_unregister_wrapper:
         type: file_contains
         file: uprobe_unregister_test.txt
@@ -56,6 +64,11 @@ plugins:
         string: "atol count: 1 (PASSED)"
 
 static_files:
+  # musl's libc is also its loader, so this runs a program with this copy
+  /uprobes_libc.so:
+    type: host_file
+    host_path: "/igloo_static/dylibs/{{ arch }}/libc.so"
+    mode: 0o755
   /tests/uprobes_test.sh:
     type: inline_file
     contents: |
@@ -66,6 +79,7 @@ static_files:
       # sets its own comm to "uprobes_test.sh" (the process_filter) via prctl.
       /igloo/utils/busybox chmod +x /uprobes_test
       /uprobes_test
+      /uprobes_libc.so /uprobes_test
       exit 0
 
     mode: 73
